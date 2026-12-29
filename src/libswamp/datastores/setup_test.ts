@@ -117,6 +117,24 @@ function makeDeps(
         leftAtRoot: [],
         heartbeats: new Map(),
       }),
+    outgoingDatastoreTarget: () =>
+      Promise.resolve({
+        type: "test-outgoing",
+        datastorePath: "outgoing",
+        config: {},
+      }),
+    hydrateOutgoingCache: () => Promise.resolve(0),
+    stageCache: (cachePath: string) =>
+      Promise.resolve({
+        path: `${cachePath}.incoming`,
+        outgoingPath: `${cachePath}.outgoing`,
+        swapIn: () =>
+          Promise.resolve({
+            rollback: () => Promise.resolve(),
+            commit: () => Promise.resolve(undefined),
+          }),
+        discard: () => Promise.resolve(),
+      }),
     ...overrides,
   };
 }
@@ -1989,17 +2007,21 @@ Deno.test("datastoreSetupExtension: leaves the remote config tier and the instan
     );
     await writeTestFile(join(repoDir, ".swamp", "data", "a.json"), "{}");
 
-    const deps = createDatastoreSetupDeps(
-      repoDir,
-      () => Promise.resolve(join(cacheDir, "config")),
-      unresolvedConfig,
-    );
+    const deps = {
+      ...createDatastoreSetupDeps(
+        repoDir,
+        () => Promise.resolve(join(cacheDir, "config")),
+        unresolvedConfig,
+      ),
+      readOutgoingControlPlane: makeDeps().readOutgoingControlPlane,
+    };
     const events = await collect<DatastoreSetupEvent>(
       datastoreSetupExtension(createLibSwampContext(), deps, {
         type,
         config: {},
         repoDir,
         repoId: "repo-2837",
+        outgoingCachePath: cacheDir,
         skipMigration: false,
       }),
     );
@@ -4204,12 +4226,16 @@ Deno.test("datastoreSetupExtension: leaves the audit trail and run logs in .swam
     const events = await collect<DatastoreSetupEvent>(
       datastoreSetupExtension(
         createLibSwampContext(),
-        createDatastoreSetupDeps(repoDir, noTier, unresolvedConfig),
+        {
+          ...createDatastoreSetupDeps(repoDir, noTier, unresolvedConfig),
+          readOutgoingControlPlane: makeDeps().readOutgoingControlPlane,
+        },
         {
           type,
           config: {},
           repoDir,
           repoId: "repo-3281",
+          outgoingCachePath: cacheDir,
           skipMigration: false,
         },
       ),
@@ -4615,14 +4641,22 @@ Deno.test("datastoreSetupExtension: --format 3 checks the host, the bucket and t
       }),
     ),
   );
-  assertEquals(events.map((e) => e.kind), ["validating", "completed"]);
-  const completed = events[1] as Extract<
+  // the pull is of the current bucket, to learn whether it holds records
+  assertEquals(events.map((e) => e.kind), [
+    "validating",
+    "hydrating",
+    "completed",
+  ]);
+  const completed = events[2] as Extract<
     DatastoreSetupEvent,
     { kind: "completed" }
   >;
   assertEquals(completed.data.format, 3);
   assertEquals(completed.data.namespace, "team-a");
-  assertEquals(calls.slice(0, 3), [
+  const checks = calls.filter((call) =>
+    !call.startsWith("hasDatastoreRecords")
+  );
+  assertEquals(checks.slice(0, 3), [
     "assertV3BucketHost",
     `assertV3ExtensionVersion test-ext-v3-setup ${REPO_DIR}`,
     "inspectV3BucketTarget",
@@ -4635,7 +4669,7 @@ Deno.test("datastoreSetupExtension: --format 3 checks the host, the bucket and t
   assertEquals(calls.includes("migrateData"), false);
   assertEquals(
     calls.filter((call) => call.startsWith("hasDatastoreRecords")).length,
-    3,
+    4,
   );
   assertEquals(configs, [{
     type: "test-ext-v3-setup",

@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { dirname, join } from "@std/path";
 import { createInMemoryRemote } from "@swamp-club/swamp-testing";
 import { RepoPath } from "../src/domain/repo/repo_path.ts";
@@ -28,6 +33,7 @@ import { registerTestDatastoreType } from "../src/infrastructure/testing/test_da
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import {
   createDatastoreSetupDeps,
+  type DatastoreSetupDeps,
   type DatastoreSetupEvent,
   datastoreSetupExtension,
   datastoreSetupFilesystem,
@@ -107,39 +113,61 @@ async function arrange(
   return { repoDir, cachePath };
 }
 
-async function runSetup(
+interface SetupExtra {
+  outgoingDatastorePath?: string;
+  outgoingCachePath?: string;
+  outgoingNamespace?: string;
+  skipMigration?: boolean;
+  hydrationStrategy?: "full" | "lazy";
+  namespace?: string;
+  format?: 2 | 3;
+  config?: Record<string, unknown>;
+  logger?: Logger;
+  deps?: Partial<DatastoreSetupDeps>;
+}
+
+function setupEvents(
   repoDir: string,
   typeName: string,
-  extra: {
-    outgoingDatastorePath?: string;
-    outgoingCachePath?: string;
-    skipMigration?: boolean;
-    namespace?: string;
-    format?: 2 | 3;
-    config?: Record<string, unknown>;
-    logger?: Logger;
-  } = {},
-): Promise<Extract<DatastoreSetupEvent, { kind: "completed" }>> {
-  const { logger, ...rest } = extra;
-  const events = await collect<DatastoreSetupEvent>(
-    datastoreSetupExtension(
-      createLibSwampContext(logger ? { logger } : undefined),
-      createDatastoreSetupDeps(
+  extra: SetupExtra = {},
+): Promise<DatastoreSetupEvent[]> {
+  return collect(setupStream(repoDir, typeName, extra));
+}
+
+function setupStream(
+  repoDir: string,
+  typeName: string,
+  extra: SetupExtra,
+): AsyncIterable<DatastoreSetupEvent> {
+  const { logger, deps, ...rest } = extra;
+  return datastoreSetupExtension(
+    createLibSwampContext(logger ? { logger } : undefined),
+    {
+      ...createDatastoreSetupDeps(
         repoDir,
         () => Promise.resolve(undefined),
         (_repoDir, value) => Promise.resolve(value),
       ),
-      {
-        type: typeName,
-        config: { bucket: "test-bucket" },
-        repoDir,
-        repoId: "repo-4100",
-        skipMigration: false,
-        namespace: NS,
-        ...rest,
-      },
-    ),
+      ...deps,
+    },
+    {
+      type: typeName,
+      config: { bucket: "test-bucket" },
+      repoDir,
+      repoId: "repo-4100",
+      skipMigration: false,
+      namespace: NS,
+      ...rest,
+    },
   );
+}
+
+async function runSetup(
+  repoDir: string,
+  typeName: string,
+  extra: SetupExtra = {},
+): Promise<Extract<DatastoreSetupEvent, { kind: "completed" }>> {
+  const events = await setupEvents(repoDir, typeName, extra);
   const completed = events[events.length - 1];
   assert(completed.kind === "completed", JSON.stringify(completed));
   return completed;
@@ -352,13 +380,14 @@ Deno.test("datastoreSetupExtension: once the plane has moved, no later setup bri
       const checker = first.connect(join(dir, "check-1"), { instance: "c1" });
       await checker.pullChanged({ namespace: NS });
       await checker.controlPlaneStore!().delete("pending-runs/run-1.json");
-      await runSetup(repoDir, one.typeName);
+      const outgoingCachePath = join(repoDir, ".test-cache");
+      await runSetup(repoDir, one.typeName, { outgoingCachePath });
       assertEquals(
         await checker.controlPlaneStore!().get("pending-runs/run-1.json"),
         null,
         "a setup again to the same target does not bring it back",
       );
-      await runSetup(repoDir, two.typeName);
+      await runSetup(repoDir, two.typeName, { outgoingCachePath });
       assert(
         ![...second.controlPlaneRecords().keys()].some((k) =>
           k.endsWith("pending-runs/run-1.json")
@@ -985,5 +1014,341 @@ Deno.test("datastoreSetupExtension: a large _audit plane is carried byte for byt
     } finally {
       dispose();
     }
+  });
+});
+
+const RAW_KEY = `${NS}/data/command/shell/m1/log/1/raw`;
+const ALL_KEYS = [TEAMMATE_KEY, RAW_KEY, ...MIGRATED_KEYS].sort();
+
+interface Move {
+  dir: string;
+  repoDir: string;
+  cache: string;
+  first: ReturnType<typeof createInMemoryRemote>;
+  second: ReturnType<typeof createInMemoryRemote>;
+  firstType: string;
+  secondType: string;
+  move: (
+    extra?: SetupExtra,
+  ) => Promise<Extract<DatastoreSetupEvent, { kind: "completed" }>>;
+}
+
+async function withRepoOnBucket(fn: (move: Move) => Promise<void>) {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const second = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    const two = registerTestDatastoreType(second);
+    try {
+      const { repoDir, cachePath: cache } = await arrange(dir, first, false);
+      await writeFile(
+        join(repoDir, ".swamp", RAW_KEY.slice(NS.length + 1)),
+        "raw content",
+      );
+      const placed = await runSetup(repoDir, one.typeName);
+      assertEquals(placed.data.errors, []);
+      assertEquals([...first.files().keys()].sort(), ALL_KEYS);
+      await fn({
+        dir,
+        repoDir,
+        cache,
+        first,
+        second,
+        firstType: one.typeName,
+        secondType: two.typeName,
+        move: (extra) =>
+          runSetup(repoDir, two.typeName, {
+            outgoingCachePath: cache,
+            ...extra,
+          }),
+      });
+    } finally {
+      one.dispose();
+      two.dispose();
+    }
+  });
+}
+
+const markerOf = (repoDir: string) =>
+  Deno.readTextFile(join(repoDir, ".swamp.yaml"));
+
+async function assertCacheHolds(cache: string, keys: readonly string[]) {
+  for (const key of keys) {
+    assertEquals(await exists(join(cache, key)), true, key);
+  }
+}
+
+/** a peer's commit moves the remote on, so the next pull compares every file */
+async function leaveOutOfCache(m: Move, keys: readonly string[]) {
+  for (const key of keys) await Deno.remove(join(m.cache, key));
+  m.first.resetSidecar(m.cache);
+  await m.first.connect(join(m.dir, "teammate-cache"), { instance: "teammate" })
+    .pushChanged({ namespace: NS });
+}
+
+async function assertNothingSwitched(m: Move) {
+  assert((await markerOf(m.repoDir)).includes(m.firstType));
+  await assertCacheHolds(m.cache, ALL_KEYS);
+  await assertNoCacheBeside(m);
+}
+
+async function assertNoCacheBeside(m: Move) {
+  const names = (await Array.fromAsync(Deno.readDir(m.repoDir)))
+    .map((entry) => entry.name)
+    .filter((name) => name.startsWith(".test-cache"));
+  assertEquals(names, [".test-cache"]);
+}
+
+Deno.test("datastoreSetupExtension: bucket to bucket uploads every record with no control plane to carry", async () => {
+  await withRepoOnBucket(async (m) => {
+    const completed = await m.move();
+    assertEquals(completed.data.errors, []);
+    assertEquals(completed.data.filesCopied, ALL_KEYS.length);
+    assertEquals(completed.data.sourcePath, undefined);
+    assertEquals([...m.second.files().keys()].sort(), ALL_KEYS);
+    assertEquals([...m.first.files().keys()].sort(), ALL_KEYS);
+    assert((await markerOf(m.repoDir)).includes(m.secondType));
+    await assertCacheHolds(m.cache, ALL_KEYS);
+    await assertNoCacheBeside(m);
+  });
+});
+
+Deno.test("datastoreSetupExtension: bucket to bucket keeps both sides' records when the target already holds some", async () => {
+  await withRepoOnBucket(async (m) => {
+    const theirs = `${NS}/data/theirs/x.json`;
+    const other = join(m.dir, "other-cache");
+    await writeFile(join(other, theirs), '{"x":1}');
+    await m.second.connect(other, { instance: "other" })
+      .pushChanged({ namespace: NS });
+
+    assertEquals((await m.move()).data.errors, []);
+    const both = [...ALL_KEYS, theirs].sort();
+    assertEquals([...m.second.files().keys()].sort(), both);
+    await assertCacheHolds(m.cache, both);
+  });
+});
+
+Deno.test("datastoreSetupExtension: bucket to bucket brings records and content the cache never downloaded", async () => {
+  await withRepoOnBucket(async (m) => {
+    await leaveOutOfCache(m, [RAW_KEY, TEAMMATE_KEY]);
+
+    assertEquals((await m.move()).data.errors, []);
+    assertEquals([...m.second.files().keys()].sort(), ALL_KEYS);
+    assertEquals(
+      new TextDecoder().decode(m.second.files().get(RAW_KEY)),
+      "raw content",
+    );
+  });
+});
+
+Deno.test("datastoreSetupExtension: bucket to bucket reads the resolved namespace, not the one .swamp.yaml spells, and can change it", async () => {
+  await withRepoOnBucket(async (m) => {
+    const marker = await markerOf(m.repoDir);
+    const spelled = marker.replace(
+      `namespace: ${NS}`,
+      "namespace: '${env.NS}'",
+    );
+    assert(spelled !== marker);
+    await Deno.writeTextFile(join(m.repoDir, ".swamp.yaml"), spelled);
+
+    const completed = await m.move({
+      outgoingNamespace: NS,
+      namespace: "other",
+    });
+    assertEquals(completed.data.errors, []);
+    assertEquals(
+      [...m.second.files().keys()].filter((key) =>
+        key.includes("/data/") ||
+        key.includes("/workflow-runs/")
+      ).sort(),
+      ALL_KEYS.map((key) => key.replace(`${NS}/`, "other/")).sort(),
+    );
+  });
+});
+
+Deno.test("datastoreSetupExtension: a bucket that cannot be pulled, or was not resolved, refuses the move and changes nothing", async () => {
+  await withRepoOnBucket(async (m) => {
+    m.first.failNext("pull", new Error("access denied"));
+    const unreadable = await setupEvents(m.repoDir, m.secondType, {
+      outgoingCachePath: m.cache,
+    });
+    const unresolved = await setupEvents(m.repoDir, m.secondType);
+    for (const events of [unreadable, unresolved]) {
+      const last = events.at(-1);
+      assert(last?.kind === "error", JSON.stringify(last));
+      assertEquals(last.error.code, "datastore_records_not_carried");
+      assertStringIncludes(last.error.message, "--skip-migration");
+    }
+    assertEquals(m.second.files().size, 0);
+    await assertNothingSwitched(m);
+  });
+});
+
+Deno.test("datastoreSetupExtension: a failed push leaves a bucket's repository and cache as they were", async () => {
+  await withRepoOnBucket(async (m) => {
+    m.second.failNext("push", new Error("access denied"));
+    assertEquals((await m.move()).data.errors.length, 1);
+    await assertNothingSwitched(m);
+    assertEquals((await m.move()).data.errors, []);
+    assertEquals([...m.second.files().keys()].sort(), ALL_KEYS);
+  });
+});
+
+Deno.test("datastoreSetupExtension: a push that times out still switches buckets, with every record in the cache for the next push", async () => {
+  await withRepoOnBucket(async (m) => {
+    m.second.failNext("push", new SyncTimeoutError("t", "push", 1_000));
+    assertEquals((await m.move()).data.errors.length, 1);
+    assert((await markerOf(m.repoDir)).includes(m.secondType));
+    await assertCacheHolds(m.cache, ALL_KEYS);
+    await m.second.connect(m.cache, { instance: "resume" })
+      .pushChanged({ namespace: NS });
+    assertEquals([...m.second.files().keys()].sort(), ALL_KEYS);
+  });
+});
+
+Deno.test("datastoreSetupExtension: a .swamp.yaml that cannot be written puts the old bucket's cache back", async () => {
+  await withRepoOnBucket(async (m) => {
+    const before = await Deno.readTextFile(join(m.cache, RAW_KEY));
+    await assertRejects(
+      () =>
+        m.move({
+          deps: { updateRepoConfig: () => Promise.reject(new Error("full")) },
+        }),
+      Error,
+      "full",
+    );
+    assertEquals(await Deno.readTextFile(join(m.cache, RAW_KEY)), before);
+    await assertNothingSwitched(m);
+  });
+});
+
+Deno.test("datastoreSetupExtension: setup again onto the current bucket moves nothing", async () => {
+  await withRepoOnBucket(async (m) => {
+    const completed = await runSetup(m.repoDir, m.firstType, {
+      outgoingCachePath: m.cache,
+      deps: {
+        hydrateOutgoingCache: () => Promise.reject(new Error("not a move")),
+      },
+    });
+    assertEquals(completed.data.errors, []);
+    assertEquals(completed.data.filesCopied, 0);
+    await assertNothingSwitched(m);
+  });
+});
+
+for (const slowPush of [false, true]) {
+  const push = slowPush ? "times out" : "succeeds";
+  Deno.test(`datastoreSetupExtension: when the push ${push}, a local config file that loses to the target's stays readable where the warning says, and the move is complete by then`, async () => {
+    await withRepoOnBucket(async (m) => {
+      // at the root, since the fake's subdirs filter ignores namespaces
+      const key = "config/models/m.yaml";
+      await writeFile(join(m.cache, NS, key), "mine");
+      const other = join(m.dir, "other-cache");
+      await writeFile(join(other, key), "theirs");
+      await m.second.connect(other, { instance: "other" }).pushChanged();
+      if (slowPush) {
+        m.second.failNext("push", new SyncTimeoutError("t", "push", 1_000));
+      }
+
+      let localConfigPath: string | undefined;
+      const stream = setupStream(m.repoDir, m.secondType, {
+        outgoingCachePath: m.cache,
+        namespace: undefined,
+        deps: {
+          inspectManagedConfigTier: () =>
+            Promise.resolve({
+              managed: true,
+              tierPath: join(m.cache, NS, "config"),
+              populated: true,
+            }),
+        },
+      });
+      for await (const event of stream) {
+        if (
+          event.kind === "warning" &&
+          event.data.code === "remote_config_tier_kept"
+        ) {
+          localConfigPath = event.data.localConfigPath;
+          break;
+        }
+      }
+      assert(localConfigPath !== undefined);
+      assertEquals(
+        await Deno.readTextFile(join(localConfigPath, "models", "m.yaml")),
+        "mine",
+      );
+      assert((await markerOf(m.repoDir)).includes(m.secondType));
+      await assertCacheHolds(
+        m.cache,
+        ALL_KEYS.map((k) => k.slice(NS.length + 1)),
+      );
+    });
+  });
+}
+
+Deno.test("datastoreSetupFilesystem: from an empty namespace of a bucket, nothing arrives, never what .swamp/ holds", async () => {
+  await withRepoOnBucket(async (m) => {
+    await writeFile(join(m.repoDir, ".swamp", "data", "stale"), "stale");
+    const datastorePath = join(m.dir, "shared");
+    const events = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        createDatastoreSetupDeps(
+          m.repoDir,
+          () => Promise.resolve(undefined),
+          (_repoDir, value) => Promise.resolve(value),
+        ),
+        {
+          datastorePath,
+          repoDir: m.repoDir,
+          skipMigration: false,
+          outgoingCachePath: m.cache,
+          outgoingNamespace: "empty",
+        },
+      ),
+    );
+    const completed = events.at(-1);
+    assert(completed?.kind === "completed", JSON.stringify(completed));
+    assertEquals(completed.data.filesCopied, 0);
+    assertEquals(await exists(join(datastorePath, "data", "stale")), false);
+  });
+});
+
+Deno.test("datastoreSetupFilesystem: from a bucket, a namespace's records and content the cache lacks arrive, or setup refuses", async () => {
+  await withRepoOnBucket(async (m) => {
+    await leaveOutOfCache(m, [RAW_KEY]);
+    const datastorePath = join(m.dir, "shared");
+    const run = () =>
+      collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            m.repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            datastorePath,
+            repoDir: m.repoDir,
+            skipMigration: false,
+            outgoingCachePath: m.cache,
+            outgoingNamespace: NS,
+          },
+        ),
+      );
+    m.first.failNext("pull", new Error("access denied"));
+    const refused = (await run()).at(-1);
+    assert(refused?.kind === "error", JSON.stringify(refused));
+    assertEquals(refused.error.code, "datastore_records_not_carried");
+    assert((await markerOf(m.repoDir)).includes(m.firstType));
+
+    const completed = (await run()).at(-1);
+    assert(completed?.kind === "completed", JSON.stringify(completed));
+    assertEquals(completed.data.errors, []);
+    assertEquals(completed.data.filesCopied, ALL_KEYS.length);
+    await assertCacheHolds(
+      datastorePath,
+      ALL_KEYS.map((key) => key.slice(NS.length + 1)),
+    );
   });
 });

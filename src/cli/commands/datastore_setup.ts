@@ -93,6 +93,7 @@ async function resolveOutgoingCachePath(
   {
     resolvedRepoDir: string;
     outgoingCachePath?: string;
+    outgoingNamespace?: string;
     outgoingDatastorePath?: string;
   }
 > {
@@ -102,7 +103,11 @@ async function resolveOutgoingCachePath(
     if (isCustomDatastoreConfig(datastoreConfig)) {
       const cachePath = datastoreConfig.cachePath ??
         join(getSwampDataDir(), "repos", marker?.repoId ?? "unknown");
-      return { resolvedRepoDir, outgoingCachePath: cachePath };
+      return {
+        resolvedRepoDir,
+        outgoingCachePath: cachePath,
+        outgoingNamespace: datastoreConfig.namespace,
+      };
     }
     return {
       resolvedRepoDir,
@@ -139,6 +144,17 @@ async function resolveOutgoingCachePath(
     }
     return { resolvedRepoDir: repoPath.value };
   }
+}
+
+export function outgoingBucket(
+  current: DatastoreConfig,
+): { outgoingCachePath?: string; outgoingNamespace?: string } {
+  return isCustomDatastoreConfig(current) && current.cachePath
+    ? {
+      outgoingCachePath: current.cachePath,
+      outgoingNamespace: current.namespace,
+    }
+    : {};
 }
 
 async function nudgeVaultMigration(repoDir: string): Promise<void> {
@@ -223,6 +239,7 @@ const datastoreSetupFilesystemCommand = new Command()
     const {
       resolvedRepoDir: repoDir,
       outgoingCachePath,
+      outgoingNamespace,
       outgoingDatastorePath,
     } = await resolveOutgoingCachePath(resolveRepoDir(options.repoDir));
 
@@ -250,6 +267,7 @@ const datastoreSetupFilesystemCommand = new Command()
           [...DEFAULT_DATASTORE_SUBDIRS],
         skipMigration: !!options.skipMigration,
         outgoingCachePath,
+        outgoingNamespace,
         outgoingDatastorePath,
         ...(format !== undefined ? { format } : {}),
         defaultV3: true,
@@ -473,9 +491,7 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
         currentConfig,
         swampPath(repoDir),
       ),
-      ...(isCustomDatastoreConfig(currentConfig) && currentConfig.cachePath
-        ? { outgoingCachePath: currentConfig.cachePath }
-        : {}),
+      ...outgoingBucket(currentConfig),
       ...(format !== undefined ? { format } : {}),
       defaultV3: true,
     }),
@@ -689,6 +705,7 @@ export const datastoreSetupCommand = new Command()
     if (filesystemPath) {
       let resolvedRepoDir: string;
       let outgoingCachePath: string | undefined;
+      let outgoingNamespace: string | undefined;
       let outgoingDatastorePath: string | undefined;
 
       if (currentResolution) {
@@ -700,6 +717,7 @@ export const datastoreSetupCommand = new Command()
               "repos",
               currentResolution.marker?.repoId ?? "unknown",
             );
+          outgoingNamespace = currentResolution.datastoreConfig.namespace;
         } else {
           outgoingDatastorePath = externalFilesystemDatastoreRoot(
             currentResolution.datastoreConfig,
@@ -710,6 +728,7 @@ export const datastoreSetupCommand = new Command()
         const result = await resolveOutgoingCachePath(repoDir);
         resolvedRepoDir = result.resolvedRepoDir;
         outgoingCachePath = result.outgoingCachePath;
+        outgoingNamespace = result.outgoingNamespace;
         outgoingDatastorePath = result.outgoingDatastorePath;
       }
 
@@ -733,6 +752,7 @@ export const datastoreSetupCommand = new Command()
           directories: [...DEFAULT_DATASTORE_SUBDIRS],
           skipMigration: false,
           outgoingCachePath,
+          outgoingNamespace,
           outgoingDatastorePath,
           defaultV3: true,
         }),
@@ -784,6 +804,7 @@ export const datastoreSetupCommand = new Command()
             currentConfig,
             swampPath(resolvedRepoDir),
           ),
+          ...outgoingBucket(currentConfig),
           defaultV3: true,
         }),
         renderer.handlers(),

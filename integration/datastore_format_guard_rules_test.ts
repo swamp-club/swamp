@@ -185,7 +185,7 @@ const GUARDED_PINNED = [
   "src/infrastructure/persistence/server_token_lock.ts:withServerTokenLock",
   "src/libswamp/datastores/migrate_index.ts:createMigrateIndexDeps",
   "src/libswamp/datastores/lock.ts:scanCustomModelLocks",
-  "src/libswamp/datastores/setup.ts:datastoreSetupExtension",
+  "src/libswamp/datastores/setup.ts:datastoreSetupExtension (x2)",
   "src/libswamp/datastores/sync.ts:createDatastoreSyncDeps",
   // reads the current datastore's plane, which setup has already checked is v2;
   // and locks the empty repo-local v3 log setup moves off, whose marker it read

@@ -2342,10 +2342,12 @@ Deno.test("serveSetupExtensionInput: an extension datastore's cache is what setu
       config: { bucket: "old" },
       datastorePath: "/remote",
       cachePath: "/cache/r",
+      namespace: "infra",
     } as CustomDatastoreConfig,
     instanceId: "self",
   });
   assertEquals(fromBucket.outgoingCachePath, "/cache/r");
+  assertEquals(fromBucket.outgoingNamespace, "infra");
   assertEquals(fromBucket.ownHeartbeatId, "self");
   const fromFilesystem = serveSetupExtensionInput(payload, {
     repoDir: "/repo",
