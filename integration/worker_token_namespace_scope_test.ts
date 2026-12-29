@@ -179,6 +179,8 @@ async function setNamespaceAndMigrate(
         return false;
       },
       dirContents,
+      isCheckoutLocal: false,
+      dirHasFiles,
       dirSize: async (path) => ({
         fileCount: await dirHasFiles(path) ? 1 : 0,
         totalBytes: 0,

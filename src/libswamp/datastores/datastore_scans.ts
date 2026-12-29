@@ -27,6 +27,7 @@ import {
   type DatastoreConfig,
   DEFAULT_DATASTORE_SUBDIRS,
   isCustomDatastoreConfig,
+  isRunLogFile,
 } from "../../domain/datastore/datastore_config.ts";
 import { v3RenameTraces } from "../../infrastructure/datastore_v3/stray_rename_markers.ts";
 import { dirHasFiles } from "../../infrastructure/persistence/directory_merge.ts";
@@ -170,7 +171,12 @@ export async function findUnmigratedData(
   const directories: string[] = [];
   for (const subdir of DEFAULT_DATASTORE_SUBDIRS) {
     try {
-      if (await dirHasFiles(join(basePath, subdir))) directories.push(subdir);
+      // run logs stay in the checkout whatever the namespace
+      const held = await dirHasFiles(
+        join(basePath, subdir),
+        (name) => isRunLogFile(subdir, name),
+      );
+      if (held) directories.push(subdir);
     } catch {
       // absent, as it is once migrated
     }

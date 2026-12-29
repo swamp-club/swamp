@@ -22,6 +22,7 @@ import { join } from "@std/path";
 import { ensureDir, exists } from "@std/fs";
 import {
   dirContents,
+  dirHasFiles,
   findFileCollisions,
   mergeDirInto,
   removeCatalogFiles,
@@ -474,5 +475,28 @@ Deno.test("removeCatalogFiles: a missing directory removes nothing", async () =>
       await removeCatalogFiles(join(root, "ns", "data"), join(root, "data")),
       0,
     );
+  });
+});
+
+Deno.test("mergeDirInto: a left file stays, also in a directory the destination lacks, and a directory of only left files is not created there", async () => {
+  await withTempDir(async (root) => {
+    const src = join(root, "src");
+    const dst = join(root, "dst");
+    await ensureDir(join(src, "mixed"));
+    await ensureDir(join(src, "logs"));
+    await ensureDir(dst);
+    await Deno.writeTextFile(join(src, "mixed", "a.yaml"), "a");
+    await Deno.writeTextFile(join(src, "mixed", "a.log"), "log");
+    await Deno.writeTextFile(join(src, "logs", "b.log"), "log");
+
+    const isLog = (name: string) => name.endsWith(".log");
+    assertEquals(await findFileCollisions(src, dst, isLog), []);
+    await mergeDirInto(src, dst, isLog);
+
+    assertEquals(await Deno.readTextFile(join(dst, "mixed", "a.yaml")), "a");
+    assertEquals(await dirHasFiles(src, isLog), false);
+    assertEquals(await Deno.readTextFile(join(src, "mixed", "a.log")), "log");
+    assertEquals(await Deno.readTextFile(join(src, "logs", "b.log")), "log");
+    assertEquals([...Deno.readDirSync(dst)].map((e) => e.name), ["mixed"]);
   });
 });

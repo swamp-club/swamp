@@ -18,18 +18,20 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { ensureDir, exists } from "@std/fs";
-import { basename, join } from "@std/path";
+import { ensureDir, exists, walk } from "@std/fs";
+import { basename, dirname, join, relative, SEPARATOR } from "@std/path";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import {
   datastoreNamespaceMigrate,
   INFRASTRUCTURE_FILES,
+  type NamespaceMigrateDeps,
   type NamespaceMigrateEvent,
 } from "../src/libswamp/datastores/namespace_migrate.ts";
 import { collect } from "../src/libswamp/testing.ts";
 import { DEFAULT_DATASTORE_SUBDIRS } from "../src/domain/datastore/datastore_config.ts";
 import {
   dirContents,
+  dirHasFiles,
   findFileCollisions,
   mergeDirInto,
   removeCatalogFiles,
@@ -82,18 +84,19 @@ async function dirExists(path: string): Promise<boolean> {
 
 async function dirSize(
   path: string,
+  ignore: (name: string) => boolean = () => false,
 ): Promise<{ fileCount: number; totalBytes: number }> {
   let fileCount = 0;
   let totalBytes = 0;
   try {
     for await (const entry of Deno.readDir(path)) {
-      if (entry.isFile) {
+      if (entry.isFile && !ignore(entry.name)) {
         fileCount++;
         const stat = await Deno.stat(join(path, entry.name));
         totalBytes += stat.size;
       }
       if (entry.isDirectory) {
-        const sub = await dirSize(join(path, entry.name));
+        const sub = await dirSize(join(path, entry.name), ignore);
         fileCount += sub.fileCount;
         totalBytes += sub.totalBytes;
       }
@@ -113,8 +116,12 @@ function buildDeps(
   catalogStore: CatalogStore,
   directories: readonly string[] = DEFAULT_DATASTORE_SUBDIRS,
   liveCatalogDir: string = join(dsPath, "data"),
-) {
+  isCheckoutLocal = false,
+): NamespaceMigrateDeps {
   return {
+    isCheckoutLocal,
+    dirHasFiles: async (path, ignore) =>
+      await dirExists(path) && await dirHasFiles(path, ignore),
     getDatastorePath: () => dsPath,
     getNamespace: () => namespace,
     getDatastoreDirectories: () => directories,
@@ -130,8 +137,7 @@ function buildDeps(
     dirSize,
     renameDir: (source: string, destination: string) =>
       Deno.rename(source, destination),
-    findFileCollisions: (source: string, destination: string) =>
-      findFileCollisions(source, destination),
+    findFileCollisions,
     compareFiles: async (a: string, b: string) => {
       try {
         const [aBytes, bBytes] = await Promise.all([
@@ -148,8 +154,7 @@ function buildDeps(
       }
     },
     removeFile: (path: string) => Deno.remove(path),
-    mergeDirInto: (source: string, destination: string) =>
-      mergeDirInto(source, destination),
+    mergeDirInto,
     ensureDir: (path: string) => ensureDir(path),
     removeOrphanedCatalogFiles: (namespaceDataDir: string) =>
       removeCatalogFiles(namespaceDataDir, liveCatalogDir),
@@ -686,5 +691,131 @@ Deno.test("namespace migrate: reverse deletes a namespace data directory holding
 
     assertEquals(migrated(await migrate({ confirm: true, reverse: true })), []);
     assertEquals(await exists(namespaceData), false);
+  });
+});
+
+const LOG = "command/shell/execute/m-1.log";
+const RECORD = "command/shell/execute/m-1.yaml";
+
+async function writeUnder(root: string, files: Record<string, string>) {
+  for (const [path, content] of Object.entries(files)) {
+    const file = join(root, ...path.split("/"));
+    await ensureDir(dirname(file));
+    await Deno.writeTextFile(file, content);
+  }
+}
+
+async function filesUnder(root: string): Promise<string[]> {
+  const found: string[] = [];
+  for await (const entry of walk(root, { includeDirs: false })) {
+    found.push(relative(root, entry.path).split(SEPARATOR).join("/"));
+  }
+  return found.filter((path) => !path.startsWith("data/")).sort();
+}
+
+/** a repository-local datastore: its base is the checkout's own .swamp */
+async function withCheckoutLocal(
+  files: Record<string, string>,
+  fn: (
+    base: string,
+    migrate: (
+      input: { reverse?: boolean; confirm?: boolean },
+    ) => Promise<NamespaceMigrateEvent[]>,
+  ) => Promise<void>,
+): Promise<void> {
+  await withTempDir(async (root) => {
+    const repoDir = join(root, "repo");
+    const base = join(repoDir, ".swamp");
+    await writeUnder(base, files);
+    const catalog = new CatalogStore(catalogDbPath(repoDir));
+    try {
+      const deps = buildDeps(base, "team", catalog, undefined, undefined, true);
+      await fn(
+        base,
+        ({ reverse = false, confirm = true }) =>
+          collect<NamespaceMigrateEvent>(
+            datastoreNamespaceMigrate(createLibSwampContext(), deps, {
+              confirm,
+              reverse,
+            }),
+          ),
+      );
+    } finally {
+      catalog.close();
+    }
+  });
+}
+
+Deno.test("namespace migrate: run logs stay in the checkout both ways, and a run between the two does not block the way back (swamp-club#6595)", async () => {
+  await withCheckoutLocal({
+    [`outputs/${RECORD}`]: "id: 1",
+    [`outputs/${LOG}`]: "one",
+    "workflow-runs/wf/run.log": "wf",
+  }, async (base, migrate) => {
+    const forward = await migrate({});
+    assertEquals(forward.at(-1)?.kind, "completed", JSON.stringify(forward));
+    assertEquals(await filesUnder(base), [
+      `outputs/${LOG}`,
+      `team/outputs/${RECORD}`,
+      "workflow-runs/wf/run.log",
+    ]);
+    const preview = forward.find((e) => e.kind === "preview");
+    assertEquals(preview?.data.totalFiles, 1);
+
+    await writeUnder(base, {
+      "outputs/command/shell/execute/m-2.log": "two",
+      "team/outputs/command/shell/execute/m-2.yaml": "id: 2",
+    });
+    const back = await migrate({ reverse: true });
+    assertEquals(back.at(-1)?.kind, "completed", JSON.stringify(back));
+    assertEquals(await filesUnder(base), [
+      `outputs/${LOG}`,
+      `outputs/${RECORD}`,
+      "outputs/command/shell/execute/m-2.log",
+      "outputs/command/shell/execute/m-2.yaml",
+      "workflow-runs/wf/run.log",
+    ]);
+  });
+});
+
+Deno.test("namespace migrate: a re-run puts back run logs an earlier version moved, a preview only counts them, and the checkout's own copy wins (swamp-club#6595)", async () => {
+  await withCheckoutLocal({
+    [`team/outputs/${RECORD}`]: "id: 1",
+    [`team/outputs/${LOG}`]: "one",
+    "team/outputs/command/shell/execute/m-2.log": "moved",
+    "outputs/command/shell/execute/m-2.log": "own",
+  }, async (base, migrate) => {
+    const before = await filesUnder(base);
+    const preview = (await migrate({ confirm: false }))[0];
+    assertEquals(preview.kind === "preview" && preview.data.runLogsReturned, 2);
+    assertEquals(await filesUnder(base), before);
+
+    const last = (await migrate({})).at(-1);
+    assertEquals(last?.kind === "completed" && last.data.runLogsReturned, 1);
+    assertEquals(await filesUnder(base), [
+      `outputs/${LOG}`,
+      "outputs/command/shell/execute/m-2.log",
+      `team/outputs/${RECORD}`,
+      "team/outputs/command/shell/execute/m-2.log",
+    ]);
+    assertEquals(
+      await Deno.readTextFile(
+        join(base, "outputs/command/shell/execute/m-2.log"),
+      ),
+      "own",
+    );
+  });
+});
+
+Deno.test("namespace migrate: the way back still refuses real records at the root, run logs or not (swamp-club#6595)", async () => {
+  await withCheckoutLocal({
+    [`team/outputs/${RECORD}`]: "id: 1",
+    [`outputs/${LOG}`]: "one",
+    "outputs/command/shell/execute/other.yaml": "id: 9",
+  }, async (base, migrate) => {
+    const before = await filesUnder(base);
+    const last = (await migrate({ reverse: true })).at(-1);
+    assertEquals(last?.kind, "error");
+    assertEquals(await filesUnder(base), before);
   });
 });

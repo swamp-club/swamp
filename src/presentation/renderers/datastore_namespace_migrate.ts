@@ -39,6 +39,16 @@ class LogNamespaceMigrateRenderer implements Renderer<NamespaceMigrateEvent> {
   handlers(): EventHandlers<NamespaceMigrateEvent> {
     return {
       preview: (e) => {
+        const logs = e.data.runLogsReturned;
+        if (e.data.directories.length === 0 && logs) {
+          writeOutput(
+            e.data.confirm
+              ? `Put ${logs} run log(s) back in the checkout.`
+              : `${logs} run log(s) in the namespace directory belong in the ` +
+                `checkout. ${yellow("Add --confirm to put them back.")}`,
+          );
+          return;
+        }
         if (e.data.directories.length === 0) {
           const hint = e.data.reverse
             ? " If data was pushed to a remote, run 'swamp datastore sync --pull' first."
@@ -72,6 +82,8 @@ class LogNamespaceMigrateRenderer implements Renderer<NamespaceMigrateEvent> {
             formatBytes(e.data.totalBytes)
           }`,
         );
+
+        if (logs) lines.push(`Run logs put back in the checkout: ${logs}`);
 
         if (!e.data.confirm) {
           lines.push("", yellow("Add --confirm to execute this migration."));

@@ -24,6 +24,8 @@ import { validationFailed } from "../errors.ts";
 import {
   CATALOG_FILE_NAMES,
   DEFAULT_DATASTORE_SUBDIRS,
+  isRunLogFile,
+  RUN_LOG_SUBDIRS,
 } from "../../domain/datastore/datastore_config.ts";
 import {
   namespaceCollidesWithLayout,
@@ -48,6 +50,8 @@ export interface NamespaceMigratePreviewData {
   totalFiles: number;
   totalBytes: number;
   isExtensionDatastore: boolean;
+  /** logs an earlier version moved into the namespace, put back in the checkout */
+  runLogsReturned?: number;
 }
 
 export interface NamespaceMigrateProgressData {
@@ -71,6 +75,8 @@ export interface NamespaceMigrateCompletedData {
   totalFiles: number;
   totalBytes: number;
   isExtensionDatastore: boolean;
+  /** logs an earlier version moved into the namespace, put back in the checkout */
+  runLogsReturned?: number;
 }
 
 export type NamespaceMigrateEvent =
@@ -143,18 +149,30 @@ export interface NamespaceMigrateDeps {
   getDatastorePath: () => string;
   getNamespace: () => string | undefined;
   getDatastoreDirectories: () => readonly string[];
+  /** true when the datastore is the checkout's .swamp, where its run logs live */
+  isCheckoutLocal: boolean;
   dirExists: (path: string) => Promise<boolean>;
   dirHasDataFiles: (path: string) => Promise<boolean>;
   dirContents: (path: string) => Promise<DirContents>;
-  dirSize: (path: string) => Promise<DirSize>;
+  dirSize: (
+    path: string,
+    ignore?: (name: string) => boolean,
+  ) => Promise<DirSize>;
+  /** false when the directory is absent */
+  dirHasFiles: (
+    path: string,
+    ignore: (name: string) => boolean,
+  ) => Promise<boolean>;
   renameDir: (source: string, destination: string) => Promise<void>;
   mergeDirInto: (
     source: string,
     destination: string,
+    leave?: (name: string) => boolean,
   ) => Promise<MergeDirResult>;
   findFileCollisions: (
     source: string,
     destination: string,
+    leave?: (name: string) => boolean,
   ) => Promise<string[]>;
   compareFiles: (a: string, b: string) => Promise<boolean>;
   removeFile: (path: string) => Promise<void>;
@@ -241,6 +259,51 @@ export async function* datastoreNamespaceMigrate(
 
       const directories: SubdirPreview[] = [];
       const sourcesHoldingCatalog = new Set<string>();
+      const sourcesHoldingLogs = new Set<string>();
+      // records name a log by its path in the checkout, so it never moves with them
+      const runLogOf = (subdir: string) =>
+        deps.isCheckoutLocal && RUN_LOG_SUBDIRS.includes(subdir)
+          ? (name: string) => isRunLogFile(subdir, name)
+          : undefined;
+      const strandedLogs: { source: string; destination: string }[] = [];
+      let runLogsReturned = 0;
+      if (!input.reverse) {
+        for (const subdir of RUN_LOG_SUBDIRS) {
+          const isLog = runLogOf(subdir);
+          if (!isLog) continue;
+          const source = join(datastorePath, namespace, subdir);
+          const { fileCount } = await deps.dirSize(
+            source,
+            (name) => !isLog(name),
+          );
+          if (fileCount === 0) continue;
+          runLogsReturned += fileCount;
+          strandedLogs.push({
+            source,
+            destination: join(datastorePath, subdir),
+          });
+        }
+      }
+      const returned = () => runLogsReturned > 0 ? { runLogsReturned } : {};
+      const returnRunLogs = async (): Promise<void> => {
+        for (const { source, destination } of strandedLogs) {
+          await deps.ensureDir(destination);
+          const { skippedPaths } = await deps.mergeDirInto(
+            source,
+            destination,
+            (name) => !name.endsWith(".log"),
+          );
+          runLogsReturned -= skippedPaths.length;
+          for (const path of skippedPaths) {
+            ctx.logger
+              .warn`Left run log ${path} in ${source}: the checkout already has one`;
+          }
+        }
+        if (runLogsReturned > 0) {
+          ctx.logger
+            .debug`Put ${runLogsReturned} run log(s) back in the checkout`;
+        }
+      };
       const allCollisions: Array<{ subdir: string; paths: string[] }> = [];
       const identicalCollisions: Array<{
         subdir: string;
@@ -271,9 +334,21 @@ export async function* datastoreNamespaceMigrate(
           sourcesHoldingCatalog.add(subdir);
         }
 
+        const isLog = runLogOf(subdir);
+        const left = input.reverse ? undefined : isLog;
+        if (left && await deps.dirHasFiles(source, (name) => !left(name))) {
+          if (!await deps.dirHasFiles(source, left)) {
+            ctx.logger.debug`Skipping ${subdir}: source holds only run logs`;
+            continue;
+          }
+          sourcesHoldingLogs.add(subdir);
+        }
+
         if (
           input.reverse && !MERGEABLE_ON_REVERSE.has(subdir) &&
-          await deps.dirHasDataFiles(destination)
+          (isLog
+            ? await deps.dirHasFiles(destination, isLog)
+            : await deps.dirHasDataFiles(destination))
         ) {
           yield {
             kind: "error",
@@ -290,6 +365,7 @@ export async function* datastoreNamespaceMigrate(
           const collidingPaths = await deps.findFileCollisions(
             source,
             destination,
+            left,
           );
           if (collidingPaths.length > 0) {
             const nonIdentical: string[] = [];
@@ -313,7 +389,7 @@ export async function* datastoreNamespaceMigrate(
           }
         }
 
-        const size = await deps.dirSize(source);
+        const size = await deps.dirSize(source, left);
         directories.push({
           subdir,
           source,
@@ -344,7 +420,10 @@ export async function* datastoreNamespaceMigrate(
       }
 
       if (directories.length === 0) {
-        if (input.confirm) await removeOrphanedCatalog();
+        if (input.confirm) {
+          await removeOrphanedCatalog();
+          await returnRunLogs();
+        }
         yield {
           kind: "preview",
           data: {
@@ -356,6 +435,7 @@ export async function* datastoreNamespaceMigrate(
             totalFiles: 0,
             totalBytes: 0,
             isExtensionDatastore: deps.isExtensionDatastore,
+            ...returned(),
           },
         };
         yield {
@@ -368,6 +448,7 @@ export async function* datastoreNamespaceMigrate(
             totalFiles: 0,
             totalBytes: 0,
             isExtensionDatastore: deps.isExtensionDatastore,
+            ...returned(),
           },
         };
         return;
@@ -393,6 +474,7 @@ export async function* datastoreNamespaceMigrate(
           totalFiles,
           totalBytes,
           isExtensionDatastore: deps.isExtensionDatastore,
+          ...returned(),
         },
       };
 
@@ -407,6 +489,7 @@ export async function* datastoreNamespaceMigrate(
             totalFiles: 0,
             totalBytes: 0,
             isExtensionDatastore: deps.isExtensionDatastore,
+            ...returned(),
           },
         };
         return;
@@ -426,14 +509,16 @@ export async function* datastoreNamespaceMigrate(
       for (const dir of directories) {
         try {
           await deps.ensureDir(dirname(dir.destination));
-          // A source holding the catalog is merged, never renamed whole, so
-          // the catalog stays where it is.
-          const leaveCatalog = sourcesHoldingCatalog.has(dir.subdir);
-          if (leaveCatalog) await deps.ensureDir(dir.destination);
-          if (leaveCatalog || await deps.dirExists(dir.destination)) {
+          // A source holding the catalog or run logs is merged, never renamed
+          // whole, so they stay where they are.
+          const leaveSome = sourcesHoldingCatalog.has(dir.subdir) ||
+            sourcesHoldingLogs.has(dir.subdir);
+          if (leaveSome) await deps.ensureDir(dir.destination);
+          if (leaveSome || await deps.dirExists(dir.destination)) {
             const result = await deps.mergeDirInto(
               dir.source,
               dir.destination,
+              input.reverse ? undefined : runLogOf(dir.subdir),
             );
             if (result.skipped > 0) {
               yield {
@@ -481,6 +566,7 @@ export async function* datastoreNamespaceMigrate(
       }
 
       await removeOrphanedCatalog();
+      await returnRunLogs();
 
       deps.invalidateCatalog();
       ctx.logger.info("Catalog invalidated — will rebuild on next access");
@@ -513,6 +599,7 @@ export async function* datastoreNamespaceMigrate(
           totalFiles,
           totalBytes,
           isExtensionDatastore: deps.isExtensionDatastore,
+          ...returned(),
         },
       };
     })(),

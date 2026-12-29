@@ -42,7 +42,9 @@ function makeDeps(
     dirExists: () => Promise.resolve(false),
     dirHasDataFiles: () => Promise.resolve(false),
     dirContents: () => Promise.resolve({ catalogFiles: 0, otherEntries: 1 }),
+    isCheckoutLocal: false,
     dirSize: () => Promise.resolve({ fileCount: 0, totalBytes: 0 }),
+    dirHasFiles: () => Promise.resolve(false),
     renameDir: () => Promise.resolve(),
     mergeDirInto: (): Promise<MergeDirResult> =>
       Promise.resolve({ moved: 0, skipped: 0, skippedPaths: [] }),

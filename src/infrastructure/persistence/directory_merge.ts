@@ -25,9 +25,15 @@ import type {
   MergeDirResult,
 } from "../../libswamp/datastores/namespace_migrate.ts";
 
+/** names a file that stays where it is */
+export type LeaveFile = (name: string) => boolean;
+
+const leaveNothing: LeaveFile = () => false;
+
 export async function findFileCollisions(
   source: string,
   destination: string,
+  leave: LeaveFile = leaveNothing,
 ): Promise<string[]> {
   const collisions: string[] = [];
   const walkRecursive = async (
@@ -53,7 +59,7 @@ export async function findFileCollisions(
         } catch {
           // Destination doesn't exist — no collision
         }
-      } else {
+      } else if (!leave(entry.name)) {
         try {
           await Deno.stat(dstPath);
           collisions.push(relPath);
@@ -70,8 +76,12 @@ export async function findFileCollisions(
 export async function mergeDirInto(
   source: string,
   destination: string,
+  leave: LeaveFile = leaveNothing,
 ): Promise<MergeDirResult> {
   const skippedPaths: string[] = [];
+  // a directory with none is renamed whole, as it always was
+  const holdsLeft = async (dir: string) =>
+    leave !== leaveNothing && await dirHasFiles(dir, (name) => !leave(name));
   const mergeRecursive = async (
     src: string,
     dst: string,
@@ -83,6 +93,8 @@ export async function mergeDirInto(
       if (isStagingEntryName(entry.name)) continue;
       // the catalog is repo-local and stays where it is
       if (!relPrefix && isCatalogFileName(entry.name)) continue;
+      const isTree = entry.isDirectory && !entry.isSymlink;
+      if (!isTree && leave(entry.name)) continue;
       const srcPath = join(src, entry.name);
       const dstPath = join(dst, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
@@ -93,7 +105,11 @@ export async function mergeDirInto(
       } catch {
         // doesn't exist
       }
-      if (!dstExists) {
+      if (!dstExists && isTree && await holdsLeft(srcPath)) {
+        if (!await dirHasFiles(srcPath, leave)) continue;
+        await Deno.mkdir(dstPath, { recursive: true });
+        moved += await mergeRecursive(srcPath, dstPath, relPath);
+      } else if (!dstExists) {
         try {
           await Deno.rename(srcPath, dstPath);
         } catch {
@@ -177,10 +193,13 @@ export async function removeCatalogFiles(
   return removed;
 }
 
-export async function dirHasFiles(dir: string): Promise<boolean> {
+export async function dirHasFiles(
+  dir: string,
+  ignore: LeaveFile = leaveNothing,
+): Promise<boolean> {
   for await (const entry of Deno.readDir(dir)) {
-    if (entry.isFile || entry.isSymlink) return true;
-    if (entry.isDirectory && await dirHasFiles(join(dir, entry.name))) {
+    if ((entry.isFile || entry.isSymlink) && !ignore(entry.name)) return true;
+    if (entry.isDirectory && await dirHasFiles(join(dir, entry.name), ignore)) {
       return true;
     }
   }
