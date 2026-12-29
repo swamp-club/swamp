@@ -21,7 +21,6 @@ import { runAsLocalCaller } from "../local_caller_access.ts";
 import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
 import { showNextStepOnce } from "../next_step_hints.ts";
 import { ServerVersionReplySchema } from "../../serve/reply_schemas.ts";
-import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
 import {
   checkLastEvaluation,
   lastEvaluatedDefinition,
@@ -43,6 +42,7 @@ import {
   cancelOnLeaseLost,
   catchUpDeferred,
   datastoreRootOf,
+  isLockLapse,
   libSwampContextForRepo,
   type ModelLockResult,
   pullModelsUnlocked,
@@ -148,6 +148,7 @@ import { resolveCliInitiatedBy } from "../auth_context.ts";
 import {
   DataVersionConflictError,
   isUnpublishedDataError,
+  ModelLockLostError,
   type WrittenVersion,
 } from "../../domain/datastore/datastore_sync_service.ts";
 import { watchV3ServeFeeds } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
@@ -981,7 +982,9 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             try {
               await pushWritten(locks);
             } catch (error) {
-              if (created) return warnCreatedUnpublished(created, error);
+              if (created && !(error instanceof ModelLockLostError)) {
+                return warnCreatedUnpublished(created, error);
+              }
               // a run that failed keeps its own exit, and a lease lapse
               // that stopped it is thrown once the root has ended
               if (runSucceeded || isUnpublishedDataError(error)) throw error;
@@ -1285,7 +1288,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           // a run the lapse stopped exits as the lapse, once its root committed;
           // one that finished first keeps its own exit
           const lapsed = modelLocks?.leaseLost?.reason;
-          if (lapsed instanceof ServeLeaseLapsedError && Deno.exitCode === 1) {
+          if (isLockLapse(lapsed) && Deno.exitCode === 1) {
             throw lapsed;
           }
           if (!finished) return;

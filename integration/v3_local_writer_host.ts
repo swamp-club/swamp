@@ -56,6 +56,7 @@ import {
   writerInstance,
 } from "../src/infrastructure/datastore_v3/writer_instance.ts";
 import { recordV3LeaseWaitsForTesting } from "../src/infrastructure/datastore_v3/v3_writer_lock.ts";
+import { thisKernelIdentity } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
 import { isCustomDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
 import { dirname, join } from "@std/path";
 import { modelLockKey } from "../src/libswamp/datastores/lock.ts";
@@ -577,6 +578,7 @@ export const localWriterHost: ProcessHost<
         acquiredAt: new Date().toISOString(),
         ttlMs: 3_600_000,
         nonce: crypto.randomUUID(),
+        process: await thisKernelIdentity(),
       }),
     );
   }

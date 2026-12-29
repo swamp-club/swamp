@@ -67,6 +67,7 @@ import { setV3BucketLockRoot } from "../src/infrastructure/persistence/datastore
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { createRepositoryContext } from "../src/infrastructure/persistence/repository_factory.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
+import { thisKernelIdentity } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
 import { createStepLockHook } from "../src/serve/deps.ts";
 
 await initializeLogging({});
@@ -404,18 +405,19 @@ async function writeLock(
 ): Promise<void> {
   const dir = join(fx.config.path, "data", TYPE, modelId);
   await Deno.mkdir(dir, { recursive: true });
-  await Deno.writeTextFile(
-    join(dir, ".lock"),
-    JSON.stringify({
-      holder: "someone@somewhere",
-      hostname: hostname(),
-      pid: Deno.pid,
-      acquiredAt: new Date().toISOString(),
-      ttlMs: 60_000,
-      nonce: crypto.randomUUID(),
-      ...info,
-    }),
-  );
+  const record = {
+    holder: "someone@somewhere",
+    hostname: hostname(),
+    pid: Deno.pid,
+    acquiredAt: new Date().toISOString(),
+    ttlMs: 60_000,
+    nonce: crypto.randomUUID(),
+    ...info,
+  };
+  const path = join(dir, ".lock");
+  await Deno.writeTextFile(path, JSON.stringify(record));
+  const writtenAt = new Date(record.acquiredAt);
+  await Deno.utime(path, writtenAt, writtenAt);
 }
 
 Deno.test("nested model lock refusal: an ancestor's lock whose nonce nobody awaits is waited on, whatever the tokens say", async () => {
@@ -455,7 +457,11 @@ Deno.test("nested model lock refusal: a dead parent's lock is reclaimed, not ref
     const modelId = crypto.randomUUID();
     // above every platform's pid limit, so no process can have it
     const gone = 2 ** 31 - 2;
-    await writeLock(fx, modelId, { pid: gone, nonce: "n" });
+    await writeLock(fx, modelId, {
+      pid: gone,
+      nonce: "n",
+      process: await thisKernelIdentity(),
+    });
     const taken = await acquireAsChild(
       fx,
       [{ modelType: TYPE, modelId }],

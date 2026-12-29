@@ -32,6 +32,11 @@ export interface LockInfo {
    */
   nonce?: string;
   /**
+   * places pid on the kernel that assigned it; written by another process, so
+   * read it through parseProcessIdentity. Without it nothing says which kernel the pid is from
+   */
+  process?: unknown;
+  /**
    * set when the lock is held but its holder is still writing it: holder,
    * hostname and pid are placeholders, there is no nonce, and it cannot be
    * force-released until readable

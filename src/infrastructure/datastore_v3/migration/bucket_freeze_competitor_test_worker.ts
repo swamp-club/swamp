@@ -34,7 +34,6 @@ self.onmessage = async (event: MessageEvent) => {
     ttlMs,
     maxWaitMs,
     retryIntervalMs: 50,
-    sameHostPidCheck: false,
   });
   try {
     const taking = lock.acquire();

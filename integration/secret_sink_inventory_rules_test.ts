@@ -552,6 +552,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/infrastructure/persistence/extension_update_check_repository.ts: FileExtensionUpdateCheckRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/file_lock.ts: FileLock": CONFIG_WRITE,
+    "src/infrastructure/persistence/file_lock.ts: fsLockFileOps":
+      "Creates and removes an empty probe file whose mtime reads the filesystem's clock; no content at all.",
     "src/infrastructure/persistence/filesystem_datastore_verifier.ts: FilesystemDatastoreVerifier":
       CONFIG_WRITE,
     "src/infrastructure/persistence/lockfile_repository.ts: LockfileRepository":

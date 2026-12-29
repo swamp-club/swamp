@@ -49,7 +49,7 @@ async function revertOnceStale(
 ): Promise<void> {
   const provider = {
     createLock: (_path: string, options?: Record<string, unknown>) =>
-      new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
+      new FileLock(lockRoot, options),
   } as unknown as DatastoreProvider;
   await waitFor(
     async () => {

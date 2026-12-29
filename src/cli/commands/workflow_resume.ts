@@ -19,7 +19,6 @@
 
 import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { ServerVersionReplySchema } from "../../serve/reply_schemas.ts";
-import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
 import { Command } from "@cliffy/command";
 import {
   type CommandContext,
@@ -32,6 +31,7 @@ import {
 import {
   cancelOnLeaseLost,
   createWorkflowRunClaims,
+  isLockLapse,
   requireInitializedRepoUnlocked,
   signalWaitsOf,
 } from "../repo_context.ts";
@@ -579,7 +579,7 @@ export async function resumeRunLocally(
   // a run the lapse stopped exits as the lapse, once its root committed;
   // one that finished first keeps its own exit
   const lapsed = stepLeaseLost.signal.reason;
-  if (lapsed instanceof ServeLeaseLapsedError && Deno.exitCode === 1) {
+  if (isLockLapse(lapsed) && Deno.exitCode === 1) {
     throw lapsed;
   }
   if (!finished) return;

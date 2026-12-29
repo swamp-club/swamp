@@ -163,7 +163,7 @@ async function withBucketRepo(
       createProvider: () =>
         ({
           createLock: (_path: string, options?: Record<string, unknown>) =>
-            new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
+            new FileLock(lockRoot, options),
           createVerifier: () => ({
             verify: () =>
               Promise.resolve({

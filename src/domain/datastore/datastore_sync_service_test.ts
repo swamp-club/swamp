@@ -158,6 +158,18 @@ Deno.test("ModelLockLostError: names each model, its current holder, and says no
   assertStringIncludes(err.message, "Run the method or workflow again");
 });
 
+Deno.test("ModelLockLostError: where nothing is pushed, says the run's data was kept and another run may have overlapped", () => {
+  const err = new ModelLockLostError([
+    { modelType: "t", modelId: "m", heldBy: { holder: "ann@b", pid: 7 } },
+  ], { dataKept: true });
+  assertEquals(err.code, "model_lock_lost");
+  assertStringIncludes(err.message, "t/m (now held by ann@b, pid 7)");
+  assertStringIncludes(err.message, "Another run may have worked on");
+  assertStringIncludes(err.message, "was kept");
+  assertEquals(err.message.includes("pushed"), false);
+  assertEquals(err.message.includes("discarded"), false);
+});
+
 Deno.test("ModelLockLostError: a lock that could not be read names the cause, claims no holder, and says nothing was pushed", () => {
   const err = new ModelLockLostError([
     { modelType: "aws/s3", modelId: "a1" },

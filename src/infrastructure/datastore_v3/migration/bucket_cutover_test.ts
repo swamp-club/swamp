@@ -133,7 +133,7 @@ async function world(): Promise<World> {
   };
   const provider = {
     createLock: (_path: string, lockOptions?: Record<string, unknown>) =>
-      new FileLock(lockRoot, { ...lockOptions, sameHostPidCheck: false }),
+      new FileLock(lockRoot, lockOptions),
     datastoreWideLease: true,
     datastoreControlPlaneStore: () => markerStore,
     storage: () => {

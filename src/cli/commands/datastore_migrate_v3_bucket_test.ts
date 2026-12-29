@@ -134,7 +134,6 @@ async function withWorld(
           createLock: (_path: string, lockOptions?: Record<string, unknown>) =>
             new FileLock(join(lockRoot, String(config.prefix ?? "root")), {
               ...lockOptions,
-              sameHostPidCheck: false,
             }),
           createVerifier: () => ({
             verify: () =>
