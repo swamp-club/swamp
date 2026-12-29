@@ -23,6 +23,7 @@ import { markErrorPaths } from "../../domain/errors.ts";
 import { LOCK_QUEUES_DIR } from "../../domain/datastore/datastore_config.ts";
 import { isProcessGone, processHostIdentity } from "../runtime/process.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
+import { isDirectoryGone } from "./directory_cleanup.ts";
 
 export const DEFAULT_TICKET_TTL_MS = 10_000;
 const TICKET_SUFFIX = ".ticket";
@@ -206,12 +207,6 @@ export function overrideTicketTtlForTesting(ttlMs: number): Disposable {
       state.ttlMs = undefined;
     },
   };
-}
-
-/** macOS can answer EINVAL for a create in a directory that is being removed */
-function isDirectoryGone(error: unknown): boolean {
-  return error instanceof Deno.errors.NotFound ||
-    (error as { code?: unknown } | null)?.code === "EINVAL";
 }
 
 export type QueuePosition =

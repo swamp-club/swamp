@@ -20,7 +20,10 @@
 import { dirname, join } from "@std/path";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import { atomicWriteFile } from "./atomic_write.ts";
-import { cleanupEmptyParentDirs } from "./directory_cleanup.ts";
+import {
+  cleanupEmptyParentDirs,
+  isDirectoryGone,
+} from "./directory_cleanup.ts";
 import { assertContainedPath } from "./safe_path.ts";
 
 const PARENT_ATTEMPTS = 5;
@@ -80,12 +83,10 @@ export class FileSystemControlPlaneStore implements ControlPlaneStore {
         await write();
         return;
       } catch (error) {
-        if (
-          !(error instanceof Deno.errors.NotFound) ||
-          attempt === PARENT_ATTEMPTS
-        ) {
-          throw error;
-        }
+        // a recursive mkdir answers EEXIST when the parent goes before its check
+        const parentGone = isDirectoryGone(error) ||
+          error instanceof Deno.errors.AlreadyExists;
+        if (!parentGone || attempt === PARENT_ATTEMPTS) throw error;
       }
     }
   }

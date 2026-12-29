@@ -24,6 +24,12 @@ import {
   findEscapingLink,
 } from "./safe_path.ts";
 
+/** macOS can answer EINVAL for a create in a directory that is being removed */
+export function isDirectoryGone(error: unknown): boolean {
+  return error instanceof Deno.errors.NotFound ||
+    (error as { code?: unknown } | null)?.code === "EINVAL";
+}
+
 export async function pruneOrphanFiles(
   orphanPaths: string[],
   repoDir: string,
