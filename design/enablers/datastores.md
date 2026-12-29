@@ -759,11 +759,14 @@ log knows which member forwarded each record (`dataRecordersOf`):
 - An unknown writer counts as someone else.
 - Data under a create this checkout had refused is left out too, on any v3
   datastore: a later run may bring it back.
-- `--include-others` takes all of it, for everyone.
+- `--include-others` takes all of it, for everyone. Data of a refused create
+  that never reached the datastore is not orphaned but hidden, so no prune takes
+  it: its files stay until a full rebuild of the read model.
 
 A team means the checkout writes through serve, serve answers the request, or
 the datastore is claimed. Without one nothing is left out, and an older serve
-prunes as it did before.
+prunes as it did before; the CLI warns when a serve does not say what it left
+out.
 
 Reclamation is irreversible and based on inference: a definition can be briefly
 absent during a branch switch or migration. So prune runs only when invoked,
@@ -4113,7 +4116,7 @@ gets:
 
 | The id | In lookups | A run by its name |
 |---|---|---|
-| Refused, no data in the log | Hidden: definition file and catalog rows | Uses the holder of the name, or makes a new behavior |
+| Refused, no data in the log | Hidden: definition file, data, runs | Uses the holder of the name, or makes a new behavior |
 | Refused, data in the log, name free | The data is shown, the definition is not | Online: saves the definition first, then runs, and says `Brought back`. Offline: refused |
 | Refused, data in the log, name taken | The data is shown, the definition is not | Uses the holder of the name |
 | Stopped | Shown | Refused (`definition_create_refused`), with the reason and the way out |
@@ -4126,8 +4129,12 @@ gets:
   is refused before it is written or queued, whatever asked for it.
 - An offline create of a name this checkout had refused before still runs, with a
   warning that it may be refused too.
-- `catalog_refused_reads_rules_test.ts` lists every catalog query and whether it
-  leaves these rows out.
+- The hidden data is left out of catalog reads, of the walks over data files and
+  of the lists of runs. Upkeep still sees it: rebuilds, and the reaper by run id.
+- The set is kept per checkout and namespace: one namespace's refresh says
+  nothing of another's.
+- `catalog_refused_reads_rules_test.ts` lists every catalog query, every caller
+  of a shared one and every definition read, and whether it leaves these out.
 
 Limits:
 

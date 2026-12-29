@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { Command } from "@cliffy/command";
+import { configure } from "@logtape/logtape";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 
 await initializeLogging({});
@@ -73,4 +75,76 @@ Deno.test("data command registers the prune subcommand", async () => {
   const dataCommand = await createDataCommand();
   const prune = dataCommand.getCommand("prune");
   assertEquals(prune !== undefined, true);
+});
+
+Deno.test("dataPruneCommand - a server that does not say what it left out is warned about, one that does is not (swamp-club#6615)", async () => {
+  const { dataPruneCommand } = await import("./data_prune.ts");
+  const pruneAgainst = async (reply: Record<string, unknown>) => {
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) => {
+        const { socket, response } = Deno.upgradeWebSocket(req);
+        socket.onmessage = (event) => {
+          const { type, id } = JSON.parse(event.data as string);
+          const payload = {
+            data: {
+              modelsReclaimed: 1,
+              dataEntriesReclaimed: 1,
+              versionsDeleted: 1,
+              bytesReclaimed: 1,
+              dryRun: false,
+              reclaimedModels: [],
+              walPagesTotal: 0,
+              walPagesCheckpointed: 0,
+              ...reply,
+            },
+          };
+          socket.send(JSON.stringify({ type, id, payload }));
+        };
+        return response;
+      },
+    );
+    const logs: string[] = [];
+    await configure({
+      sinks: { capture: ({ message }) => logs.push(message.join("")) },
+      loggers: [
+        { category: [], lowestLevel: "warning", sinks: ["capture"] },
+        { category: ["logtape", "meta"], lowestLevel: "fatal", sinks: [] },
+      ],
+      reset: true,
+    });
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await new Command()
+        .globalOption("--json", "JSON output")
+        .command("prune", dataPruneCommand)
+        .parse([
+          "prune",
+          "--json",
+          "--server",
+          `ws://127.0.0.1:${server.addr.port}`,
+          "--token",
+          "test.token",
+        ]);
+    } finally {
+      console.log = originalLog;
+      await initializeLogging({ _reset: true });
+      await server.shutdown();
+    }
+    return logs.join("\n").includes("does not tell whose data it prunes");
+  };
+  assertEquals(await pruneAgainst({}), true);
+  assertEquals(await pruneAgainst({ leftOut: [] }), false);
+});
+
+Deno.test("dataPruneCommand - --include-others says it takes only data in the datastore (swamp-club#6615)", async () => {
+  const { dataPruneCommand } = await import("./data_prune.ts");
+  const option = dataPruneCommand.getOptions().find(({ name }) =>
+    name === "include-others"
+  );
+  assertStringIncludes(
+    option!.description,
+    "data in the datastore whose behavior this checkout had refused",
+  );
 });

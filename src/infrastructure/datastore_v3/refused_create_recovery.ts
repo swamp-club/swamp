@@ -56,7 +56,9 @@ export function refusedCreateRecovery(
   const { repoDir, namespace, outbox } = store;
   return {
     async find(type, id): Promise<RefusedCreateFound | undefined> {
-      if (refusedDefinitionsOf(repoDir)?.ids.has(id) !== true) return undefined;
+      if (refusedDefinitionsOf(repoDir, namespace)?.ids.has(id) !== true) {
+        return undefined;
+      }
       if (offline()) return { kind: "offline" };
       const queued = await queuedDefinitions(store, id);
       const last = queued.at(-1);
@@ -81,7 +83,9 @@ export function refusedCreateRecovery(
       };
     },
     async refusedBefore(type, name) {
-      if (refusedDefinitionsOf(repoDir) === undefined || !offline()) {
+      if (
+        refusedDefinitionsOf(repoDir, namespace) === undefined || !offline()
+      ) {
         return false;
       }
       return (await outbox.refusedCreates(namespace)).some((create) =>

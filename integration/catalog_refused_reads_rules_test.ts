@@ -32,22 +32,26 @@ const CATALOG_STORE = join(
   "catalog_store.ts",
 );
 
-type Label = "filtered" | `maintenance, because ${string}`;
+type Label =
+  | "filtered"
+  | `filtered by its callers, ${string}`
+  | `maintenance, because ${string}`;
 
 const FLAGS = "maintenance, because it works out which version is latest";
 const ROWS = "maintenance, because it adds, replaces or removes rows";
 const ONE_NAME =
   "maintenance, because it asks for one data name of an owner already found";
 const RETENTION = "maintenance, because it picks what retention may remove";
+const IN_CALLERS = "filtered by its callers, as SHARED_ROWS says";
 const HEALTH = "maintenance, because it counts rows for doctor or a check";
 
 /** by the method or constant that holds it: how many queries, and which kind */
 const QUERIES: Record<string, readonly [number, Label]> = {
-  iterateKeysetRowsOf: [1, "filtered"],
-  iterateSortedRowsOf: [1, "filtered"],
+  iterateKeysetRowsOf: [1, IN_CALLERS],
+  iterateSortedRowsOf: [1, IN_CALLERS],
   findLatestRow: [1, "filtered"],
   recordedOwners: [1, "filtered"],
-  OWNERS_BY_MODEL_NAME_SQL: [1, "filtered"],
+  OWNERS_BY_MODEL_NAME_SQL: [1, IN_CALLERS],
   findLatestRowsBySpecName: [2, "filtered"],
   distinctValues: [1, "filtered"],
 
@@ -61,7 +65,7 @@ const QUERIES: Record<string, readonly [number, Label]> = {
   countDuplicateLatest: [2, FLAGS],
   enforceUniqueLatestInChunks: [2, FLAGS],
 
-  PENDING_ROWS_SQL: [1, ROWS],
+  PENDING_ROWS_SQL: [1, IN_CALLERS],
   "#upsertNewVersionRows": [2, ROWS],
   "#insertNameRows": [1, ROWS],
   replaceModelRows: [2, ROWS],
@@ -98,20 +102,66 @@ const QUERIES: Record<string, readonly [number, Label]> = {
   versionRowCounts: [1, HEALTH],
 };
 
+/** who reads the rows of a helper or shared query above, which filter nothing */
+const SHARED_ROWS: Record<string, readonly [number, Label]> = {
+  // the store's and its snapshot's
+  iterate: [2, "filtered"],
+  iterateFiltered: [2, "filtered"],
+  iterateSorted: [2, "filtered"],
+  ownersByModelName: [1, "filtered"],
+  iterateNamespace: [1, ROWS],
+  pendingRows: [1, ROWS],
+  // helpers over helpers
+  iterateRowsOf: [1, IN_CALLERS],
+  iterateFilteredRowsOf: [1, IN_CALLERS],
+};
+
+const DEFINITIONS = join(
+  SRC_DIR,
+  "infrastructure",
+  "persistence",
+  "yaml_definition_repository.ts",
+);
+
+const FOUND_FILE = "maintenance, because it looks at a file already found";
+const WRITE = "maintenance, because a save replaces the file it reads";
+
+/** where the definition repository reads a file, or takes an index's answer */
+const DEFINITION_READS: Record<string, readonly [number, Label]> = {
+  findById: [1, "filtered"],
+  readFound: [1, "filtered"],
+  holdsLeftover: [1, "filtered"],
+  locateAutoDefinitionById: [2, "filtered"],
+  locateByIdInDir: [1, "filtered"],
+  findByIdFromIndex: [1, "filtered"],
+  lookUpInIndex: [1, "filtered"],
+  readDefinitionEntry: [1, "filtered"],
+  readDeclared: [1, "filtered"],
+
+  renamedPath: [1, WRITE],
+  declaresOther: [1, WRITE],
+  readMergeSource: [2, WRITE],
+  readDefinitionText: [1, FOUND_FILE],
+};
+
 const HOLDER =
   /^(?: {2}(?:(?:async|private|static) )*(\*?#?[A-Za-z]+)(?:<.*>)?\(|(?:export )?(?:async )?function\*? ?([A-Za-z]+)|(?:export )?const ([A-Za-z_]+))/;
 
-function queriesByHolder(source: string): Record<string, number> {
+/** what each method or constant has of a pattern; its own declaration is none */
+function countByHolder(source: string, wanted: RegExp): Record<string, number> {
   const counts: Record<string, number> = {};
   let holder = "";
   for (const line of source.split("\n")) {
     const match = line.match(HOLDER);
     if (match !== null) holder = match.slice(1).find((g) => g !== undefined)!;
-    if (/\bFROM catalog\b/.test(line)) {
-      counts[holder] = (counts[holder] ?? 0) + 1;
-    }
+    if (/^(?:export )?(?:async )?function/.test(line)) continue;
+    if (wanted.test(line)) counts[holder] = (counts[holder] ?? 0) + 1;
   }
   return counts;
+}
+
+function queriesByHolder(source: string): Record<string, number> {
+  return countByHolder(source, /\bFROM catalog\b/);
 }
 
 Deno.test("catalog reads: every query over the catalog says whether it leaves out what a refused create left (swamp-club#6615)", async () => {
@@ -135,3 +185,54 @@ Deno.test("catalog reads: a query in a new method is counted under it", () => {
     { findNew: 1 },
   );
 });
+
+Deno.test("catalog reads: every caller of a shared query says whether it leaves out what a refused create left (swamp-club#6615)", async () => {
+  const source = await Deno.readTextFile(CATALOG_STORE);
+  assertEquals(
+    countByHolder(
+      source,
+      /\biterate\w*RowsOf\(|\((?:OWNERS_BY_MODEL_NAME|PENDING_ROWS)_SQL\)/,
+    ),
+    Object.fromEntries(
+      Object.entries(SHARED_ROWS).map(([holder, [count]]) => [holder, count]),
+    ),
+    "a caller of an unfiltered helper or shared query was added, moved or " +
+      "removed. Label it in SHARED_ROWS. One that answers a user is " +
+      "'filtered': pass the rows through #visible.",
+  );
+  assertFiltered(source, SHARED_ROWS, /\bvisibleRows\(|\.#visible(?:In)?\(/);
+});
+
+Deno.test("definition reads: every file or index read says whether it leaves out what a refused create left (swamp-club#6615)", async () => {
+  const source = await Deno.readTextFile(DEFINITIONS);
+  assertEquals(
+    countByHolder(
+      source,
+      /Deno\.readTextFile\(|\breadDefinitionData\(|\bparseDefinitionText\(|[iI]ndex\.find\w+\(/,
+    ),
+    Object.fromEntries(
+      Object.entries(DEFINITION_READS).map((
+        [holder, [count]],
+      ) => [holder, count]),
+    ),
+    "a read of a definition file or index was added, moved or removed. Label " +
+      "it in DEFINITION_READS. One that answers a lookup is 'filtered': ask " +
+      "isLeftover, or read through readFound.",
+  );
+  assertFiltered(source, DEFINITION_READS, /\bthis\.isLeftover\(/);
+});
+
+/** a holder labelled filtered has the filter itself, once per caller at least */
+function assertFiltered(
+  source: string,
+  reads: Record<string, readonly [number, Label]>,
+  filter: RegExp,
+): void {
+  const filters = countByHolder(source, filter);
+  assertEquals(
+    Object.entries(reads).filter(([, [, label]]) => label === "filtered")
+      .map(([holder]) => holder).filter((holder) => !filters[holder]),
+    [],
+    "labelled 'filtered', but the filter is not there",
+  );
+}

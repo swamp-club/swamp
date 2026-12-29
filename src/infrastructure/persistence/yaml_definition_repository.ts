@@ -66,7 +66,8 @@ import {
 import { assertSafePath } from "./safe_path.ts";
 import {
   isRefusedLeftover,
-  refusedDefinitionsOf,
+  namespaceOfCachePath,
+  refusedByNamespace,
   runRefusalOf,
 } from "./refused_definitions.ts";
 import { parseDefinitionText } from "./definition_file_parse.ts";
@@ -265,7 +266,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   private async holdsLeftover(path: string): Promise<boolean> {
-    if (refusedDefinitionsOf(this.repoDir) === undefined) return false;
+    if (refusedByNamespace(this.repoDir) === undefined) return false;
     const data = await readDefinitionData(path).catch(() => null);
     return this.isLeftover(path, data?.id);
   }
@@ -905,7 +906,13 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   runRefusal(id: string): Error | undefined {
-    return runRefusalOf(this.repoDir, id);
+    const namespace = namespaceOfCachePath(
+      this.repoDir,
+      this.secondaryBaseDir ?? this.baseDir,
+    );
+    return namespace === undefined
+      ? undefined
+      : runRefusalOf(this.repoDir, namespace, id);
   }
 
   async isAutoDefinition(

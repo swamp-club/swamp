@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  namespaceOfCachePath,
+  refusedByNamespace,
+} from "./refused_definitions.ts";
 import { ensureDir } from "@std/fs";
 import {
   currentDiagnosticTally,
@@ -411,6 +415,16 @@ export class YamlOutputRepository implements OutputRepository {
     this.summaries = new OutputSummaryIndex(repoDir, this.baseDir);
   }
 
+  /** ids whose runs here never reached the datastore, as data reads hide them */
+  #hiddenDefinitions(): ReadonlySet<string> | undefined {
+    const held = refusedByNamespace(this.repoDir);
+    if (held === undefined) return undefined;
+    const namespace = namespaceOfCachePath(this.repoDir, this.baseDir);
+    return namespace === undefined
+      ? undefined
+      : held.get(namespace)?.withoutData;
+  }
+
   /** built on first use, so a one-shot command never pays for it */
   get directRuns(): DirectRunIndex {
     return this.directRunIndex ??= new DirectRunIndex({
@@ -439,6 +453,7 @@ export class YamlOutputRepository implements OutputRepository {
         return new Map([...read].map(([path, { output }]) => [path, output]));
       },
       generation: () => this.summaries.generation(),
+      hidden: () => this.#hiddenDefinitions(),
       now: this.now,
     });
   }
@@ -534,6 +549,7 @@ export class YamlOutputRepository implements OutputRepository {
           const data = parseYaml(content) as ModelOutputData | null;
           if (!data) continue;
           if (data.id === id) {
+            if (this.#hiddenDefinitions()?.has(data.definitionId)) return null;
             if (data.logFile) {
               data.logFile = toAbsolutePath(this.repoDir, data.logFile);
             }
@@ -797,6 +813,7 @@ export class YamlOutputRepository implements OutputRepository {
     signal?: AbortSignal,
   ): Promise<ListedOutput[]> {
     const typeDir = this.getTypeDir(type);
+    const hidden = this.#hiddenDefinitions();
     const tally = currentDiagnosticTally();
 
     let methodEntries: Deno.DirEntry[];
@@ -841,6 +858,7 @@ export class YamlOutputRepository implements OutputRepository {
             continue;
           }
           const match = OUTPUT_FILE_NAME.exec(entry.name);
+          if (match !== null && hidden?.has(match[1])) continue;
           found.push({
             modelType: type,
             method,
@@ -1316,6 +1334,7 @@ export class YamlOutputRepository implements OutputRepository {
     // A cutoff outside years 0000-9999 has a signed stamp, which sorts
     // before every name's: then no name is skipped, only stat'ed.
     const cutoffStamp = cutoff === undefined ? undefined : fileStamp(cutoff);
+    const hidden = this.#hiddenDefinitions();
     const tally = currentDiagnosticTally();
 
     // each stage keeps its items in walk order, so the result matches a
@@ -1371,6 +1390,7 @@ export class YamlOutputRepository implements OutputRepository {
           if (!entry.isFile || !entry.name.endsWith(".yaml")) continue;
           tally.add("entries");
           const match = OUTPUT_FILE_NAME.exec(entry.name);
+          if (match !== null && hidden?.has(match[1])) continue;
           if (
             match !== null && cutoffStamp !== undefined &&
             match[2] < cutoffStamp

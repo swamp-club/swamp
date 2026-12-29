@@ -61,6 +61,10 @@ export async function refreshRefusedDefinitions(
       type === undefined || !await landed(PartitionKey.forModel(type, id))
     ) withoutData.add(id);
   }
-  setRefusedDefinitions(handle.repoDir, { ids, withoutData, stopped });
+  setRefusedDefinitions(handle.repoDir, namespace, {
+    ids,
+    withoutData,
+    stopped,
+  });
   if (known.length > 0) await outbox.forgetRefusedCreates(namespace, known);
 }

@@ -349,7 +349,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
 
   /** ids whose data here never reached the datastore, as catalog reads hide them */
   #hiddenModels(): ReadonlySet<string> | undefined {
-    return refusedDefinitionsOf(this.repoDir)?.withoutData;
+    return refusedDefinitionsOf(this.repoDir, this.namespace)?.withoutData;
   }
 
   /**

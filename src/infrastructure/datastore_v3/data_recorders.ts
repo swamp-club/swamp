@@ -53,7 +53,7 @@ export function dataRecordersOf(
   const { repoDir, namespace, readModel, commitStore } = handle;
   const member = handle.serveUpstreamStore !== undefined;
   return ({ principal, throughServe = false } = {}) => async (type, id) => {
-    const held = refusedDefinitionsOf(repoDir)?.ids.has(id) === true;
+    const held = refusedDefinitionsOf(repoDir, namespace)?.ids.has(id) === true;
     const team = member || throughServe || commitStore.owner() !== undefined;
     if (!team && !held) return undefined;
     // a member whose own name serve never gave cannot tell its data apart

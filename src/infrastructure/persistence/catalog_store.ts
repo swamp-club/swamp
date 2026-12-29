@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { refusedDefinitionsOf } from "./refused_definitions.ts";
+import {
+  refusedByNamespace,
+  type RefusedDefinitions,
+} from "./refused_definitions.ts";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { dirname } from "@std/path";
 import { ensureDirSync } from "@std/fs";
@@ -210,15 +213,22 @@ export interface CatalogStoreOptions {
   repoDir?: string;
 }
 
-type HiddenOwners = () => ReadonlySet<string> | undefined;
+type HiddenOwners = () => ReadonlyMap<string, RefusedDefinitions> | undefined;
+
+type OwnerColumns = Pick<CatalogRow, "namespace" | "model_id">;
 
 function* visibleRows<T>(
   rows: Iterable<T>,
   hidden: HiddenOwners,
-  ownerOf: (row: T) => string,
+  ownerOf: (row: T) => OwnerColumns,
 ): IterableIterator<T> {
   for (const row of rows) {
-    if (hidden()?.has(ownerOf(row)) !== true) yield row;
+    const held = hidden();
+    if (held !== undefined) {
+      const { namespace, model_id } = ownerOf(row);
+      if (held.get(namespace)?.withoutData.has(model_id) === true) continue;
+    }
+    yield row;
   }
 }
 
@@ -859,7 +869,7 @@ export class CatalogReadSnapshot implements CatalogRowSource, Disposable {
         iterateSortedRowsOf(this.#open(), whereClause, params, order),
       ),
       this.#hidden,
-      ({ row }) => row.model_id,
+      ({ row }) => row,
     );
   }
 
@@ -867,7 +877,7 @@ export class CatalogReadSnapshot implements CatalogRowSource, Disposable {
     return visibleRows(
       this.#guarded(rows),
       this.#hidden,
-      (row) => row.model_id,
+      (row) => row,
     );
   }
 
@@ -927,7 +937,7 @@ export class CatalogStore {
     const { repoDir } = options;
     this.#hidden = repoDir === undefined
       ? () => undefined
-      : () => refusedDefinitionsOf(repoDir)?.withoutData;
+      : () => refusedByNamespace(repoDir);
     this.#walDrainBytes = options.walDrainBytes ?? WAL_DRAIN_BYTES;
     this.db = this.openConnection(dbPath);
     this.initializeWithRetry();
@@ -2211,21 +2221,32 @@ export class CatalogStore {
     return this.#visible(iterateRowsOf(this.db));
   }
 
-  #visible<T extends { readonly model_id: string }>(
+  #visible(rows: Iterable<CatalogRow>): IterableIterator<CatalogRow> {
+    return visibleRows(rows, this.#hidden, (row) => row);
+  }
+
+  /** for rows of one namespace that do not carry its column */
+  #visibleIn<T extends { readonly model_id: string }>(
+    namespace: string,
     rows: Iterable<T>,
   ): IterableIterator<T> {
-    return visibleRows(rows, this.#hidden, (row) => row.model_id);
+    return visibleRows(
+      rows,
+      this.#hidden,
+      ({ model_id }) => ({ namespace, model_id }),
+    );
   }
 
   /** added to a WHERE that cannot be filtered after it, as with a LIMIT */
   #visibleSql(): { readonly clause: string; readonly params: string[] } {
-    const hidden = this.#hidden();
-    return hidden === undefined || hidden.size === 0
-      ? { clause: "", params: [] }
-      : {
-        clause: " AND model_id NOT IN (SELECT value FROM json_each(?))",
-        params: [JSON.stringify([...hidden])],
-      };
+    const owners = [...this.#hidden() ?? []].flatMap((
+      [namespace, { withoutData }],
+    ) => [...withoutData].map((id) => `${namespace}/${id}`));
+    return owners.length === 0 ? { clause: "", params: [] } : {
+      clause:
+        " AND namespace || '/' || model_id NOT IN (SELECT value FROM json_each(?))",
+      params: [JSON.stringify(owners)],
+    };
   }
 
   iterateFiltered(
@@ -2243,7 +2264,7 @@ export class CatalogStore {
     return visibleRows(
       iterateSortedRowsOf(this.db, whereClause, params, order),
       this.#hidden,
-      ({ row }) => row.model_id,
+      ({ row }) => row,
     );
   }
 
@@ -2312,7 +2333,8 @@ export class CatalogStore {
        ORDER BY type_normalized, model_id`,
     );
     return [
-      ...this.#visible(
+      ...this.#visibleIn(
+        namespace,
         stmt.all(...params) as unknown as CatalogRecordedOwner[],
       ),
     ].map((row) => ({
@@ -2330,7 +2352,8 @@ export class CatalogStore {
   ): Array<{ type_normalized: string; model_id: string }> {
     const stmt = this.db.prepare(OWNERS_BY_MODEL_NAME_SQL);
     return [
-      ...this.#visible(
+      ...this.#visibleIn(
+        namespace,
         stmt.all(modelName, dataName, namespace) as Array<
           { type_normalized: string; model_id: string }
         >,

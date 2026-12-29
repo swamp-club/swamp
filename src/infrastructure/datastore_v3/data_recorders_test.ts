@@ -118,7 +118,7 @@ Deno.test("data recorders: on serve's host its own data is taken, a member's is 
 
 Deno.test("data recorders: refused work is left out even when it is the caller's own", async () => {
   const repoDir = await Deno.makeTempDir();
-  setRefusedDefinitions(repoDir, {
+  setRefusedDefinitions(repoDir, "", {
     ids: new Set([ID]),
     withoutData: new Set(),
     stopped: new Map(),
@@ -132,7 +132,7 @@ Deno.test("data recorders: refused work is left out even when it is the caller's
       );
     }
   } finally {
-    setRefusedDefinitions(repoDir, {
+    setRefusedDefinitions(repoDir, "", {
       ids: new Set(),
       withoutData: new Set(),
       stopped: new Map(),

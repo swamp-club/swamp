@@ -61,9 +61,9 @@ async function refresh(
         },
       } as unknown as Parameters<typeof refreshRefusedDefinitions>[0],
     );
-    return { asked, forgotten, set: refusedDefinitionsOf(repoDir) };
+    return { asked, forgotten, set: refusedDefinitionsOf(repoDir, "") };
   } finally {
-    setRefusedDefinitions(repoDir, {
+    setRefusedDefinitions(repoDir, "", {
       ids: new Set(),
       withoutData: new Set(),
       stopped: new Map(),

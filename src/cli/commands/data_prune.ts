@@ -28,6 +28,7 @@ import {
 } from "../../libswamp/data/prune.ts";
 import {
   createDataPruneRenderer,
+  prunedByOlderServe,
   renderDataPruneCancelled,
   renderDataPruneLeftOut,
   renderDataPrunePreview,
@@ -89,7 +90,7 @@ export const dataPruneCommand = withRemoteOptions(
     .option("--dry-run", "Show what would be reclaimed without deleting")
     .option(
       "--include-others",
-      "Also reclaim data others recorded, or may have, and data of a behavior this checkout had refused",
+      "Also reclaim data others recorded, or may have, and data in the datastore whose behavior this checkout had refused",
     )
     .option("-y, --yes", "Skip confirmation prompt")
     .option("-f, --force", "Skip confirmation prompt (alias for --yes)"),
@@ -118,6 +119,8 @@ export const dataPruneCommand = withRemoteOptions(
       kind: "completed",
       data: response.data as unknown as DataPruneData,
     });
+    const warning = prunedByOlderServe(response.data as Partial<DataPruneData>);
+    if (warning !== undefined) cliCtx.logger.warn(warning);
     return;
   }
 

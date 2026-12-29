@@ -399,11 +399,6 @@ export function globalArgsHiddenByMethod(
   return new Set(Object.keys(shape ?? {}));
 }
 
-/**
- * shared by the lookup fast path and the locked re-check, where a caller that
- * lost the auto-creation race adopts the winner's definition and applies its
- * own global arguments
- */
 type RefusedCreateReady = Extract<RefusedCreateFound, { kind: "ready" }>;
 
 function refusedCreateKept(
@@ -427,6 +422,11 @@ function refusedCreateKept(
   );
 }
 
+/**
+ * shared by the lookup fast path and the locked re-check, where a caller that
+ * lost the auto-creation race adopts the winner's definition and applies its
+ * own global arguments
+ */
 function adoptExistingDefinition(
   ...args: Parameters<typeof adoptDefinition>
 ): Promise<DirectExecutionResult> {

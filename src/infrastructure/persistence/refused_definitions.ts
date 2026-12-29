@@ -20,6 +20,7 @@
 import { wordedText, wordedUserError } from "../../domain/behavior_wording.ts";
 import type { UserError } from "../../domain/errors.ts";
 import { resolve, SEPARATOR } from "@std/path";
+import { SWAMP_OWNED_DIR_NAMES } from "../../domain/datastore/datastore_config.ts";
 import { SWAMP_SUBDIRS, swampPath } from "./paths.ts";
 
 /** what a checkout keeps of creates that were refused for good */
@@ -37,17 +38,25 @@ export interface StoppedCreate {
   readonly reason?: string;
 }
 
-// by checkout, so a repository built anywhere in the process finds it
-const byRepoDir = new Map<string, RefusedDefinitions>();
+type ByNamespace = ReadonlyMap<string, RefusedDefinitions>;
+
+// by checkout, so a repository built anywhere in the process finds it, then by
+// namespace, since one checkout holds several and one's refresh says nothing
+// of another's
+const byRepoDir = new Map<string, Map<string, RefusedDefinitions>>();
 
 export function setRefusedDefinitions(
   repoDir: string,
+  namespace: string,
   refused: RefusedDefinitions,
 ): void {
   const key = realDir(repoDir);
+  const held = byRepoDir.get(key) ?? new Map<string, RefusedDefinitions>();
   if (refused.ids.size === 0 && (refused.stopped?.size ?? 0) === 0) {
-    byRepoDir.delete(key);
-  } else byRepoDir.set(key, refused);
+    held.delete(namespace);
+  } else held.set(namespace, refused);
+  if (held.size === 0) byRepoDir.delete(key);
+  else byRepoDir.set(key, held);
 }
 
 const realDirs = new Map<string, string>();
@@ -70,8 +79,31 @@ function realDir(repoDir: string): string {
 /** undefined for nearly every checkout, which then does nothing more */
 export function refusedDefinitionsOf(
   repoDir: string,
+  namespace: string,
 ): RefusedDefinitions | undefined {
+  return refusedByNamespace(repoDir)?.get(namespace);
+}
+
+/** for a reader of every namespace at once, as the checkout's catalog is */
+export function refusedByNamespace(repoDir: string): ByNamespace | undefined {
   return byRepoDir.size === 0 ? undefined : byRepoDir.get(realDir(repoDir));
+}
+
+const OWNED = new Set(SWAMP_OWNED_DIR_NAMES);
+
+/** whose records a path in the checkout's .swamp/ holds; undefined elsewhere */
+export function namespaceOfCachePath(
+  repoDir: string,
+  path: string,
+): string | undefined {
+  const file = resolve(path);
+  for (const dir of [resolve(repoDir), realDir(repoDir)]) {
+    const root = swampPath(dir) + SEPARATOR;
+    if (!file.startsWith(root)) continue;
+    const first = file.slice(root.length).split(SEPARATOR)[0];
+    return OWNED.has(first) ? "" : first;
+  }
+  return undefined;
 }
 
 /**
@@ -83,17 +115,14 @@ export function isRefusedLeftover(
   path: string,
   id: unknown,
 ): boolean {
-  const refused = refusedDefinitionsOf(repoDir);
-  if (
-    refused === undefined || typeof id !== "string" || !refused.ids.has(id)
-  ) return false;
-  const file = resolve(path);
-  // a namespace's are one directory further down
-  return file.includes(
-    `${SEPARATOR}${SWAMP_SUBDIRS.autoDefinitions}${SEPARATOR}`,
-  ) && [resolve(repoDir), realDir(repoDir)].some((dir) =>
-    file.startsWith(swampPath(dir) + SEPARATOR)
-  );
+  const held = refusedByNamespace(repoDir);
+  if (held === undefined || typeof id !== "string") return false;
+  const namespace = namespaceOfCachePath(repoDir, path);
+  return namespace !== undefined &&
+    held.get(namespace)?.ids.has(id) === true &&
+    resolve(path).includes(
+      `${SEPARATOR}${SWAMP_SUBDIRS.autoDefinitions}${SEPARATOR}`,
+    );
 }
 
 export const CREATE_NOT_SAVED_CODE = "definition_create_refused";
@@ -104,9 +133,10 @@ export const CREATE_NOT_SAVED_CODE = "definition_create_refused";
  */
 export function runRefusalOf(
   repoDir: string,
+  namespace: string,
   id: string,
 ): UserError | undefined {
-  const refused = refusedDefinitionsOf(repoDir);
+  const refused = refusedDefinitionsOf(repoDir, namespace);
   if (refused === undefined) return undefined;
   const stopped = refused.stopped?.get(id);
   if (stopped !== undefined) {

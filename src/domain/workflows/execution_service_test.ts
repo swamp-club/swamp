@@ -10503,7 +10503,7 @@ Deno.test("run: a step naming a behavior whose create the datastore refused for 
       undefined,
       new CatalogStore(join(tempDir, "_catalog.db")),
     );
-    setRefusedDefinitions(tempDir, {
+    setRefusedDefinitions(tempDir, "", {
       ids: new Set(),
       withoutData: new Set(),
       stopped: new Map([[definition.id, {
@@ -10519,7 +10519,7 @@ Deno.test("run: a step naming a behavior whose create the datastore refused for 
         "exists only in this checkout",
       );
     } finally {
-      setRefusedDefinitions(tempDir, {
+      setRefusedDefinitions(tempDir, "", {
         ids: new Set(),
         withoutData: new Set(),
         stopped: new Map(),

@@ -104,7 +104,7 @@ export async function orphanedBehaviors(
   /** else models/ is not in the log, and another checkout's may hold the id */
   authoredAreLogged: boolean,
 ): Promise<OrphanedBehavior[]> {
-  const refused = refusedDefinitionsOf(repoDir)?.ids;
+  const refused = refusedDefinitionsOf(repoDir, namespace)?.ids;
   const writers = Map.groupBy(
     await readModel.memberWritersIn(namespace, MODEL_PARTITION_RANGE),
     ({ partition }) => partition,

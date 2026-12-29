@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type {
+  DataPruneData,
   DataPruneEvent,
   DataPrunePreview,
 } from "../../libswamp/data/prune.ts";
@@ -141,17 +142,27 @@ export function renderDataPrunePreview(
   }
 }
 
+/** a serve that says nothing of what it left out never asked whose data it was */
+export function prunedByOlderServe(
+  data: Partial<DataPruneData>,
+): string | undefined {
+  if (data.leftOut !== undefined || !data.modelsReclaimed) return undefined;
+  return `The server does not tell whose data it prunes, so this ` +
+    (data.dryRun ? "would include" : "may have included") +
+    ` data others recorded. Upgrade the server to leave that out.`;
+}
+
 export function renderDataPruneLeftOut(
   leftOut: DataPrunePreview["leftOut"],
 ): void {
   if (leftOut.length === 0) return;
   const logger = getSwampLogger(["data", "prune"]);
   logger
-    .warn`Left out ${leftOut.length} orphaned behavior(s) that hold others' data or work this checkout had refused. Ask whoever recorded it before you reclaim it with --include-others:`;
+    .warn`Left out ${leftOut.length} orphaned behavior(s) with data in the datastore that others recorded, or whose behavior this checkout had refused. Ask whoever recorded it before you reclaim it with --include-others:`;
   for (const item of leftOut) {
     const name = item.modelName ? `${item.modelName} ` : "";
     const why = item.reason === "refused_create"
-      ? "refused work kept in this checkout"
+      ? "its behavior was refused from this checkout, and running its name here may bring it back"
       : `recorded by ${item.recordedBy.join(", ")}`;
     logger
       .warn`  ${name}(${item.type}/${item.modelId}): ${item.versionCount} versions, ${why}`;

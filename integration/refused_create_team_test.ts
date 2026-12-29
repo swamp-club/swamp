@@ -65,6 +65,13 @@ import type { DataPruneData } from "../src/libswamp/data/prune.ts";
 import type { DataPruneResponse } from "../src/serve/protocol.ts";
 import { DataPruneReplySchema } from "../src/serve/reply_schemas.ts";
 import { inspectBehaviorNames } from "../src/infrastructure/datastore_v3/definition_name_inspection.ts";
+import { Commit } from "../src/domain/datastore_v3/commit.ts";
+import { putOp } from "../src/domain/datastore_v3/op.ts";
+import {
+  PartitionKey,
+  partitionOf,
+} from "../src/domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
 import { refusedDefinitionsOf } from "../src/infrastructure/persistence/refused_definitions.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import {
@@ -760,7 +767,7 @@ team(
         await v3LocationOf(await resolveDatastoreForRepo(ctx.repoDir)),
       );
       const withoutData = () =>
-        refusedDefinitionsOf(ctx.repoDir)?.withoutData.has(alices);
+        refusedDefinitionsOf(ctx.repoDir, "")?.withoutData.has(alices);
       assertEquals(withoutData(), true);
       await bob.saveInOpenCommand(alices);
       await v3.catchUp();
@@ -963,5 +970,128 @@ team(
       })
     );
     assertEquals(own, clean);
+  },
+);
+
+team(
+  "a command that stays open: the first create refused when it repairs its copy is hidden at once (swamp-club#6615)",
+  async ({ alice, bob, serve }) => {
+    const { id: shared } = await alice.run("shared", "a");
+    const mine = Definition.create({
+      name: "job",
+      type: TYPE.normalized,
+      globalArguments: {},
+    });
+    await withClientEnv(
+      alice.scratch,
+      serveEnv(serve, alice.token),
+      ["model", "method"],
+      async () => {
+        try {
+          const { repoDir } = await requireInitializedRepoUnlocked({
+            repoDir: alice.client.repoDir,
+            outputMode: "json",
+          });
+          const v3 = v3DatastoreFor(
+            repoDir,
+            await v3LocationOf(await resolveDatastoreForRepo(repoDir)),
+          );
+          const { outbox, namespace, writer, commitStore } = v3;
+          const partition = partitionOf({ kind: "definition", id: mine.id });
+          await outbox.prepare({
+            commit: Commit.create({
+              seq: 1,
+              partition,
+              namespace,
+              txnId: crypto.randomUUID(),
+              writer,
+              fence: 1,
+              at: new Date().toISOString(),
+              ops: [
+                await putOp({
+                  intent: {
+                    kind: "auto-definition.save",
+                    autoDefinition: { id: mine.id },
+                  },
+                  key: RecordKey.create(
+                    `auto-definitions/${TYPE.normalized}/job.yaml`,
+                  ),
+                  inline: btoa(JSON.stringify({
+                    ...mine.toData(),
+                    type: TYPE.normalized,
+                  })),
+                }),
+              ],
+            }),
+            unitId: crypto.randomUUID(),
+            base: { seq: 0, txnId: undefined },
+            queuedOffline: true,
+          });
+          // the copy holds a commit serve never had where bob's lands
+          const data = PartitionKey.forModel(TYPE.normalized, shared);
+          const { seq } = await commitStore.head(namespace, data);
+          const [{ commit: last }] = await commitStore.readPartition(
+            namespace,
+            data,
+            seq,
+            1,
+          );
+          await commitStore.append(
+            await Commit.fromJSON({
+              ...JSON.parse(JSON.stringify(last)),
+              seq: seq + 1,
+              txnId: crypto.randomUUID(),
+            }),
+          );
+          await withClientEnv(
+            bob.scratch,
+            serveEnv(serve, bob.token),
+            ["model", "method"],
+            async () => {
+              const { repoContext } = await requireInitializedRepoUnlocked({
+                repoDir: bob.client.repoDir,
+                outputMode: "json",
+              });
+              const { autoDefinitionRepo, unifiedDataRepo } = repoContext;
+              const commit = (save: () => Promise<void>) =>
+                runInRootUnitOfWork(repoContext, { flush: undefined }, save);
+              await commit(() =>
+                autoDefinitionRepo.saveCreated(
+                  TYPE,
+                  Definition.create({
+                    name: "job",
+                    type: TYPE.normalized,
+                    globalArguments: {},
+                  }),
+                )
+              );
+              // a copy is repaired only once serve is past where it parts
+              for (const by of ["b", "c"]) {
+                await commit(() =>
+                  unifiedDataRepo.save(
+                    TYPE,
+                    shared,
+                    dataOf("out", shared),
+                    json({ by }),
+                  ).then(() => {})
+                );
+              }
+            },
+          );
+          const hidden = () =>
+            refusedDefinitionsOf(repoDir, namespace)?.ids.has(mine.id) ===
+              true;
+          assertEquals(hidden(), false);
+          // a read of the partition compares commits, which the feed does not
+          assertEquals(
+            await v3.servePartitionShown!(data, new AbortController().signal),
+            true,
+          );
+          assertEquals(hidden(), true);
+        } finally {
+          await endCommand();
+        }
+      },
+    );
   },
 );

@@ -43,7 +43,12 @@ import {
 } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { acquireV3WriterLock } from "../src/infrastructure/datastore_v3/v3_writer_lock.ts";
 import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
-import { refusedDefinitionsOf } from "../src/infrastructure/persistence/refused_definitions.ts";
+import {
+  refusedDefinitionsOf,
+  setRefusedDefinitions,
+} from "../src/infrastructure/persistence/refused_definitions.ts";
+import { ModelOutput } from "../src/domain/models/model_output.ts";
+import { createModelOutputDataDeps } from "../src/libswamp/models/output_data.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
@@ -286,7 +291,7 @@ Deno.test("a process that keeps its writer hold hides a create found refused whe
       const refused = named("refused");
       await leaveRefused(a, modelType, refused);
       const hidden = () =>
-        refusedDefinitionsOf(repoA)?.ids.has(refused.id) === true;
+        refusedDefinitionsOf(repoA, "")?.ids.has(refused.id) === true;
       assertEquals(hidden(), false);
       const between = await plantV3WriterLease(datastorePath, {
         pid: Deno.ppid,
@@ -298,3 +303,83 @@ Deno.test("a process that keeps its writer hold hides a create found refused whe
     }
   });
 });
+
+for (const namespace of ["", "infra"]) {
+  Deno.test(`a run recorded under a create that was refused for good is listed by no output read, and still found by id for the reaper${namespace && ", in a namespace too"} (swamp-club#6615)`, async () => {
+    await withV3RowRepos({ namespace }, async ({ repoA, a, modelType }) => {
+      const refused = named("refused");
+      await leaveRefused(a, modelType, refused);
+      const id = createDefinitionId(refused.id);
+      const outputOf = (definitionId: typeof id) => {
+        const output = ModelOutput.create({
+          definitionId,
+          methodName: "noop",
+          provenance: {
+            definitionHash: "h",
+            modelVersion: "2026.01.01.1",
+            triggeredBy: "manual",
+          },
+        });
+        output.markRunning();
+        output.markSucceeded();
+        return output;
+      };
+      const repo = await open(repoA);
+      const { outputRepo } = repo.repoContext;
+      const lookups = await found(repo, modelType, refused);
+      assertEquals(lookups, everywhere(false, lookups) as typeof lookups);
+      // without it, a run could be recorded under the id
+      assertEquals(
+        repo.repoContext.definitionRepo.runRefusal!(id) !== undefined,
+        true,
+      );
+      const other = outputOf(createDefinitionId(crypto.randomUUID()));
+      const hers = outputOf(id);
+      for (const output of [other, hers]) {
+        const path = outputRepo.getPath(modelType, "noop", output);
+        await Deno.mkdir(dirname(path), { recursive: true });
+        await Deno.writeTextFile(path, JSON.stringify(output.toData()));
+      }
+      const ids = (outputs: readonly { readonly id: string }[]) =>
+        outputs.map((output) => output.id);
+      const listed = (found: readonly { output: { readonly id: string } }[]) =>
+        ids(found.map(({ output }) => output));
+      const since = new Date(0);
+      const reads = async () => ({
+        findAll: ids(await outputRepo.findAll(modelType)),
+        findAllGlobal: listed(await outputRepo.findAllGlobal()),
+        summaries: listed(await outputRepo.findAllGlobalSummaries()),
+        since: listed(await outputRepo.findAllGlobalSince(since)),
+        directRuns: ids((await outputRepo.directRuns.read()).runs),
+      });
+      for (const [read, found] of Object.entries(await reads())) {
+        assertEquals(found, [other.id], read);
+      }
+      assertEquals(await outputRepo.findById(modelType, "noop", hers.id), null);
+      assertEquals(
+        await outputRepo.findLatestByDefinition(modelType, id),
+        null,
+      );
+      assertEquals(await outputRepo.findHistoryByDefinition(modelType, id), []);
+      const running = await outputRepo.findByIds(
+        modelType,
+        "noop",
+        new Set([hers.id]),
+      );
+      assertEquals([...running.keys()], [hers.id]);
+      const deps = createModelOutputDataDeps(repoA, repo.datastoreResolver);
+      assertEquals(await deps.matchOutputByPartialId(hers.id), {
+        status: "not_found",
+      });
+
+      // the control: the same files once the create is no longer refused
+      setRefusedDefinitions(repoA, namespace, {
+        ids: new Set(),
+        withoutData: new Set(),
+      });
+      for (const [read, found] of Object.entries(await reads())) {
+        assertEquals([...found].sort(), [other.id, hers.id].sort(), read);
+      }
+    });
+  });
+}

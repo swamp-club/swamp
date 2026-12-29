@@ -1493,15 +1493,25 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         resendOutbox: async (signal) => {
           const fence = v3WriterFence(dirname(commitsDbPath));
           if (serveSink === undefined || fence === undefined) return;
-          await recoverCommitOutbox({
-            outbox,
-            commitStore: serveSink.upstream,
-            chunkStore,
-            definitionNames,
-            ...(offlineFlushPort !== undefined
-              ? { offline: offlineFlushPort }
-              : {}),
-          }, { fence, writer, forwarded: true, signal });
+          try {
+            await recoverCommitOutbox({
+              outbox,
+              commitStore: serveSink.upstream,
+              chunkStore,
+              definitionNames,
+              ...(offlineFlushPort !== undefined
+                ? { offline: offlineFlushPort }
+                : {}),
+            }, { fence, writer, forwarded: true, signal });
+          } finally {
+            // also after a resend cut short, which may have refused some
+            await refreshRefusedDefinitions({
+              repoDir,
+              namespace,
+              commitStore,
+              outbox,
+            });
+          }
         },
         rebuildReadModel: async (since, signal) => {
           definitionNames.forget();
@@ -1878,11 +1888,10 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   // data of a refused create may have landed since; nothing is refused in
   // nearly every checkout, which then reads nothing
   const refusedAfterCatchUp = async (): Promise<void> => {
-    if (refusedDefinitionsOf(repoDir) === undefined) return;
-    const { namespace } = options;
+    if (refusedDefinitionsOf(repoDir, namespace) === undefined) return;
     await refreshRefusedDefinitions({
       repoDir,
-      namespace: namespace ?? "",
+      namespace,
       commitStore,
       outbox,
     });
@@ -3006,7 +3015,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         writer,
         signal: lifetime.signal,
         definitionNames,
-        dataRefusal: (id: string) => runRefusalOf(repoDir, id),
+        dataRefusal: (id: string) => runRefusalOf(repoDir, namespace, id),
         tracker,
         configEditBases,
         lastChangeOf: (partition: PartitionKey, key: string) =>
