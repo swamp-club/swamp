@@ -374,6 +374,7 @@ import {
   deliverAnswerAndContinue,
   type SignalDeliveryResult,
 } from "../signal_delivery.ts";
+import { startSignalsHeldForEndedRun } from "../signal_start.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../../domain/workflows/signal_wait_store.ts";
 import { authorizeWorkflowEdit } from "./workflow_step_authorization.ts";
 import { containedLogFileReader } from "./log_file_containment.ts";
@@ -2740,6 +2741,10 @@ export async function handleWorkflowReject(
   // parent this instance still drives, so the reply does not wait
   const rejectedRun = rejected;
   if (rejectedRun && !rejectedRun.replayed) {
+    void startSignalsHeldForEndedRun(ctx, {
+      workflowId: rejectedRun.workflowId,
+      runId: rejectedRun.runId,
+    });
     autoResumeParentAfterChild(
       ctx,
       { workflowId: rejectedRun.workflowId, runId: rejectedRun.runId },

@@ -46,6 +46,7 @@ import {
   clearVoidSignalStarts,
   currentSignalStart,
   endSignalStart,
+  endSignalStartOfRun,
   isOverForGood,
   mayBeOpen,
   releaseUnrecordedSignalStart,
@@ -947,18 +948,61 @@ async function releaseAfterLaunch(
     await releaseFailedLaunch(ctx, deps, start, launch.cancelled);
     return;
   }
-  if (
-    run !== null && (!isEndedRunStatus(run.status) || cancelledByShutdown(run))
-  ) return;
-  // both count at once; uncommitted or unconfirmed, the sweep does them later
-  if (
-    run !== null &&
-    (!await signalRunRecorded(ctx, start) ||
-      await confirmRunReplicated(ctx, "workflow_execution_failed") !==
-        undefined)
-  ) return;
+  if (run !== null && !await isOverAndSaved(ctx, start, run)) return;
   if (!launch.started) await dropPayloadOf(ctx, start);
   await releaseSignalStart(deps, start, { unrecorded: run === null });
+}
+
+/** false leaves the item to the sweep: uncommitted or unconfirmed may be lost */
+async function isOverAndSaved(
+  ctx: ConnectionContext,
+  at: { readonly workflowId: string; readonly runId: string },
+  run: WorkflowRun,
+): Promise<boolean> {
+  return isEndedRunStatus(run.status) && !cancelledByShutdown(run) &&
+    await signalRunRecorded(ctx, at) &&
+    await confirmRunReplicated(ctx, "workflow_execution_failed") === undefined;
+}
+
+/**
+ * for a run that ends after its launch returned: resumed, rejected or cancelled
+ * while suspended. Call it outside the sync gate and the unit of work that
+ * ended the run. Never throws; what it does not start is left for the sweep
+ */
+export async function startSignalsHeldForEndedRun(
+  ctx: ConnectionContext,
+  at: { readonly workflowId: string; readonly runId: string },
+  startRun: SignalRunStarter = createSignalRunStarter(ctx, {
+    principal: undefined,
+    sourceIp: "serve",
+  }),
+): Promise<void> {
+  try {
+    const deps = signalTriggerStartDeps(ctx, startRun);
+    if (!deps) return;
+    const run = await recordOf(ctx, at);
+    const item = run?.signalItem;
+    if (!run || !item || !await isOverAndSaved(ctx, at, run)) return;
+    // the save that ended the run may have failed to free its item
+    await endSignalStartOfRun(
+      deps.store,
+      { id: at.runId, workflowId: at.workflowId, signalItem: item },
+      new Date(),
+    );
+    await startHeldSignalsOfItem(deps, {
+      workflowId: at.workflowId,
+      key: item.key,
+      scopeHash: item.scopeHash,
+    });
+  } catch (error) {
+    logger.warn(
+      "Could not start the signals held for run {runId}: {error}. The sweep starts them.",
+      {
+        runId: at.runId,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+  }
 }
 
 /**

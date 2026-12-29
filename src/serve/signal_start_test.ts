@@ -59,6 +59,7 @@ import {
   signalRunRecorded,
   signalStartSweeper,
   type SignalStartSweepOptions,
+  startSignalsHeldForEndedRun,
   sweepSignalStarts,
 } from "./signal_start.ts";
 
@@ -1045,5 +1046,84 @@ Deno.test("createSignalRunStarter: a run that ends with its record uncommitted k
       committed ? "free" : "held",
     );
     assertEquals(f.waits.signalStartPayloads.size, committed ? 0 : 1);
+  }
+});
+
+/** the item's run is busy with "one", and "two" is held for it */
+async function heldBehindRun(f: Fixture, record: Record<string, unknown>) {
+  await signal(f, "one");
+  await signal(f, "two");
+  const { start } = f.started[0];
+  const { key, scopeHash } = scopedWaitKey(start);
+  f.runs.set(start.runId, {
+    id: start.runId,
+    workflowId: start.workflowId,
+    tags: {},
+    signalItem: { key, scopeHash },
+    ...record,
+  });
+  return { workflowId: start.workflowId, runId: start.runId };
+}
+
+Deno.test("startSignalsHeldForEndedRun: an ended run frees its item and the signal held for it starts one run, however many look", async () => {
+  for (const status of ["succeeded", "failed", "cancelled"]) {
+    const f = fixture();
+    const ended = await heldBehindRun(f, { status });
+    await Promise.all([
+      startSignalsHeldForEndedRun(f.ctx, ended, f.startRun),
+      startSignalsHeldForEndedRun(f.ctx, ended, f.startRun),
+      sweepWith(f, SOON),
+    ]);
+    await startSignalsHeldForEndedRun(f.ctx, ended, f.startRun);
+    assertEquals(f.started.map((s) => s.inputs.title), ["one", "two"], status);
+    assertEquals(f.started[1].start.submittedBy, "user:alice");
+  }
+});
+
+Deno.test("startSignalsHeldForEndedRun: a run that is not over, or that no signal started, starts nothing", async () => {
+  const records: Record<string, unknown>[] = [
+    { status: "suspended" },
+    { status: "running" },
+    { status: "interrupted" },
+    { status: "cancelled", tags: { cancel_reason: SHUTDOWN_ABORT_MESSAGE } },
+    { status: "succeeded", signalItem: undefined },
+  ];
+  for (const record of records) {
+    const f = fixture();
+    const at = await heldBehindRun(f, record);
+    await startSignalsHeldForEndedRun(f.ctx, at, f.startRun);
+    assertEquals(f.started.length, 1, JSON.stringify(record));
+    assertEquals((await currentSignalStart(f.waits, item(f))).kind, "held");
+  }
+});
+
+Deno.test("startSignalsHeldForEndedRun: an end not committed, not replicated or not readable starts nothing until it is", async () => {
+  const faults: ((f: Fixture, faulty: () => boolean) => void)[] = [
+    (f, faulty) => commits(f, () => !faulty()),
+    (f, faulty) =>
+      Object.assign(f.ctx, {
+        confirmReplicated: () =>
+          faulty() ? Promise.reject(new Error("no quorum")) : Promise.resolve(),
+      }),
+    (f, faulty) => {
+      const runs = f.ctx.repoContext.workflowRunRepo;
+      const findById = runs.findById.bind(runs);
+      runs.findById = (workflowId, runId) =>
+        faulty()
+          ? Promise.reject(new Error("unreadable"))
+          : findById(workflowId, runId);
+    },
+  ];
+  for (const inject of faults) {
+    const f = fixture();
+    const ended = await heldBehindRun(f, { status: "succeeded" });
+    let faulty = true;
+    inject(f, () => faulty);
+    await startSignalsHeldForEndedRun(f.ctx, ended, f.startRun);
+    assertEquals(f.started.length, 1);
+    assertEquals((await currentSignalStart(f.waits, item(f))).kind, "held");
+    faulty = false;
+    await startSignalsHeldForEndedRun(f.ctx, ended, f.startRun);
+    assertEquals(f.started.length, 2);
   }
 });
