@@ -22,6 +22,7 @@ import {
   assertRejects,
   assertStrictEquals,
   assertThrows,
+  unreachable,
 } from "@std/assert";
 import { UserError } from "../errors.ts";
 import { RefreshHook } from "./refresh_hook.ts";
@@ -39,6 +40,7 @@ import {
 } from "./secret_not_found_error.ts";
 import { checkSecretReference } from "./secret_reference_check.ts";
 import { VaultSecretBag } from "./vault_secret_bag.ts";
+import { SecretRedactor } from "../secrets/secret_redactor.ts";
 import { VaultService } from "./vault_service.ts";
 
 function mockVault(secrets: Record<string, string>) {
@@ -57,7 +59,10 @@ function mockVault(secrets: Record<string, string>) {
 const loaderOver = (service: VaultService, redacted: string[] = []) =>
   new SecretLoader(
     () => Promise.resolve(service),
-    { addSecret: (value) => redacted.push(value) },
+    {
+      addSecret: (value) => redacted.push(value),
+      addShownSecret: () => unreachable(),
+    },
   );
 
 Deno.test("SecretLoader.load: reads each reference the data carries once, and only those", async () => {
@@ -255,7 +260,10 @@ Deno.test("SecretLoader.fromSource: hands the source each distinct reference onc
         ])),
       );
     },
-  }, { addSecret: (value) => redacted.push(value) });
+  }, {
+    addSecret: (value) => redacted.push(value),
+    addShownSecret: () => unreachable(),
+  });
 
   const view = await loader.load(bag, { x: `${a1} ${b}`, y: [a2] });
 
@@ -276,7 +284,10 @@ Deno.test("SecretLoader.fromSource: a source that answers no value for a referen
   const redacted: string[] = [];
   const loader = SecretLoader.fromSource(
     { read: () => Promise.resolve(new Map()) },
-    { addSecret: (value) => redacted.push(value) },
+    {
+      addSecret: (value) => redacted.push(value),
+      addShownSecret: () => unreachable(),
+    },
   );
   await assertRejects(
     () => loader.load(bag, { x: a }),
@@ -399,4 +410,29 @@ Deno.test("SecretLoader.scopedTo: a secret is read in the scope only when every 
   });
   assertEquals(readWithin, { a: false, b: true });
   assertEquals(view.resolvesAny, true);
+});
+
+Deno.test("SecretLoader.load: with the marked references named, only their values are masked in stored data, and every value in output", async () => {
+  const { service } = mockVault({ a: "value-a", b: "value-b" });
+  const bag = new VaultSecretBag(new SecretBagRegistry());
+  const a = bag.addSecret({ vaultName: "v", key: "a" }, "methods.run.a");
+  const b = bag.addSecret({ vaultName: "v", key: "b" }, "methods.run.b");
+  const data = { a, b };
+  const text = "value-a value-b";
+
+  const some = new SecretRedactor();
+  await new SecretLoader(() => Promise.resolve(service), some).load(
+    bag,
+    data,
+    new Set([secretReadKey({ vaultName: "v", key: "a" })]),
+  );
+  assertEquals(some.redactStored(text), "*** value-b");
+  assertEquals(some.redact(text), "*** ***");
+
+  const unstated = new SecretRedactor();
+  await new SecretLoader(() => Promise.resolve(service), unstated).load(
+    bag,
+    data,
+  );
+  assertEquals(unstated.redactStored(text), "*** ***");
 });

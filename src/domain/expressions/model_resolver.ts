@@ -1764,7 +1764,7 @@ export class ModelResolver {
   > {
     return {
       service: await this.getVaultService(),
-      redactor: redactor ?? { addSecret() {} },
+      redactor: redactor ?? { addSecret() {}, addShownSecret() {} },
       location,
     };
   }

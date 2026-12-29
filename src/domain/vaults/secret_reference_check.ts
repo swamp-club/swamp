@@ -35,6 +35,7 @@ export const PROBE_PURPOSE = "expression:vault-check";
 
 export interface ProbeRedactor {
   addSecret(value: string): void;
+  addShownSecret(value: string): void;
 }
 
 /**
@@ -72,7 +73,8 @@ export async function checkSecretReference(
           return;
         }
         const probed = await vaultService.get(vaultName, key, PROBE_PURPOSE);
-        options.redactor?.addSecret(probed);
+        // the load that delivers it knows whether stored data must mask it too
+        options.redactor?.addShownSecret(probed);
         options.registry.holdProbedValue(reference, probed);
       } catch (error) {
         // A store's not-found is an answer; only a provider failing to answer is unchecked.

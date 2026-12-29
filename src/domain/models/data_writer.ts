@@ -89,6 +89,7 @@ import {
   schemaHoldsSensitiveFields,
   setNestedValue,
 } from "./sensitive_field_extractor.ts";
+import { schemaDeclaredKeys } from "./zod_type_coercion.ts";
 import {
   describeByteCount,
   describeWrittenResource,
@@ -1215,6 +1216,7 @@ const NAMED_PLAIN_FIELDS = 3;
 function plainFieldsHoldingReadValues(
   data: Record<string, unknown>,
   references: ReadonlySet<string>,
+  declaredKeys: ReadonlySet<string>,
   redactor: SecretRedactor,
 ): string[] {
   const fields = new Set<string>();
@@ -1237,10 +1239,11 @@ function plainFieldsHoldingReadValues(
       if (seen.has(node)) continue;
       seen.add(node);
       for (const [key, child] of Object.entries(node)) {
-        pending.push({
-          node: child,
-          path: path === "" ? key : `${path}.${key}`,
-        });
+        const childPath = path === "" ? key : `${path}.${key}`;
+        if (!declaredKeys.has(key) && redactor.leavesShownSecretIn(key)) {
+          fields.add(childPath);
+        }
+        pending.push({ node: child, path: childPath });
       }
     }
   }
@@ -1423,6 +1426,8 @@ export function createResourceWriter(
   // a behavior's own writes pass the repo's policy; internal writers keep the
   // default, so a repo's maxBytes never refuses swamp's own records
   sizePolicy: ResourceSizePolicySource = ResourceSizePolicy.DEFAULT,
+  // a caller that builds a writer per write passes its own, to warn once
+  readValueWarned: Set<string> = new Set(),
 ): {
   writeResource: (
     specName: string,
@@ -1437,7 +1442,6 @@ export function createResourceWriter(
   const deferredReceipts: DeferredWriteReceipt[] = [];
   const portabilityWarned = new Set<string>();
   const sizeWarned = new Set<string>();
-  const readValueWarned = new Set<string>();
   let resolvedSizePolicy: Promise<ResourceSizePolicy> | undefined;
   const effectiveSizePolicy = () =>
     resolvedSizePolicy ??= typeof sizePolicy === "function"
@@ -1849,16 +1853,18 @@ export function createResourceWriter(
           vaultedPaths,
           effectiveSpec.sensitiveOutput === true,
         ),
+        schemaDeclaredKeys(effectiveSpec.schema),
         redactor,
       );
       if (fields.length > 0) {
         readValueWarned.add(specName);
         const more = fields.length - NAMED_PLAIN_FIELDS;
-        const message = `Resource '${specName}' stores a value this run read ` +
+        const message = `Resource '${specName}' stores a value that came ` +
           `from a vault, unmasked, in ${
             fields.slice(0, NAMED_PLAIN_FIELDS).join(", ")
-          }${more > 0 ? ` and ${more} more` : ""}. To keep a secret in a ` +
-          `vault instead, mark its field sensitive in the resource schema.`;
+          }${more > 0 ? ` and ${more} more` : ""}. If it is a secret, mark ` +
+          `its field sensitive in the resource schema, or the argument that ` +
+          `takes it sensitive in the arguments schema.`;
         // a nested run has no event stream of its own
         if (onEvent) onEvent({ type: "vault_value_stored_warning", message });
         else writerLogger.warn(escapeLogTemplate(message));

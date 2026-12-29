@@ -1053,6 +1053,11 @@ await new Deno.Command("my-tool", {
 }).output();
 ```
 
+The mark also keeps the secret off the disk: `writeResource` masks a vault value
+passed to a sensitive argument, and stores one passed to an unmarked argument as
+written, raising `vault_value_stored_warning`. Leave settings such as a region
+or port unmarked, or the mask changes them in stored data.
+
 Deno merges `env` into the inherited environment, so the child also sees the
 swamp process env, `SWAMP_*` credentials included. To drop them, pass
 `clearEnv: true` and list what the tool needs, such as

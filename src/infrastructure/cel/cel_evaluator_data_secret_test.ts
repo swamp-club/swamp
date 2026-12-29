@@ -24,6 +24,7 @@ import {
   assertRejects,
   assertStringIncludes,
   assertThrows,
+  unreachable,
 } from "@std/assert";
 import {
   InvalidExpressionError,
@@ -107,7 +108,10 @@ function fixture() {
     secretBag: bag,
     vault: {
       service,
-      redactor: { addSecret: (value) => redacted.push(value) },
+      redactor: {
+        addSecret: () => unreachable(),
+        addShownSecret: (value) => redacted.push(value),
+      },
       location: "inputs.cmd",
     },
   };

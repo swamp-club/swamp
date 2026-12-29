@@ -1513,3 +1513,19 @@ Deno.test("VaultSecretBag: a JSON-value entry written inside JSON text delivers 
     { sentinel: env, value: '{\\"A\\":\\"b\\"}', dataOrigin: true },
   ]);
 });
+
+Deno.test("VaultSecretBag.valuesIn: returns only the values the data delivers, unescaped, skipping one not loaded", () => {
+  const bag = new VaultSecretBag(new SecretBagRegistry());
+  const used = issue(bag, "used");
+  issue(bag, "unused");
+  const quoted = bag.addWrittenReference(
+    { vaultName: "v", key: 'quo"ted' },
+    "json",
+    false,
+    "test.location",
+  );
+  const data = bag.addDataSecret("from-data", REF);
+  const args = ["echo " + used, { A: quoted, B: data }, undefined];
+  assertEquals(bag.valuesIn(args), ["from-data"]);
+  assertEquals(loaded(bag).valuesIn(args), ["used", 'quo"ted', "from-data"]);
+});

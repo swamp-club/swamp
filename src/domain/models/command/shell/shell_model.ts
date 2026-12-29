@@ -58,6 +58,7 @@ import {
   nestedGatePassSecrets,
 } from "../../../auth/nested_gate_pass.ts";
 import { OutputMask } from "../../../secrets/output_mask.ts";
+import { SecretRedactor } from "../../../secrets/secret_redactor.ts";
 import {
   CONTENT_REF_KIND_SHELL_STDOUT,
   type ContentRef,
@@ -273,6 +274,32 @@ function assertNoNulInEnvironment(
   }
 }
 
+/**
+ * a command prints what it is given, so what this one stores masks every vault
+ * value it was given, marked or not; scoped to this execution, as another
+ * step's output may hold the same text as plain data
+ */
+function secretsPlacedIn(
+  args: ShellInputAttributes,
+  context: MethodContext,
+): SecretRedactor {
+  const placed = new SecretRedactor();
+  if (!context.redactor) return placed;
+  const { run, env } = context.unresolvedMethodArgs ?? {};
+  for (const value of context.vaultSecrets?.valuesIn([run, env]) ?? []) {
+    placed.addSecret(value);
+  }
+  // a calling behavior passes values, not references to them
+  if (context.calledBy !== undefined) {
+    for (const text of [args.run, ...Object.values(args.env ?? {})]) {
+      for (const value of context.redactor.shownSecretsIn(text)) {
+        placed.addSecret(value);
+      }
+    }
+  }
+  return placed;
+}
+
 async function executeCommand(
   args: ShellInputAttributes,
   context: MethodContext,
@@ -292,9 +319,12 @@ async function executeCommand(
   const outputMask = passValue === undefined
     ? undefined
     : OutputMask.of(nestedGatePassSecrets(passValue));
+  const placed = secretsPlacedIn(args, context);
+  const masksStored = () =>
+    placed.hasStoredSecrets || context.redactor?.hasStoredSecrets === true;
   const redact = (text: string) => {
-    const redacted = context.redactor?.hasStoredSecrets
-      ? context.redactor.redactStored(text)
+    const redacted = context.redactor && masksStored()
+      ? context.redactor.redactStored(text, placed)
       : text;
     return outputMask ? outputMask.mask(redacted) : redacted;
   };
@@ -364,7 +394,7 @@ async function executeCommand(
 
   // redaction needs the whole string, and only the in-process writer stores a
   // spool; a remote worker's or a wrapped writeResource never carries the mark
-  const spoolStdout = !context.redactor?.hasStoredSecrets &&
+  const spoolStdout = !masksStored() &&
       streamsLongText(context.writeResource)
     ? {
       dir: stdoutSpoolDir(context.repoDir),
@@ -407,7 +437,7 @@ async function executeCommand(
     // a secret registered while the command ran is redacted from the whole string
     stdout = result.stdoutSpool === undefined
       ? redact(result.stdout)
-      : context.redactor?.hasStoredSecrets || result.stdoutSpoolNeedsMask
+      : masksStored() || result.stdoutSpoolNeedsMask
       ? redact(readLongText(result.stdoutSpool))
       : result.stdoutSpool;
     stderr = redact(result.stderr);
@@ -427,6 +457,7 @@ async function executeCommand(
       { exitCode, durationMs, stdout, stderr, stoppedByCancel },
       lockHandOff,
       redact,
+      masksStored,
     );
   } finally {
     await spool?.[Symbol.asyncDispose]();
@@ -445,6 +476,7 @@ async function writeOutputs(
   },
   lockHandOff: { end(signal?: AbortSignal): Promise<void> },
   redact: (text: string) => string,
+  masksStored: () => boolean,
 ): Promise<MethodResult> {
   const { exitCode, durationMs, stdout, stderr, stoppedByCancel } = outcome;
   // take the locks back before writing under them; a cancel-stopped command
@@ -475,7 +507,8 @@ async function writeOutputs(
   );
 
   const logWriter = context.createFileWriter!("log", "log");
-  const storedLog = await referencingLog(
+  // the writer redacts the result's JSON text again, so its stdout can differ
+  const storedLog = masksStored() ? undefined : await referencingLog(
     context,
     resultHandle,
     logWriter,
@@ -517,8 +550,6 @@ async function referencingLog(
   stderr: string,
 ): Promise<Uint8Array | undefined> {
   if (!stampsContentRef(writer)) return undefined;
-  // the writer redacts the result's JSON text again, so its stdout can differ
-  if (context.redactor?.hasStoredSecrets) return undefined;
   if (Object.hasOwn(result.tags, SENSITIVE_FIELDS_TAG)) return undefined;
   if (!utf8LengthExceeds(stdout, STORED_LOG_PAST_BYTES)) return undefined;
   const sha256 = await referencedChecksum(

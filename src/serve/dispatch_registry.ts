@@ -54,10 +54,14 @@ export interface ActiveDispatch {
    * set admits nothing
    */
   bagReferences?: ReadonlySet<string>;
+  /** the bag references whose values stored data must not hold */
+  markedReferences?: ReadonlySet<string>;
   // Authored sensitive literals seed the redactor before the first secret load.
   redactor?: SecretRedactor;
   /** the run's redactor, which must also learn each value the worker loads */
   runRedactor?: SecretRedactor;
+  /** the specs already warned about, as each write builds its own writer */
+  readValueWarned?: Set<string>;
   /** absent when the dispatch cannot start nested runs */
   runModel?: RemoteRunModel;
   /**
@@ -84,13 +88,23 @@ export function bagReferenceSet(
   );
 }
 
-/** both redactors must know a value before the reply that carries it leaves */
+/**
+ * both redactors must know a value before the reply that carries it leaves; one
+ * not marked is masked in all the run shows, but kept in stored data
+ */
 export function registerDeliveredSecret(
   dispatch: ActiveDispatch,
   value: string,
+  marked: boolean,
 ): void {
-  (dispatch.redactor ??= new SecretRedactor()).addSecret(value);
-  dispatch.runRedactor?.addSecret(value);
+  const redactor = dispatch.redactor ??= new SecretRedactor();
+  if (marked) {
+    redactor.addSecret(value);
+    dispatch.runRedactor?.addSecret(value);
+  } else {
+    redactor.addShownSecret(value);
+    dispatch.runRedactor?.addShownSecret(value);
+  }
 }
 
 export class DispatchRegistry {

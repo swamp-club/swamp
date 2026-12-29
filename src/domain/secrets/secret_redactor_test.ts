@@ -258,3 +258,23 @@ Deno.test("SecretRedactor.leavesShownSecretIn: answers for a read value stored t
   assertEquals(redactor.leavesShownSecretIn("both-ways"), false);
   assertEquals(redactor.leavesShownSecretIn("other"), false);
 });
+
+Deno.test("SecretRedactor.redactStored: masks another redactor's values in the same pass, so an overlap leaves no part readable", () => {
+  const run = new SecretRedactor();
+  run.addSecret("pass");
+  const own = new SecretRedactor();
+  own.addSecret("pass-phrase");
+  assertEquals(run.redactStored("pass-phrase, pass", own), "***, ***");
+  assertEquals(run.redactStored("pass-phrase"), "***-phrase");
+});
+
+Deno.test("SecretRedactor.shownSecretsIn: names the shown-only values a text holds", () => {
+  const redactor = new SecretRedactor();
+  assertEquals(redactor.shownSecretsIn("us-east-1"), []);
+  redactor.addShownSecret("us-east-1");
+  redactor.addShownSecret("eu-west-1");
+  redactor.addSecret("stored-one");
+  assertEquals(redactor.shownSecretsIn("in us-east-1, stored-one"), [
+    "us-east-1",
+  ]);
+});

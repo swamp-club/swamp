@@ -2197,6 +2197,8 @@ async function runSpooledShell(
     streams: boolean;
     wrapped?: boolean;
     redactor?: SecretRedactor;
+    vaultSecrets?: VaultSecretBag;
+    unresolvedMethodArgs?: Record<string, unknown>;
     logger?: MethodContext["logger"];
     /** a file where the spool directory goes, so no spool can be created */
     spoolBlocked?: boolean;
@@ -2212,6 +2214,10 @@ async function runSpooledShell(
     const { context, getResults } = createTestContext({
       repoDir,
       ...(options.redactor ? { redactor: options.redactor } : {}),
+      ...(options.vaultSecrets ? { vaultSecrets: options.vaultSecrets } : {}),
+      ...(options.unresolvedMethodArgs
+        ? { unresolvedMethodArgs: options.unresolvedMethodArgs }
+        : {}),
       ...(options.logger ? { logger: options.logger } : {}),
     });
     const outcome: SpooledShellRun = {
@@ -2433,5 +2439,116 @@ posixOnlyTest(
       assertNoPass(new TextDecoder().decode(resultContent(spooled)));
       assertNoPass(new TextDecoder().decode(logContent(spooled)));
     });
+  },
+);
+
+/** a run whose one vault value is loaded and known for output only */
+function shownRun(value: string) {
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret(value);
+  const bag = new VaultSecretBag(new SecretBagRegistry());
+  const sentinel = bag.addSecret(REF, "methods.execute.arguments.run");
+  return {
+    redactor,
+    sentinel,
+    vaultSecrets: bag.withLoaded(new Map([[sentinel, value]])),
+  };
+}
+
+posixOnlyTest(
+  "shellModel.methods.execute: a vault value given to run or env is masked in the stored output, error output, log and command, marked or not",
+  async () => {
+    const { redactor, sentinel, vaultSecrets } = shownRun("us-east-1");
+    for (
+      const unresolvedMethodArgs of [
+        { run: `echo "in ${sentinel}"; echo "at ${sentinel}" >&2` },
+        {
+          run: 'echo "in $REGION"; echo "at $REGION" >&2',
+          env: { REGION: sentinel },
+        },
+      ]
+    ) {
+      const { context, getResults } = createTestContext({
+        redactor,
+        vaultSecrets,
+        unresolvedMethodArgs,
+      });
+      await shellModel.methods.execute.execute({
+        run: unresolvedMethodArgs.run.replaceAll(sentinel, "us-east-1"),
+        ...("env" in unresolvedMethodArgs
+          ? { env: { REGION: "us-east-1" } }
+          : {}),
+      }, context);
+      const attrs = getResultAttributes(getResults(), "result");
+      assertEquals([attrs?.stdout, attrs?.stderr], ["in ***", "at ***"]);
+      assertEquals(String(attrs?.command).includes("us-east-1"), false);
+      assertEquals(
+        getOutputLogContent(getResults()).includes("us-east-1"),
+        false,
+      );
+    }
+  },
+);
+
+posixOnlyTest(
+  "shellModel.methods.execute: a vault value the run knows but did not give this command stays as printed",
+  async () => {
+    const { redactor, vaultSecrets } = shownRun("us-east-1");
+    const { context, getResults } = createTestContext({
+      redactor,
+      vaultSecrets,
+      unresolvedMethodArgs: { run: "echo us-east-1" },
+    });
+    await shellModel.methods.execute.execute(
+      { run: "echo us-east-1" },
+      context,
+    );
+    assertEquals(
+      getResultAttributes(getResults(), "result")?.stdout,
+      "us-east-1",
+    );
+  },
+);
+
+posixOnlyTest(
+  "shellModel.methods.execute: a command another behavior runs masks the vault values in the arguments it was passed",
+  async () => {
+    const redactor = new SecretRedactor();
+    redactor.addShownSecret("us-east-1");
+    redactor.addShownSecret("eu-west-1");
+    const { context, getResults } = createTestContext({
+      redactor,
+      calledBy: {
+        kind: "behavior",
+        modelType: "test/caller",
+        modelName: "caller",
+        method: "run",
+      },
+    });
+    await shellModel.methods.execute.execute({
+      run: 'echo "$R"; printf eu-; echo west-1',
+      env: { R: "region us-east-1" },
+    }, context);
+    assertEquals(
+      getResultAttributes(getResults(), "result")?.stdout,
+      "region ***\neu-west-1",
+    );
+  },
+);
+
+posixOnlyTest(
+  "shellModel: no spool when the command was given a vault value, and its long output is masked",
+  async () => {
+    const { redactor, sentinel, vaultSecrets } = shownRun("wörld");
+    const run = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      redactor,
+      vaultSecrets,
+      unresolvedMethodArgs: { run: SPOOLED_RUN, env: { NAME: sentinel } },
+    });
+    assertEquals(run.spoolRequested, false);
+    assertEquals(typeof run.stdout, "string");
+    assert(!(run.stdout as string).includes("wörld"));
+    assert(!new TextDecoder().decode(logContent(run)).includes("wörld"));
   },
 );

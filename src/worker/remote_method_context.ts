@@ -354,7 +354,10 @@ function createRemoteVaultService(
       }
       // the redactor learns the value before the method does, so output and
       // console lines are scrubbed before they leave the worker
-      if (typeof value === "string") redactor.addSecret(value);
+      if (typeof value === "string") {
+        if (resource) redactor.addSecret(value);
+        else redactor.addShownSecret(value);
+      }
       return value;
     },
     getAnnotation: async (vaultName: string, secretKey: string) => {
@@ -502,12 +505,17 @@ interface RemoteWriters {
 function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
   const { client, scratchDir, signal } = options;
   const handles: DataHandle[] = [];
-  const warnSpecChanges = (remote: RemoteDataHandle) => {
-    const warnings = remote.specChangeWarnings;
-    if (!Array.isArray(warnings)) return;
-    for (const message of warnings) {
-      if (typeof message !== "string") continue;
-      options.onEvent?.({ type: "data_spec_change_warning", message });
+  const raiseWarnings = (remote: RemoteDataHandle) => {
+    for (
+      const [type, messages] of [
+        ["data_spec_change_warning", remote.specChangeWarnings],
+        ["vault_value_stored_warning", remote.vaultValueWarnings],
+      ] as const
+    ) {
+      if (!Array.isArray(messages)) continue;
+      for (const message of messages) {
+        if (typeof message === "string") options.onEvent?.({ type, message });
+      }
     }
   };
   const stampsContentRefs = options.dataPlaneCapabilities.includes(
@@ -524,7 +532,7 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
       { specName, name, data, ...(overrides ? { overrides } : {}) },
       signal,
     );
-    warnSpecChanges(remote);
+    raiseWarnings(remote);
     const handle = toDataHandle(remote);
     handles.push(handle);
     return handle;
@@ -562,7 +570,7 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
       return opened;
     };
     const track = (remote: RemoteDataHandle): DataHandle => {
-      warnSpecChanges(remote);
+      raiseWarnings(remote);
       const handle = toDataHandle(remote);
       handles.push(handle);
       finalized = true;

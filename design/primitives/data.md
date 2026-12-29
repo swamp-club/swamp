@@ -31,9 +31,10 @@ namespaced paths, locking).
   (`src/infrastructure/persistence/catalog_store.ts`).
 - **Sensitive fields never land in data.** `sensitive` values are moved to a
   vault before serialisation and replaced with a vault expression. A redactor
-  scrubs any already-known secret from the written bytes
-  (`src/domain/models/data_writer.ts`). Data files can be synced, copied and
-  queried freely; vault contents cannot.
+  scrubs from the written bytes any secret already known from a `sensitive`
+  argument or field (`src/domain/models/data_writer.ts`). A vault value that
+  nothing marks `sensitive` is stored as written, with a warning
+  ([vaults.md §Expression Security](vaults.md#expression-security)).
 
 ## The record
 
@@ -311,7 +312,7 @@ warns when one does not (swamp-club#3805).
 `modelRequiresVault()` (`data_writer.ts`) tells callers up front whether a
 behavior has such a spec. With no vault configured, the write fails rather than
 saving the secret. The whole serialised payload then passes through the
-run's `SecretRedactor`, which also scrubs log output
+run's `SecretRedactor`, which masks the values marked secret
 (`src/domain/secrets/secret_redactor.ts`), except the vault references just
 written: a derived key embeds the instance name, which can hold a value
 resolved from a vault, and masking it would point the reference at a key the

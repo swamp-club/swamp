@@ -7809,6 +7809,22 @@ Deno.test("createResourceWriter: a plain field holding a value the method read i
   assertEquals(warnings[0].includes("read-secret"), false);
 });
 
+Deno.test("createResourceWriter: a map key holding a value from a vault is warned about with the key masked, and a key the schema names is not", async () => {
+  const schema = z.object({ owners: z.record(z.string(), z.string()) });
+  const keyed = await writeAfterReads(["alice"], schema, [
+    { owners: { alice: "first" } },
+  ]);
+  assertEquals(keyed.stored, { owners: { alice: "first" } });
+  assertEquals(keyed.warnings.length, 1);
+  assertStringIncludes(keyed.warnings[0], "in owners.***.");
+  assertEquals(keyed.warnings[0].includes("alice"), false);
+
+  const declared = await writeAfterReads(["owners"], schema, [
+    { owners: { bobby: "second" } },
+  ]);
+  assertEquals(declared.warnings, []);
+});
+
 Deno.test("createResourceWriter: the stored value warning counts the fields it does not name", async () => {
   const { warnings } = await writeAfterReads(["same"], AnyFields, [
     { a: "same", b: "same", c: "same", d: "same", e: "same" },

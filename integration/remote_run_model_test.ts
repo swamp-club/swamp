@@ -388,7 +388,7 @@ remoteTest("an unawaited call ends inside the step", async (fx) => {
 });
 
 remoteTest(
-  "a secret the worker loaded is masked in what the nested run stores",
+  "a value the worker loaded into an unmarked argument is stored by the nested run as written",
   async (fx) => {
     const { status, detail } = await fx.call({
       request: RECORD,
@@ -396,7 +396,20 @@ remoteTest(
     });
     assertEquals(status, "succeeded", detail);
     const entry = await fx.read(LEDGER_TYPE, fx.ledger, "entry");
-    assert(entry !== null);
+    assertEquals(entry?.text, SECRET);
+  },
+);
+
+remoteTest(
+  "a secret the worker loaded into a marked argument is masked in what the nested run stores",
+  async (fx) => {
+    const { status, detail } = await fx.call({
+      request: RECORD,
+      secret: "${{ vault.get('local', 'note') }}",
+    });
+    assertEquals(status, "succeeded", detail);
+    const entry = await fx.read(LEDGER_TYPE, fx.ledger, "entry");
+    assertEquals(entry?.text, "***");
     const found: string[] = [];
     for await (
       const file of walk(join(fx.dir, ".swamp"), { includeDirs: false })
