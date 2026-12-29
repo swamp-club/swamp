@@ -353,12 +353,14 @@ them all.
   five seconds, answered outside the request queue. In a trusted workspace it
   runs this binary's `swamp run history --active --json` (shared while in
   flight, cached four seconds) and returns the running, live runs with how long
-  each has run on the server's clock. The bar names the newest workflow, else
-  the newest method run, in the page's words for the Swampify steps and as
-  `Running <method> on <type>` otherwise. With nothing running it reads the
-  terminal: output in the last 20 seconds is the agent thinking; silence asks
-  whether it is waiting for an answer. Output within half a second of a key
-  press is its echo and does not count.
+  each has run on the server's clock. A question on Claude Code's screen comes
+  first, whatever else is running: the page finds it by the key hint drawn last
+  (`esc to cancel`) and the bar says the agent is waiting for you. Otherwise the
+  bar names the newest workflow, else the newest method run, in the page's words
+  for the Swampify steps and as `Running <method> on <type>` otherwise. With
+  nothing running it reads the terminal: output in the last 20 seconds is the
+  agent thinking; silence asks whether it is waiting for an answer. Output
+  within half a second of a key press is its echo and does not count.
   The same read drives the Swampify panel's checklist until the offer is
   written: getting ready, reading your past sessions, finding what repeats,
   reading example sessions, writing up the options. Swampify's data marks a

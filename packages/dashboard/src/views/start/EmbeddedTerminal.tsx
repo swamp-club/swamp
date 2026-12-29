@@ -31,6 +31,7 @@ import {
   agentActivity,
   QUIET_AFTER_MS,
 } from "./agent_activity.ts";
+import { isAskingQuestion } from "./agent_question.ts";
 import {
   furthestRunning,
   laterStep,
@@ -86,8 +87,14 @@ export function EmbeddedTerminal(
   const host = useRef<HTMLDivElement | null>(null);
   const [state, setState] = useState<TerminalState>("connecting");
   const [exitCode, setExitCode] = useState<number | null>(null);
-  // when the agent last wrote, and when this stretch of its work began
-  const activity = useRef({ lastOutputAt: 0, workingSince: 0, inputAt: 0 });
+  // when the agent last wrote, when this stretch of its work began, and
+  // whether its screen shows a question
+  const activity = useRef({
+    lastOutputAt: 0,
+    workingSince: 0,
+    inputAt: 0,
+    asking: false,
+  });
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -145,6 +152,9 @@ export function EmbeddedTerminal(
         socket.send(JSON.stringify(frame));
       }
     };
+    // the rows on screen, read once per change for everything that needs them
+    let drawn: string[] | null = null;
+    const rowsOnScreen = () => drawn ??= visibleRows(term);
     const sizer = new TerminalSizer({
       fits: () => {
         // a scrollbar shown for another page's size must not shrink the fit
@@ -157,18 +167,38 @@ export function EmbeddedTerminal(
       },
       ask: ({ cols, rows }) => send({ type: "resize", cols, rows }),
       // queued behind the output drawn at the old size: xterm resizes at once
-      draw: ({ cols, rows }) => term.write("", () => term.resize(cols, rows)),
+      draw: ({ cols, rows }) =>
+        term.write("", () => {
+          term.resize(cols, rows);
+          drawn = null;
+        }),
     });
 
     const trust = new TrustPrompt({
-      read: () => visibleRows(term),
+      read: rowsOnScreen,
       send: (keys) => {
         activity.current.inputAt = Date.now();
         send({ type: "input", data: keys });
       },
       onAsking: (asking) => trustPrompt.current?.(asking),
     });
-    const parsed = term.onWriteParsed(() => trust.screenChanged());
+    // the history before it may pass through questions long answered
+    let replayed = false;
+    const lookForQuestion = () => {
+      if (!replayed) return;
+      const seen = activity.current;
+      const asking = isAskingQuestion(rowsOnScreen());
+      if (seen.asking && !asking) {
+        // answered: the wait was not the agent's work
+        seen.workingSince = seen.lastOutputAt = Date.now();
+      }
+      seen.asking = asking;
+    };
+    const parsed = term.onWriteParsed(() => {
+      drawn = null;
+      trust.screenChanged();
+      lookForQuestion();
+    });
 
     socket.onopen = () => {
       const opened = Date.now();
@@ -176,6 +206,7 @@ export function EmbeddedTerminal(
         lastOutputAt: opened,
         workingSince: opened,
         inputAt: 0,
+        asking: false,
       };
       setNow(opened);
       setState("running");
@@ -200,7 +231,12 @@ export function EmbeddedTerminal(
         if (size !== null) sizer.told(size);
         if (frame?.type === "replayed") {
           // runs once the history before it is drawn
-          term.write("", () => trust.replayed());
+          term.write("", () => {
+            drawn = null;
+            replayed = true;
+            trust.replayed();
+            lookForQuestion();
+          });
         }
         if (frame?.type === "exit") {
           trust.close();
@@ -270,6 +306,7 @@ export function EmbeddedTerminal(
     ? agentActivity({
       name,
       now,
+      asking: activity.current.asking,
       lastOutputAt: activity.current.lastOutputAt,
       workingSince: activity.current.workingSince,
       runs: runs.runs,
@@ -292,7 +329,7 @@ export function EmbeddedTerminal(
             `${name} exited${exitCode !== null ? ` (code ${exitCode})` : ""}`}
           {state === "lost" && "Lost the connection to swamp start"}
         </span>
-        {busy && busy.kind !== "quiet" && (
+        {busy && (busy.kind === "working" || busy.kind === "running") && (
           <span className="start-embedded-term-elapsed" aria-hidden="true">
             {busy.elapsed}
             {busy.kind === "running" && busy.usual && ` · ${busy.usual}`}

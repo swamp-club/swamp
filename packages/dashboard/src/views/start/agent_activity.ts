@@ -31,6 +31,7 @@ export interface ActiveRun {
 }
 
 export type AgentActivity =
+  | { kind: "asking"; label: string }
   | { kind: "running"; label: string; elapsed: string; usual?: string }
   | { kind: "working"; label: string; elapsed: string }
   | { kind: "quiet"; label: string };
@@ -78,13 +79,17 @@ export function describeRun(
 }
 
 /**
- * What the page says while the agent runs. A swamp run in progress names the
- * step; between runs the terminal decides: an agent at work keeps redrawing
- * its spinner, so silence means it has stopped, most often for an answer.
+ * What the page says while the agent runs. A question on screen comes first:
+ * tools still running beside it keep the terminal busy. Then a swamp run in
+ * progress names the step; between runs the terminal decides: an agent at work
+ * keeps redrawing its spinner, so silence means it has stopped, most often for
+ * an answer.
  */
 export function agentActivity(input: {
   name: string;
   now: number;
+  /** a question is on the agent's screen */
+  asking: boolean;
   lastOutputAt: number;
   workingSince: number;
   runs: readonly ActiveRun[];
@@ -92,6 +97,9 @@ export function agentActivity(input: {
   runsReadAt: number;
 }): AgentActivity {
   const { name, now } = input;
+  if (input.asking) {
+    return { kind: "asking", label: `${name} is waiting for you` };
+  }
   // a workflow's own steps run as methods, so a workflow names the step; of
   // several running at once (reader batches), the earliest began it
   const workflows = input.runs.filter((r) => r.runKind === "workflow");

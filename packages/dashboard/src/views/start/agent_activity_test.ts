@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import {
   type ActiveRun,
+  type AgentActivity,
   agentActivity,
   describeRun,
   formatElapsed,
@@ -41,6 +42,7 @@ const method = (
 const base = {
   name: "Claude Code",
   now: 100_000,
+  asking: false,
   lastOutputAt: 99_000,
   workingSince: 88_000,
   runs: [] as ActiveRun[],
@@ -168,4 +170,24 @@ Deno.test("agentActivity: of several workflow runs at once, the earliest times t
     runs: [batch(26_000), batch(57_000), batch(40_000)],
   });
   assertEquals(activity.kind === "running" && activity.elapsed, "57s");
+});
+
+Deno.test("agentActivity: a question on screen is waiting for you, whatever else is happening", () => {
+  const waiting: AgentActivity = {
+    kind: "asking",
+    label: "Claude Code is waiting for you",
+  };
+  assertEquals(agentActivity({ ...base, asking: true }), waiting);
+  assertEquals(
+    agentActivity({ ...base, asking: true, lastOutputAt: 0 }),
+    waiting,
+  );
+  assertEquals(
+    agentActivity({
+      ...base,
+      asking: true,
+      runs: [method("@swamp/agent-sessions", "import", 60_000)],
+    }),
+    waiting,
+  );
 });
