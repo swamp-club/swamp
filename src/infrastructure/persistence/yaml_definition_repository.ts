@@ -67,6 +67,7 @@ import { assertSafePath } from "./safe_path.ts";
 import {
   isRefusedLeftover,
   refusedDefinitionsOf,
+  runRefusalOf,
 } from "./refused_definitions.ts";
 import { parseDefinitionText } from "./definition_file_parse.ts";
 import {
@@ -901,6 +902,10 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       lookup.fail(error);
       throw error;
     }
+  }
+
+  runRefusal(id: string): Error | undefined {
+    return runRefusalOf(this.repoDir, id);
   }
 
   async isAutoDefinition(

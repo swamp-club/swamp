@@ -316,6 +316,8 @@ export interface CommitLogUnitOptions {
   readonly fenceNow?: () => number | undefined;
   /** absent only where no unit creates an auto-definition */
   readonly definitionNames?: DefinitionNames;
+  /** why no data may be recorded under a behavior, by its id */
+  readonly dataRefusal?: (modelId: string) => Error | undefined;
   /**
    * a forwarded section's keys: its append runs under them rather than queueing
    * behind itself on a lock it holds
@@ -1914,6 +1916,14 @@ async function appendGroupIn(
         `than ${OUTBOX_RETRY_BOUND_DAYS} days; it was dropped`,
     );
   }
+  const { identity } = group.partition;
+  const refusal = identity.kind === "model" &&
+      group.changes.some((change) =>
+        "op" in change && change.op.kind === "data-version"
+      )
+    ? options.dataRefusal?.(identity.id)
+    : undefined;
+  if (refusal !== undefined) throw refusal;
   const outbox = options.sink.outbox;
   // Read before any content is stored or refreshed: a sweep that starts,
   // deletes and ends before the entry is prepared moves the epoch.

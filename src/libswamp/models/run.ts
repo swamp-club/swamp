@@ -716,6 +716,7 @@ export async function* modelMethodRun(
                       deps.definitionRepo.isAutoDefinition(definition, type),
                     findOrphanedOwners: deps.findOrphanedOwners,
                     refusedCreates: deps.refusedCreates,
+                    runRefusal: (id) => deps.definitionRepo.runRefusal?.(id),
                     orphansReconnectable: deps.orphansReconnectable,
                     datastoreUnchecked: deps.datastoreUnchecked,
                     unreadableDefinitions: deps.unreadableDefinitions,
@@ -865,6 +866,8 @@ export async function* modelMethodRun(
               }
               definition = lookupResult.definition;
               modelType = lookupResult.type;
+              const refusal = deps.definitionRepo.runRefusal?.(definition.id);
+              if (refusal !== undefined) throw refusal;
               if (
                 input.lockedDefinitionId !== undefined &&
                 definition.id !== input.lockedDefinitionId

@@ -142,6 +142,8 @@ export interface DirectExecutionDeps {
   ) => Promise<readonly RecordedDataOwner[]>;
   /** absent where no create is ever refused after its data landed */
   refusedCreates?: RefusedCreateRecovery;
+  /** why nothing may run under a definition, by its id */
+  runRefusal?: (id: string) => Error | undefined;
 }
 
 export interface RoutedInputs {
@@ -655,6 +657,9 @@ export async function resolveOrCreateDefinition(
   );
 
   if (existing) {
+    // before anything is saved to it
+    const refusal = deps.runRefusal?.(existing.definition.id);
+    if (refusal !== undefined) throw refusal;
     return await adoptExistingDefinition(
       deps,
       existing,

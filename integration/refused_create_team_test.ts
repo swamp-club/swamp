@@ -39,6 +39,10 @@ import {
   createDefinitionId,
   Definition,
 } from "../src/domain/definitions/definition.ts";
+import {
+  type CommitOutbox,
+  outboxKeyOf,
+} from "../src/domain/datastore_v3/commit_outbox.ts";
 import { Data } from "../src/domain/data/data.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
@@ -232,14 +236,20 @@ class Member {
     );
   }
 
-  refused(): Promise<readonly string[]> {
+  outbox<T>(fn: (outbox: CommitOutbox, namespace: string) => Promise<T>) {
     return this.command(async (ctx) => {
       const { outbox, namespace } = v3DatastoreFor(
         ctx.repoDir,
         await v3LocationOf(await resolveDatastoreForRepo(ctx.repoDir)),
       );
-      return (await outbox.refusedCreates(namespace)).map(({ id }) => id);
+      return await fn(outbox, namespace);
     });
+  }
+
+  refused(): Promise<readonly string[]> {
+    return this.outbox(async (outbox, namespace) =>
+      (await outbox.refusedCreates(namespace)).map(({ id }) => id)
+    );
   }
 }
 
@@ -449,5 +459,57 @@ team(
     });
     assertEquals(ran.id, bobs);
     assertEquals(await all.alice.refused(), [alices]);
+  },
+);
+
+team(
+  "a create refused for another reason: its behavior is still found, but nothing runs or is recorded under it, and another name works (swamp-club#6615)",
+  async (all) => {
+    const { alice, serve, reach } = all;
+    await alice.command(() => Promise.resolve());
+    reach.refuse();
+    const { id } = await alice.run("job", "alice");
+    // as an older serve refuses a missing grant, with no code
+    await alice.outbox(async (outbox) => {
+      const { entries } = await outbox.entries();
+      const create = entries.find(({ commit }) =>
+        commit.partition.identity.kind === "definition"
+      )!;
+      await outbox.markState(
+        [outboxKeyOf(create.commit)],
+        "rejected",
+        "Not authorized to write model:job",
+      );
+    });
+    reach.admit();
+    assertEquals(await alice.holder("job"), id);
+
+    const refused = await assertRejects(() => alice.run("job", "new"), Error);
+    assertStringIncludes(refused.message, "exists only in this checkout");
+    assertStringIncludes(refused.message, "Not authorized to write model:job");
+    assertStringIncludes(refused.message, "Ask an admin");
+    assertStringIncludes(refused.message, "under another name");
+    const log = await serve.log();
+    await assertRejects(
+      () => alice.command((ctx) => alice.save(ctx, id)),
+      Error,
+      "exists only in this checkout",
+    );
+    assertEquals(await serve.log(), log);
+    assertEquals((await alice.run("job-2", "alice")).created, true);
+  },
+);
+
+team(
+  "a refused create: no data is recorded under its id, whatever asks for it (swamp-club#6615)",
+  async (all) => {
+    const { alices } = await refuseAlices(all);
+    const log = await all.serve.log();
+    await assertRejects(
+      () => all.alice.command((ctx) => all.alice.save(ctx, alices)),
+      Error,
+      "its name was taken",
+    );
+    assertEquals(await all.serve.log(), log);
   },
 );

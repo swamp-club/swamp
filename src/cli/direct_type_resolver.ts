@@ -141,6 +141,7 @@ export function createDirectTypeResolver(
           repoDir,
         ),
         refusedCreates: repoContext.refusedCreates,
+        runRefusal: (id) => repoContext.definitionRepo.runRefusal(id),
         findOrphanedOwners: orphanedOwnersFinder(
           repoContext.definitionRepo,
           repoContext.dataQueryService,

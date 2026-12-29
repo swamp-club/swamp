@@ -18,6 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  refusedDefinitionsOf,
+  runRefusalOf,
+} from "../persistence/refused_definitions.ts";
+import { refreshRefusedDefinitions } from "./refused_definitions_refresh.ts";
+import {
   type FinishedName,
   finishedNameChanges,
   finishedNames,
@@ -1870,6 +1875,18 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     if (readModel.cursor() > before) tellOutcome({ kind: "applied" });
     return result;
   };
+  // data of a refused create may have landed since; nothing is refused in
+  // nearly every checkout, which then reads nothing
+  const refusedAfterCatchUp = async (): Promise<void> => {
+    if (refusedDefinitionsOf(repoDir) === undefined) return;
+    const { namespace } = options;
+    await refreshRefusedDefinitions({
+      repoDir,
+      namespace: namespace ?? "",
+      commitStore,
+      outbox,
+    });
+  };
   /**
    * a read that cannot reach serve goes on with what the copy holds and says
    * so; a write is refused
@@ -2448,6 +2465,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           readModel.catchUp(catchUpSignal(signal, catchUpOptions))
         )
       );
+      await refusedAfterCatchUp();
     },
     async replayEveryCommit(signal) {
       const shown = readModel.shownOutputs();
@@ -2512,6 +2530,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               readModel.catchUp(catchUpSignal(signal, catchUpOptions))
             )
           );
+          await refusedAfterCatchUp();
         },
       }
       : {}),
@@ -2987,6 +3006,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         writer,
         signal: lifetime.signal,
         definitionNames,
+        dataRefusal: (id: string) => runRefusalOf(repoDir, id),
         tracker,
         configEditBases,
         lastChangeOf: (partition: PartitionKey, key: string) =>

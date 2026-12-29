@@ -1656,6 +1656,8 @@ export interface StepExecutorDeps {
     definition: Definition,
     type: ModelType,
   ) => Promise<boolean>;
+  /** why nothing may run under a definition, by its id */
+  runRefusal?: (id: string) => Error | undefined;
 }
 
 export class DefaultStepExecutor implements StepExecutor {
@@ -1825,6 +1827,7 @@ export class DefaultStepExecutor implements StepExecutor {
       // It must be injected via the WorkflowExecutionService constructor.
       isAutoDefinition: (definition, type) =>
         definitionRepo.isAutoDefinition(definition, type),
+      runRefusal: (id) => definitionRepo.runRefusal?.(id),
     };
   }
 
@@ -2424,6 +2427,8 @@ export class DefaultStepExecutor implements StepExecutor {
       originalDefinition = lookupResult.definition;
       modelType = lookupResult.type;
       storedDefinition = true;
+      const refusal = allDeps.runRefusal?.(originalDefinition.id);
+      if (refusal !== undefined) throw refusal;
       await checkStepAccess(() => ({
         kind: "behavior",
         name: lookupResult.definition.name,
