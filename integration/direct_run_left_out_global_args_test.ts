@@ -43,7 +43,11 @@ async function withFixture(
     repo: ReturnType<typeof createRepositoryContext>;
     type: ModelType;
     ranWith: Globals[];
-    runStep: (inputs: Globals, globalArgs?: Globals) => Promise<void>;
+    runStep: (
+      inputs: Globals,
+      globalArgs?: Globals,
+      method?: string,
+    ) => Promise<void>;
   }) => Promise<void>,
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-left-out-globals-" });
@@ -56,6 +60,7 @@ async function withFixture(
     globalArguments: z.object({
       region: z.string().optional(),
       force: z.boolean().optional(),
+      host: z.string().optional(),
     }),
     methods: {
       record: {
@@ -66,6 +71,15 @@ async function withFixture(
           return Promise.resolve({ dataHandles: [] });
         },
       },
+      connect: {
+        description: "Has its own host, which hides the global one",
+        arguments: z.object({ host: z.string() }),
+        execute: (args, context) => {
+          const { host } = args as { host: string };
+          ranWith.push({ ...context.globalArgs, connectedTo: host });
+          return Promise.resolve({ dataHandles: [] });
+        },
+      },
     },
   });
   try {
@@ -73,7 +87,7 @@ async function withFixture(
       repo,
       type,
       ranWith,
-      runStep: async (inputs, globalArgs) => {
+      runStep: async (inputs, globalArgs, method = "record") => {
         const workflow = Workflow.create({
           name: `w-${crypto.randomUUID()}`,
           jobs: [Job.create({
@@ -83,7 +97,7 @@ async function withFixture(
               task: StepTask.directExecution(
                 type.normalized,
                 NAME,
-                "record",
+                method,
                 inputs,
                 globalArgs,
               ),
@@ -133,6 +147,24 @@ for (const form of ["inputs", "globalArgs"] as const) {
     });
   });
 }
+
+Deno.test("workflow run: a direct step dropping one global argument keeps the one its method's own argument hides", async () => {
+  await withFixture(async ({ repo, ranWith, runStep }) => {
+    await runStep({ region: "us", force: true, host: "a" });
+    await runStep({ region: "us", host: "b" }, undefined, "connect");
+    await runStep({ region: "us" }, undefined, "connect");
+
+    assertEquals(ranWith.slice(1), [
+      { region: "us", host: "a", connectedTo: "b" },
+      { region: "us", host: "a", connectedTo: "a" },
+    ]);
+    const stored = await repo.definitionRepo.findByNameGlobal(NAME);
+    assertEquals(stored?.definition.globalArguments, {
+      region: "us",
+      host: "a",
+    });
+  });
+});
 
 Deno.test("workflow run: a direct step still gets a global argument it leaves out from a definition in models/", async () => {
   await withFixture(async ({ repo, type, ranWith, runStep }) => {

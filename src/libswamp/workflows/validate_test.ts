@@ -1056,6 +1056,11 @@ async function withCredentialType(
           arguments: z.object({ videoId: z.string(), slug: z.string() }),
           execute: () => Promise.resolve({}),
         },
+        rotate: {
+          description: "Has its own clientId, which hides the global one",
+          arguments: z.object({ clientId: z.string() }),
+          execute: () => Promise.resolve({}),
+        },
       },
     });
     const repo = new YamlDefinitionRepository(dir);
@@ -1167,6 +1172,13 @@ Deno.test("createWorkflowValidateDeps: a type step leaving out a global argument
 
     const some = await step({ clientId: "abc" });
     assertEquals(some?.error, "Missing required inputs: clientSecret");
+
+    const hidden = await stepInputs(
+      StepTask.directExecution(modelType.normalized, "yt", "rotate", {
+        clientSecret: "${{ vault.get('v', 'other') }}",
+      }),
+    );
+    assertEquals(hidden?.passed, true, hidden?.error);
   });
 });
 

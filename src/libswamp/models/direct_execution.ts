@@ -414,10 +414,14 @@ async function adoptDefinition(
   const valuesDiffer = Object.entries(routedGlobal).some(([k, v]) =>
     JSON.stringify(storedGlobal?.[k]) !== JSON.stringify(v)
   );
+  const leftOut = leftOutGlobalArgs(
+    storedGlobal ?? {},
+    routedGlobal,
+    hiddenKeys,
+  );
   // a models/ file still supplies what the run leaves out: someone wrote it
   const globalArgsDiffer = valuesDiffer ||
-    (leftOutGlobalArgs(storedGlobal ?? {}, routedGlobal, hiddenKeys).length >
-        0 &&
+    (leftOut.length > 0 &&
       await deps.isAutoDefinition?.(existing.definition, existing.type) ===
         true);
 
@@ -430,10 +434,8 @@ async function adoptDefinition(
         ),
       };
     }
-    for (const key of Object.keys(storedGlobal ?? {})) {
-      if (!(key in routedGlobal)) {
-        existing.definition.removeGlobalArgument(key);
-      }
+    for (const key of leftOut) {
+      existing.definition.removeGlobalArgument(key);
     }
     for (const [key, value] of Object.entries(routedGlobal)) {
       existing.definition.setGlobalArgument(key, value);

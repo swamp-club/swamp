@@ -928,6 +928,16 @@ Deno.test("resolveOrCreateDefinition: a global argument the method's own argumen
   assertEquals(inputs.ranWith, stored);
   assertEquals(inputs.saved, []);
 
+  for (const region of ["us", "eu"]) {
+    const replaced = await runLeavingOut({
+      stored: { ...stored, force: true },
+      method: "connect",
+      inputs: { region, host: "b" },
+    });
+    assertEquals(replaced.ranWith, { region, host: "a" });
+    assertEquals(replaced.saved, [{ region, host: "a" }]);
+  }
+
   const explicit = await runLeavingOut({
     stored,
     method: "connect",

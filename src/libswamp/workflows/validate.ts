@@ -355,10 +355,14 @@ async function adoptedInstanceArgs(
     !containsExpression(JSON.stringify(value) ?? "") &&
     JSON.stringify(stored[key]) === JSON.stringify(value)
   );
+  const leftOut = leftOutGlobalArgs(stored, routed, hiddenKeys);
   const keepsStored = valuesMatch &&
-    (leftOutGlobalArgs(stored, routed, hiddenKeys).length === 0 ||
+    (leftOut.length === 0 ||
       !await definitionRepo.isAutoDefinition(definition, type));
-  return keepsStored ? [...methodArgs, ...Object.keys(stored)] : methodArgs;
+  const kept = Object.keys(stored).filter((key) =>
+    keepsStored || !leftOut.includes(key)
+  );
+  return [...methodArgs, ...kept];
 }
 
 function createSensitiveOutputVaultResolver(

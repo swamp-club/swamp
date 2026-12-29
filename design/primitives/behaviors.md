@@ -460,8 +460,8 @@ out is dropped from an auto-created definition, even when the given ones are
 unchanged. A run that gives none keeps the stored set. A definition in `models/`
 still supplies what the run leaves out as long as the given values match it,
 since someone wrote those values. A global argument the method's own argument of
-the same name hides cannot be given through `--input`, so it does not count as
-left out. `workflow validate` follows the same rules.
+the same name hides cannot be given through `--input`, so a run that routes its
+inputs never drops it. `workflow validate` follows the same rules.
 
 **Storage:** Auto-created definitions live in `.swamp/auto-definitions/`, not
 `models/`. They give behavior data an ownership boundary without a hand-written
