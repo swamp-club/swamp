@@ -52,7 +52,6 @@ export interface WorkerEventSourceOptions {
   readonly type: string;
   readonly placement: EventSourcePlacement;
   readonly bundleFingerprint: string;
-  /** the config as it was written, with its references read */
   readonly config: SourceConfigResponse;
 }
 

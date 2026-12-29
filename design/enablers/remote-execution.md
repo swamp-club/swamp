@@ -1697,6 +1697,18 @@ worker reports once more.
 A new run of a source waits until the process of its earlier run is gone, so two
 never read one upstream from the same worker.
 
+**Known limits:**
+
+- After a network cut, serve may start a source again before the worker has
+  noticed and stopped the old process. On another worker both read the upstream
+  for that time. No event is lost: an emit of the earlier run is refused, and
+  the upstream delivers it again.
+- SIGKILL ends the source's process, not processes the source started itself.
+- A `create` that fails on the worker is started again with backoff, where the
+  same fault in serve can stop the source: `run` can only throw.
+- Serve does not audit that a source's config values left it, as it does a
+  worker's secret loads.
+
 ## Shipping extension code
 
 A worker resolves no extensions of its own. The dispatch names the extension

@@ -20,6 +20,7 @@
 import { eventSourceEnvironment } from "../domain/remote/environment_snapshot.ts";
 import {
   type EmitEventParams,
+  MAX_REFUSED_EVENT_ID_LENGTH,
   RemoteMethod,
   type RunSourceParams,
   RunSourceParamsSchema,
@@ -295,7 +296,8 @@ async function forwardEmit(
       !("event" in emitted)
     ) throw error;
     // it fitted the process's frame, but not the one with the run id added
-    const { id } = emitted.event as { id: string };
+    const id = String((emitted.event as { id?: unknown } | null)?.id ?? "")
+      .slice(0, MAX_REFUSED_EVENT_ID_LENGTH);
     return await send({ refused: { id, problem: EVENT_TOO_LARGE_PROBLEM } });
   }
 }

@@ -273,7 +273,8 @@ export const EmitEventParamsSchema = z.object({
   runId: z.string().min(1).max(MAX_SOURCE_RUN_ID_LENGTH),
   emitted: z.union([
     z.object({ refused: RefusedEventParamsSchema }).strict(),
-    z.object({ event: z.unknown() }).strict(),
+    // an unknown value may be left out, which would be neither of the two
+    z.object({ event: z.unknown() }).strict().refine((e) => "event" in e),
   ]),
 });
 

@@ -144,7 +144,7 @@ export interface RunWorkerOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   random?: () => number;
   probeServe?: (failure: string) => Promise<ServeProbe>;
-  /** runs event sources for serve; no command sets it, since serve places none yet */
+  /** declares that this worker runs event sources, and answers to them */
   eventSources?: boolean;
   sourceKillGraceMs?: number;
   dispatchHoldMs?: number;

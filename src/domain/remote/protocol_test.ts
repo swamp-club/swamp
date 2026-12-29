@@ -623,13 +623,14 @@ Deno.test("RunSourceParamsSchema: a fingerprint must be a hash, as it names a di
   assertEquals(accepts(""), false);
 });
 
-Deno.test("EmitEventParamsSchema: carries an event or a refusal, never both", () => {
+Deno.test("EmitEventParamsSchema: carries an event or a refusal, never both or neither", () => {
   const accepts = (emitted: unknown) =>
     EmitEventParamsSchema.safeParse({ runId: "r", emitted }).success;
   const refused = { id: "e", problem: "too large" };
   assertEquals(accepts({ event: { id: "e", body: 1 } }), true);
   assertEquals(accepts({ refused }), true);
   assertEquals(accepts({ refused, event: 1 }), false);
+  assertEquals(accepts({}), false);
   assertEquals(
     accepts({ refused: { ...refused, id: "x".repeat(2000) } }),
     false,

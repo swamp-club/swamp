@@ -1422,11 +1422,6 @@ export class WorkerGateway {
     };
   }
 
-  /**
-   * an unverified worker takes a probe without leaving unverified; only
-   * enrollment verification promotes it. The caller owns grace-window failure
-   * semantics (see DispatchService).
-   */
   /** the connection to start an event source on; a source takes no dispatch slot */
   sourceChannel(name: string): RpcChannel {
     const entry = this.#workers.get(name);
@@ -1448,6 +1443,11 @@ export class WorkerGateway {
     return channel;
   }
 
+  /**
+   * an unverified worker takes a probe without leaving unverified; only
+   * enrollment verification promotes it. The caller owns grace-window failure
+   * semantics (see DispatchService).
+   */
   async dispatch(
     name: string,
     params: DispatchParams,
