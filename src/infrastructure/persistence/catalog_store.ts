@@ -146,6 +146,9 @@ export interface CatalogCheckpointStats {
 
 const BUSY_TIMEOUT_MS = 5000;
 
+/** rows one transaction drops, so other processes wait well under BUSY_TIMEOUT_MS */
+export const DROP_BATCH_ROWS = 5000;
+
 /**
  * bump when the table structure changes; a differing stored version drops the
  * catalog and rebuilds it by backfill
@@ -1483,6 +1486,77 @@ export class CatalogStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /**
+   * drops the published rows and rename forwards of every namespace that is
+   * neither own nor pulled; callers must skip a v3 catalog, which holds other
+   * namespaces without a pull entry
+   */
+  dropFormerNamespaces(own: string): string[] {
+    // left in place, it would pass own's rows off as pulled once own changes
+    if (this.foreignSyncedAt(own) !== null) {
+      this.db.prepare("DELETE FROM catalog_meta WHERE key = ?")
+        .run(`foreign_synced:${own}`);
+    }
+    if (this.#formerNamespaces(own).length === 0) return [];
+    let former: string[];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      former = this.#formerNamespaces(own);
+      if (former.length > 0) {
+        // before any row goes, so no reader trusts a half-dropped catalog
+        this.invalidate({ rowsMoved: true });
+        const dropRenames = this.db.prepare(
+          "DELETE FROM catalog_renames WHERE namespace = ?",
+        );
+        for (const namespace of former) dropRenames.run(namespace);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    // the pull entry is read again per batch: a pull may land between two
+    const dropRows = this.db.prepare(
+      `DELETE FROM catalog WHERE rowid IN (
+         SELECT rowid FROM catalog WHERE namespace = ? AND is_pending = 0
+         LIMIT ${DROP_BATCH_ROWS}
+       ) AND NOT EXISTS (SELECT 1 FROM catalog_meta WHERE key = ?)`,
+    );
+    for (const namespace of former) {
+      const pullEntry = `foreign_synced:${namespace}`;
+      while (Number(dropRows.run(namespace, pullEntry).changes) > 0);
+    }
+    return former;
+  }
+
+  #formerNamespaces(own: string): string[] {
+    const published = this.db.prepare(
+      "SELECT 1 FROM catalog WHERE namespace = ? AND is_pending = 0 LIMIT 1",
+    );
+    const former = new Set<string>();
+    for (const table of ["catalog", "catalog_renames"]) {
+      // one index seek per namespace, where DISTINCT would scan every row
+      const next = this.db.prepare(
+        `SELECT MIN(namespace) AS namespace FROM ${table} WHERE namespace > ?`,
+      );
+      let found = this.db.prepare(
+        `SELECT MIN(namespace) AS namespace FROM ${table}`,
+      ).get() as { namespace: string | null };
+      while (found.namespace !== null) {
+        const { namespace } = found;
+        if (
+          namespace !== own && this.foreignSyncedAt(namespace) === null &&
+          (table === "catalog_renames" ||
+            published.get(namespace) !== undefined)
+        ) {
+          former.add(namespace);
+        }
+        found = next.get(namespace) as { namespace: string | null };
+      }
+    }
+    return [...former];
   }
 
   listPublishedRows(

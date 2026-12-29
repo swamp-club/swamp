@@ -640,7 +640,9 @@ such a name.
 namespaced one. Each `DEFAULT_DATASTORE_SUBDIRS` directory found at
 `{base}/{subdir}/` is moved to `{base}/{namespace}/{subdir}/` with
 `Deno.rename()`. The catalog is then invalidated so backfill rebuilds it from
-the new paths.
+the new paths. The next command to open the catalog, in this checkout or in any
+other that has the new `.swamp.yaml`, first drops the rows of the namespace the
+repository left (see "Former namespaces" in [data query](data-query.md)).
 
 Migration never treats the catalog as datastore content (swamp-club#3316). On a
 repo-local datastore `{base}/data/` is also where the catalog lives, so that
@@ -1315,7 +1317,7 @@ extensions return the downloaded count, and neither removes local files during a
 pull.
 
 **Catalog freshness.** An invalidated catalog keeps its rows, because a full
-backfill is additive (swamp-club#1581), so three rules keep reads current:
+backfill is additive (swamp-club#1581), so four rules keep reads current:
 
 - `CatalogStore.invalidate()` advances a `generation` counter in
   `catalog_meta`. A backfill reads the generation before walking the disk and
@@ -1340,6 +1342,9 @@ backfill is additive (swamp-club#1581), so three rules keep reads current:
   schema-version bump) gets a new writer id and leaves its old token behind;
   old tokens never change, so they cost one read each but never invalidate,
   and the directory grows only with catalog recreations.
+- On format 2, opening the catalog drops the rows of a namespace that is neither
+  the repository's own nor pulled, so a namespace change leaves no second copy
+  (swamp-club#6571, "Former namespaces" in [data query](data-query.md)).
 
 ### Namespace-Scoped Sync
 
@@ -13791,7 +13796,8 @@ datastore extensions, close it.
   forward, with no name directory on disk (`iterateDataNames`, then
   `hasDataNameDir` for a name the walk skipped, such as one under a model
   directory with no version metadata, so an unreadable name is never surplus);
-  pending names are skipped and foreign-namespace rows are never compared. No
+  pending names are skipped and foreign-namespace rows are never compared (rows of
+  a former namespace are already gone, dropped when doctor opened the catalog). No
   custom datastore reports surplus: a lazy cache is incomplete on purpose. A shortfall still repairs by
   removing the catalog database, which takes the surplus with it. Surplus alone
   is cleared row by row through `clearRows`, keeping foreign rows and the

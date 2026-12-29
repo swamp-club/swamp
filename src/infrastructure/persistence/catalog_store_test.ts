@@ -33,6 +33,7 @@ import {
   type CatalogRow,
   CatalogSnapshotClosedError,
   CatalogStore,
+  DROP_BATCH_ROWS,
   ITERATE_PAGE_SIZE,
   MAX_IDLE_SNAPSHOTS,
   MAX_OPEN_SNAPSHOTS,
@@ -1820,6 +1821,136 @@ Deno.test("bulkUpsertForeign: refuses the empty namespace", () => {
   assertThrows(() => store.bulkUpsertForeign("", [makeRow()]));
   assertEquals(store.count(), 0);
   assertEquals(store.foreignSyncedAt(""), null);
+  store.close();
+});
+
+function namespacesOf(store: CatalogStore): string[] {
+  return [...new Set([...store.iterate()].map((row) => row.namespace))].sort();
+}
+
+for (
+  const { from, to } of [
+    { from: "", to: "team" },
+    { from: "team", to: "" },
+    { from: "team", to: "infra" },
+  ]
+) {
+  Deno.test(`dropFormerNamespaces: a repository moved from "${from}" to "${to}" keeps only its own rows and rebuilds`, () => {
+    using tempDb = makeTempDb();
+    const store = new CatalogStore(tempDb.path);
+    const rename = {
+      type_normalized: "test-model",
+      model_id: "model-001",
+      data_name: "old-name",
+      renamed_to: "my-data",
+    };
+    store.bulkUpsert([
+      makeRow({ namespace: from }),
+      makeRow({ namespace: to }),
+    ]);
+    store.recordRename({ ...rename, namespace: from });
+    store.recordRename({ ...rename, namespace: to });
+    store.markPopulated();
+    const generation = store.generation();
+
+    assertEquals(store.dropFormerNamespaces(to), [from]);
+
+    assertEquals(namespacesOf(store), [to]);
+    const renamedTo = (namespace: string) =>
+      store.findRenameTarget(namespace, "test-model", "model-001", "old-name");
+    assertEquals(renamedTo(from), null);
+    assertEquals(renamedTo(to), "my-data");
+    assertEquals(store.isPopulated(), false);
+    assertEquals(store.wasPopulated(), false);
+    assertEquals(store.generation(), generation + 1);
+    store.close();
+  });
+}
+
+Deno.test("dropFormerNamespaces: keeps pulled rows and leaves a clean catalog populated", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.bulkUpsert([makeRow({ namespace: "team" })]);
+  store.bulkUpsertForeign("security", [makeRow({ namespace: "security" })]);
+  store.markPopulated();
+  const generation = store.generation();
+
+  assertEquals(store.dropFormerNamespaces("team"), []);
+
+  assertEquals(namespacesOf(store), ["security", "team"]);
+  assertEquals(store.isPopulated(), true);
+  assertEquals(store.generation(), generation);
+  store.close();
+});
+
+Deno.test("dropFormerNamespaces: keeps a pending write, which alone makes no namespace former", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.upsert(makeRow({ version: 1 }));
+  store.upsert(
+    makeRow({ version: 2, is_latest: 0, is_pending: 1, pending_pid: 1 }),
+  );
+
+  assertEquals(store.dropFormerNamespaces("team"), [""]);
+  assertEquals([...store.iterate()].map((row) => row.version), [2]);
+
+  store.markPopulated();
+  assertEquals(store.dropFormerNamespaces("team"), []);
+  assertEquals(store.isPopulated(), true);
+  store.close();
+});
+
+Deno.test("dropFormerNamespaces: a namespace pulled before the repository took it is former once it leaves", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.bulkUpsertForeign("team", [makeRow({ namespace: "team" })]);
+
+  assertEquals(store.dropFormerNamespaces("team"), []);
+  assertEquals(store.foreignSyncedAt("team"), null);
+  assertEquals(store.dropFormerNamespaces(""), ["team"]);
+  assertEquals(store.count(), 0);
+  store.close();
+});
+
+Deno.test("dropFormerNamespaces: drops more rows than one batch holds", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.bulkUpsert(
+    Array.from(
+      { length: DROP_BATCH_ROWS + 1 },
+      (_, i) => makeRow({ version: i + 1, is_latest: 0 }),
+    ),
+  );
+  store.upsert(makeRow({ namespace: "team" }));
+
+  assertEquals(store.dropFormerNamespaces("team"), [""]);
+  assertEquals(store.count(), 1);
+  store.close();
+});
+
+Deno.test("dropFormerNamespaces: a drop cut short leaves the catalog unpopulated, and the next one finishes it", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.bulkUpsert([
+    makeRow({ version: 1, is_latest: 0 }),
+    makeRow({ version: 2 }),
+    makeRow({ namespace: "team" }),
+  ]);
+  store.markPopulated();
+  const other = new DatabaseSync(tempDb.path);
+  other.exec(
+    `CREATE TRIGGER cut_short BEFORE DELETE ON catalog
+     BEGIN SELECT RAISE(ABORT, 'cut short'); END`,
+  );
+
+  assertThrows(() => store.dropFormerNamespaces("team"), Error, "cut short");
+  assertEquals(store.isPopulated(), false);
+  assertEquals(store.count(), 3);
+
+  other.exec("DROP TRIGGER cut_short");
+  other.close();
+  assertEquals(store.dropFormerNamespaces("team"), [""]);
+  assertEquals(namespacesOf(store), ["team"]);
   store.close();
 });
 

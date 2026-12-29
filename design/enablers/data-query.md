@@ -964,6 +964,43 @@ them next to the moved data. `swamp doctor datastores` reports them as catalog
 surplus, and `--repair` removes them; that is the supported reindex
 (swamp-club#4502, see the doctor entry in [datastores](datastores.md)).
 
+#### Former namespaces
+
+A backfill, the vanished-row removal, stale-row filtering and doctor all read
+only the repository's own namespace. So when that namespace changes (`namespace
+migrate`, `namespace unset --migrate`, or a pulled `.swamp.yaml` in another
+checkout), nothing they do reaches the rows recorded under the old one. Queries
+returned those rows next to the rebuilt ones (swamp-club#6571).
+
+On format 2 every published row therefore belongs to the repository's own
+namespace or to one that `datastore catalog pull` recorded (the
+`foreign_synced:<namespace>` key in `catalog_meta`). Any other namespace is a
+**former namespace**. `createCatalogStore` enforces this on every open that has
+a datastore resolver, through `CatalogStore.dropFormerNamespaces`:
+
+- Finding former namespaces costs one index seek per namespace, and a catalog
+  without any is not written.
+- The first transaction invalidates the catalog with `rowsMoved` and deletes
+  their rename forwards. Their rows then go in batches of `DROP_BATCH_ROWS`, so
+  other processes never wait long for the write lock. If the command is killed
+  part-way, the next open finishes the job.
+- Only index rows go, never data files. The next read rebuilds the own
+  namespace from disk.
+- The own namespace's pull entry is deleted, so its rows do not pass as pulled
+  ones after a later change.
+- A pending row is kept, since the process writing it may still be running
+  under the old namespace. If that process died, the row stays, and only a
+  query that opens history can return it.
+- A catalog that is read-only, or that another process keeps locked past
+  `BUSY_TIMEOUT_MS`, opens with the rows still there and logs a warning. A later
+  open drops them.
+- A process started before the change, such as a running `serve`, keeps the old
+  namespace and can write its rows back. Each new command drops them again until
+  that process restarts.
+
+A v3 catalog is never touched: it holds other namespaces' rows from the commit
+log, with no pull entry.
+
 ### Rename Forwards
 
 `catalog_renames` projects the rename markers `data rename` writes on the old

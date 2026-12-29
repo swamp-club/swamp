@@ -332,7 +332,7 @@ Deno.test("worker token reveal and list (admin handlers, v3): a newer team-b tok
   }
 });
 
-Deno.test("worker token reveal and list (admin handlers, v2): a token revoked after namespace migrate reads as revoked and lists once beside its stale solo row", async () => {
+Deno.test("worker token reveal and list (admin handlers, v2): a token revoked after namespace migrate reads as revoked and lists once beside a stale solo row", async () => {
   const dir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp-token-ns-v2-" }),
   );
@@ -361,7 +361,16 @@ Deno.test("worker token reveal and list (admin handlers, v2): a token revoked af
       repoDir,
       outputMode: "json",
     });
-    // the precondition the fix guards: migrate leaves the solo row cached
+    // a process still running under the old namespace can write the solo row
+    // back; it goes before the own rows, since reveal keeps the first of a tie
+    await repoContext.dataQueryService.query(TOKEN_PREDICATE);
+    const { catalogStore } = repoContext;
+    const own = [...catalogStore.iterateFiltered("model_id = ?", [modelId])];
+    const solo = own.find((row) => row.version === 1)!;
+    const flags = { is_latest: 1, is_step_latest: 1 };
+    for (const row of [{ ...solo, ...flags, namespace: "" }, ...own]) {
+      catalogStore.upsert(row);
+    }
     const unscoped = await repoContext.dataQueryService.query(
       TOKEN_PREDICATE,
       { loadAttributes: true },
