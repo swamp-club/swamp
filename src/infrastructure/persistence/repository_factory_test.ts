@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DatabaseSync } from "node:sqlite";
 import {
   assert,
   assertEquals,
@@ -27,6 +28,7 @@ import {
 import { join } from "@std/path";
 import {
   catalogDbPath,
+  createCatalogStore,
   createRepositoryContext,
   createUnifiedDataRepository,
   namespaceFromResolver,
@@ -168,6 +170,104 @@ Deno.test("catalogDbPath: repo-local for a custom (S3) datastore", () => {
   assertPathEquals(
     catalogDbPath("/repo", resolver),
     "/repo/.swamp/data/_catalog.db",
+  );
+});
+
+function seedNamespaces(dbPath: string, namespaces: string[]): void {
+  const store = new CatalogStore(dbPath);
+  for (const namespace of namespaces) store.upsert(makeRow({ namespace }));
+  store.close();
+}
+
+function storedNamespaces(store: CatalogStore): string[] {
+  try {
+    return [...store.iterate()].map((row) => row.namespace).sort();
+  } finally {
+    store.close();
+  }
+}
+
+Deno.test("createCatalogStore: drops the rows of an earlier namespace on format 2", () => {
+  using temp = tempRepoDir();
+  const resolver = new DefaultDatastorePathResolver(temp.path, {
+    type: "filesystem",
+    path: join(temp.path, "store"),
+    namespace: "team",
+  });
+  seedNamespaces(catalogDbPath(temp.path, resolver), ["", "team"]);
+  assertEquals(
+    storedNamespaces(createCatalogStore(temp.path, resolver)),
+    ["team"],
+  );
+});
+
+Deno.test("createCatalogStore: keeps every namespace of a v3 catalog", () => {
+  using temp = tempRepoDir();
+  const resolver = new DefaultDatastorePathResolver(temp.path, {
+    type: "filesystem",
+    path: join(temp.path, "store"),
+    namespace: "team",
+  }, { engine: "v3" });
+  seedNamespaces(catalogDbPath(temp.path, resolver), ["", "infra", "team"]);
+  assertEquals(
+    storedNamespaces(createCatalogStore(temp.path, resolver)),
+    ["", "infra", "team"],
+  );
+});
+
+Deno.test("createCatalogStore: keeps every row when no resolver names the repository's namespace", () => {
+  using temp = tempRepoDir();
+  seedNamespaces(catalogDbPath(temp.path), ["", "team"]);
+  assertEquals(storedNamespaces(createCatalogStore(temp.path)), ["", "team"]);
+});
+
+Deno.test({
+  name:
+    "createCatalogStore: a read-only catalog still opens with an earlier namespace's rows",
+  // Windows has no file modes; root writes any file whatever its mode.
+  ignore: Deno.build.os === "windows" || Deno.uid() === 0,
+  fn: () => {
+    using temp = tempRepoDir();
+    const resolver = new DefaultDatastorePathResolver(temp.path, {
+      type: "filesystem",
+      path: join(temp.path, "store"),
+      namespace: "team",
+    });
+    const dbPath = catalogDbPath(temp.path, resolver);
+    seedNamespaces(dbPath, ["", "team"]);
+    Deno.chmodSync(dbPath, 0o444);
+    assertEquals(
+      storedNamespaces(createCatalogStore(temp.path, resolver)),
+      ["", "team"],
+    );
+  },
+});
+
+Deno.test("createCatalogStore: a catalog another process keeps locked still opens, and a later open drops the rows", () => {
+  using temp = tempRepoDir();
+  const resolver = new DefaultDatastorePathResolver(temp.path, {
+    type: "filesystem",
+    path: join(temp.path, "store"),
+    namespace: "team",
+  });
+  const dbPath = catalogDbPath(temp.path, resolver);
+  seedNamespaces(dbPath, ["", "team"]);
+  const refuse = (sql: string) => {
+    const db = new DatabaseSync(dbPath);
+    db.exec(sql);
+    db.close();
+  };
+  // stands in for a held write lock without waiting out BUSY_TIMEOUT_MS
+  refuse(`CREATE TRIGGER locked BEFORE DELETE ON catalog
+          BEGIN SELECT RAISE(ABORT, 'database is locked'); END`);
+  assertEquals(
+    storedNamespaces(createCatalogStore(temp.path, resolver)),
+    ["", "team"],
+  );
+  refuse("DROP TRIGGER locked");
+  assertEquals(
+    storedNamespaces(createCatalogStore(temp.path, resolver)),
+    ["team"],
   );
 });
 

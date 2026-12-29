@@ -1514,6 +1514,8 @@ const PINNED_ENGINE_READERS: readonly string[] = [
   // tracker
   "src/infrastructure/persistence/repository_factory.ts: catalogDbPath",
   "src/infrastructure/persistence/repository_factory.ts: sharedDatastoreWriteTracker",
+  // a v3 catalog holds other namespaces with no pull entry, so none is dropped
+  "src/infrastructure/persistence/repository_factory.ts: createCatalogStore",
   // commands that act on the v3 datastore itself: chunk GC, status, the commit
   // log, and serve's compaction timer and status handler
   "src/cli/commands/datastore_gc.ts: datastoreGcCommand",
