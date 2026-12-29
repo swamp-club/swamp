@@ -385,7 +385,10 @@ the hard form and removes every version.
   (`src/domain/data/data_query_command.ts`). The `--workflow` form takes the
   highest-versioned match (the first step on a tie) when several steps wrote
   the name (swamp-club#2948) and warns
-  with the other matches. `data get`, serve's `data.get` and
+  with the other matches. A run id selects a workflow's run, so `data get` and
+  `data list` refuse one given with a behavior, and serve's `data.get` and
+  `data.list` do too (`src/libswamp/data/run_selector.ts`). `data get`,
+  serve's `data.get` and
   `swamp behavior output data` return content without loss: text when the
   stored bytes are valid UTF-8 (less a leading byte-order mark), otherwise
   base64, with a `contentEncoding` of `utf-8` or `base64` saying which

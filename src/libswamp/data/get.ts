@@ -83,6 +83,7 @@ import type { RetentionWatermarkRepository } from "../../domain/retention/retent
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { v3RunArtifactCheck } from "./run_artifact_check.ts";
+import { refuseRunOfBehavior } from "./run_selector.ts";
 const logger = getLogger(["swamp", "data", "get"]);
 
 export interface DataGetData {
@@ -524,6 +525,11 @@ export async function* dataGet(
             "Either a behavior name or --workflow is required.",
           ),
         };
+        return;
+      }
+      const runRefused = refuseRunOfBehavior(input);
+      if (runRefused) {
+        yield { kind: "error", error: runRefused };
         return;
       }
       let modelType: ModelType | undefined;

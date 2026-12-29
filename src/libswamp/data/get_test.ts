@@ -1498,3 +1498,40 @@ Deno.test("dataGet: a behavior type with --workflow is refused", async () => {
     "validation_failed",
   );
 });
+
+Deno.test("dataGet: a run id with a behavior is refused before anything is looked up", async () => {
+  const lookedUp: string[] = [];
+  const deps = makeDeps({
+    lookupDefinition: () => {
+      lookedUp.push("definition");
+      return Promise.resolve(null);
+    },
+    findDataByName: () => {
+      lookedUp.push("data");
+      return Promise.resolve(makeDataItem());
+    },
+  });
+  const events = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      dataName: "output",
+      runId: "run-1",
+      includeContent: true,
+      repoDir: ".",
+    }),
+  );
+  const last = events.at(-1) as Extract<DataGetEvent, { kind: "error" }>;
+  assertEquals(last.kind, "error");
+  assertEquals(last.error.code, "validation_failed");
+  assertStringIncludes(last.error.message, 'workflowRunId == "run-1"');
+  assertEquals(lookedUp, []);
+});
+
+Deno.test("dataGet: an empty run id with a behavior reads as no run id", async () => {
+  const data = await readCompleted(makeDeps(), {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    runId: "",
+  });
+  assertEquals(data.name, "output");
+});

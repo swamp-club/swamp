@@ -247,3 +247,22 @@ Deno.test("requestRemoteDataGet: a serve that ignored the behavior type is refus
   );
   assertEquals(error.message.includes("member-secret"), false);
 });
+
+Deno.test("requestRemoteDataGet: a run id with a behavior is refused before the request is sent", async () => {
+  const { requestRemoteDataGet } = await import("./data_get.ts");
+  const serve = serveAnswering((id) => [
+    { type: "data.get", id, payload: { data: record } },
+  ]);
+  const error = await assertRejects(
+    () =>
+      requestRemoteDataGet(serve, {
+        modelIdOrName: "m",
+        dataName: "main",
+        runId: "run-1",
+      }),
+    UserError,
+    "--workflow",
+  );
+  assertEquals(error.code, "validation_failed");
+  assertEquals(serve.sent, []);
+});

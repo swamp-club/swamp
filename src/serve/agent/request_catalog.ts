@@ -169,7 +169,7 @@ export const REQUEST_CATALOG: RequestCatalog = {
       modelType: BEHAVIOR_TYPE,
       workflowName: "The workflow whose run wrote it.",
       runId:
-        "With workflowName, the run that wrote it. The latest if left out.",
+        "With workflowName, the workflow run that wrote it; the latest if left out. Refused with modelIdOrName: behavior_run_data reads what one behavior run wrote.",
       version: "The version to read. The latest if left out.",
     },
     leaveOut: ["includeContent"],
@@ -192,7 +192,8 @@ export const REQUEST_CATALOG: RequestCatalog = {
       modelIdOrName: `${BEHAVIOR} Give this or workflowName.`,
       modelType: BEHAVIOR_TYPE,
       workflowName: WORKFLOW_NAME,
-      runId: "With workflowName, one run. The latest if left out.",
+      runId:
+        "With workflowName, one of its runs; the latest if left out. Refused with modelIdOrName.",
       typeFilter: "Only data of this type, such as resource or log.",
     },
   },
