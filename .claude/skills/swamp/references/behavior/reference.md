@@ -341,7 +341,8 @@ file cannot take such a name for itself. To take one over:
 that were cut off, and `models/` files left out for a held name, each with its
 fix. It also lists a behavior whose stored content is lost and that this
 checkout has no copy of: its name is not known, so another behavior may take it
-until the datastore's content is restored.
+until the datastore's content is restored. Data recorded under a behavior that
+never reached the datastore is listed with who can bring it back.
 
 ## Delete a Behavior
 
