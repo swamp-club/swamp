@@ -20,6 +20,7 @@
 import { parse as parseYaml } from "@std/yaml";
 import type { Commit } from "../../domain/datastore_v3/commit.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
+import { isNamedWithinType } from "../../domain/models/control_plane_types.ts";
 import { SWAMP_SUBDIRS } from "../persistence/paths.ts";
 import { definitionNameLockKey, PartitionLocks } from "./partition_locks.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
@@ -38,10 +39,15 @@ export interface DefinitionNames {
    * of the commit section too, so the check inside it has little left to read
    */
   catchUp(name: string, signal: AbortSignal): Promise<void>;
-  /** whether a live auto-definition outside `partition` holds the name */
+  /**
+   * whether a live auto-definition outside `partition` holds the name against a
+   * create of the file `key`: one of any type, or of its own type where names
+   * are kept within the type
+   */
   isTaken(
     name: string,
     partition: PartitionKey,
+    key: string,
     signal: AbortSignal,
   ): Promise<boolean>;
   /**
@@ -70,7 +76,9 @@ export function definitionNamesOf(
   readModel: Pick<
     SqliteReadModel,
     | "appliedDefinitionSeqs"
+    | "catchUp"
     | "catchUpPartition"
+    | "isComplete"
     | "presentFilesUnder"
     | "recordBytes"
   >,
@@ -122,6 +130,10 @@ export function definitionNamesOf(
       );
       scanned.delete(partition);
     }
+    // a partition folded by a compaction loads the whole base, which leaves the
+    // index incomplete until the feed past it is applied; an incomplete index
+    // cannot show a name is free, and serve answers no reads from one
+    if (!readModel.isComplete()) await readModel.catchUp(signal);
   };
 
   return {
@@ -131,24 +143,29 @@ export function definitionNamesOf(
         [`${datastorePath}\u0000${definitionNameLockKey(namespace, name)}`],
         fn,
       ),
-    async isTaken(name, partition, signal) {
+    async isTaken(name, partition, key, signal) {
       await catchUp(name, signal);
       const own = partition.toString();
+      const typeDir = directoryOf(key);
+      const withinType = isNamedWithinType(
+        typeDir.slice(SWAMP_SUBDIRS.autoDefinitions.length + 1),
+      );
       for (
-        const { key, owner } of await readModel.presentFilesUnder(
+        const { key: held, owner } of await readModel.presentFilesUnder(
           namespace,
           SWAMP_SUBDIRS.autoDefinitions,
         )
       ) {
         if (owner === own) continue;
-        const file = fileOf(key);
+        if (withinType && directoryOf(held) !== typeDir) continue;
+        const file = fileOf(held);
         if (file === `${name}.yaml`) return true;
         // stored under its id: only the content says the name
         if (!UUID_FILE.test(file)) continue;
         const stored = await readModel.recordBytes(
           namespace,
           PartitionKey.parse(owner),
-          key,
+          held,
         );
         if (stored !== undefined && declaredName(stored.bytes) === name) {
           return true;
@@ -157,6 +174,10 @@ export function definitionNamesOf(
       return false;
     },
   };
+}
+
+function directoryOf(key: string): string {
+  return key.slice(0, key.lastIndexOf("/"));
 }
 
 function fileOf(key: string): string {
@@ -226,19 +247,22 @@ function declaredName(bytes: Uint8Array): string | undefined {
   }
 }
 
-/** the name a commit's auto-definition file declares, if it writes one */
-export function autoDefinitionNameIn(
+/** the auto-definition file a commit writes, if any, and the name it declares */
+export function autoDefinitionIn(
   commit: Pick<Commit, "ops">,
-): string | undefined {
+): { readonly name: string; readonly key: string } | undefined {
   for (const op of commit.ops) {
     if (op.kind !== "put" || op.intent.kind !== "auto-definition.save") {
       continue;
     }
-    if ("inline" in op.content) {
-      return declaredName(bytesOf(op.content.inline));
-    }
-    const file = fileOf(op.key.toString());
-    return UUID_FILE.test(file) ? undefined : file.replace(/\.yaml$/, "");
+    const key = op.key.toString();
+    const file = fileOf(key);
+    const name = "inline" in op.content
+      ? declaredName(bytesOf(op.content.inline))
+      : UUID_FILE.test(file)
+      ? undefined
+      : file.replace(/\.yaml$/, "");
+    return name === undefined ? undefined : { name, key };
   }
   return undefined;
 }

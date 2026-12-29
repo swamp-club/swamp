@@ -199,14 +199,14 @@ for (const taken of [true, false]) {
           asked.push(`release with ${landed} landed`);
           return result;
         },
-        isTaken: (name) => {
-          asked.push(`ask ${name}`);
+        isTaken: (name, _partition, key) => {
+          asked.push(`ask ${name} for ${key}`);
           return Promise.resolve(taken);
         },
       });
       assertEquals(asked, [
         "hold shared",
-        "ask shared",
+        "ask shared for auto-definitions/test/shared.yaml",
         `release with ${taken ? 0 : 1} landed`,
       ]);
       assertEquals(report.landed, taken ? 0 : 1);

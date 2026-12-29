@@ -62,6 +62,32 @@ export function normalizeModelTypeName(type: string): string | null {
   return stripped.length > 0 ? stripped : null;
 }
 
+/**
+ * a definition of these may share its name with one of another type: swamp
+ * creates them itself and only ever looks one up by type and name together. A
+ * name of any other type is held against every type, so a type goes here only
+ * once no create of it looks the name up across types
+ */
+export const TYPES_NAMED_WITHIN_TYPE: readonly string[] = [
+  // a hub's member, under the member's name
+  "swamp/serve-member",
+  // that member's shares, under the same name
+  "swamp/serve-share",
+  // under a name built from the worker's
+  "swamp/worker",
+  // one of each per namespace, under a fixed name a user may also have chosen
+  "swamp/step-lease",
+  "swamp/pending-dispatch",
+  "swamp/policy-release",
+  // under a name serve derives from the principal
+  "swamp/delegation",
+];
+
+export function isNamedWithinType(type: string): boolean {
+  const normalized = normalizeModelTypeName(type);
+  return normalized !== null && TYPES_NAMED_WITHIN_TYPE.includes(normalized);
+}
+
 const INTEGRATION_TYPE = "swamp/integration";
 
 /** changes without a grant reload, so its commits must never reload the policy */

@@ -38,6 +38,8 @@ import {
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
+import { SERVE_MEMBER_MODEL_TYPE } from "../src/domain/models/serve/serve_member_names.ts";
+import { SERVE_SHARE_MODEL_TYPE } from "../src/domain/models/serve/serve_share_names.ts";
 import { DefinitionNameTakenError } from "../src/domain/definitions/definition_name_taken.ts";
 import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
@@ -546,6 +548,46 @@ Deno.test({
         entry.keys.some((key) => key.endsWith("/shared.yaml"))
       );
       assertEquals(named.length, 1, JSON.stringify(named));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode write: serve takes a member's and its shares' records of one name, and refuses a second of either type",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      const env = serveEnv(serve, "alice-token");
+      const first = await scratch.client("first", { managedConfig: true });
+      const second = await scratch.client("second", { managedConfig: true });
+      const save = (client: Client, type: ModelType) =>
+        writeCommand(
+          scratch,
+          client,
+          env,
+          (repos) =>
+            repos.definitionRepo.saveCreated!(
+              type,
+              Definition.create({ name: "edge-1", globalArguments: {} }),
+            ),
+        );
+      await save(first, SERVE_MEMBER_MODEL_TYPE);
+      await save(second, SERVE_SHARE_MODEL_TYPE);
+      const third = await scratch.client("third", { managedConfig: true });
+      for (const type of [SERVE_MEMBER_MODEL_TYPE, SERVE_SHARE_MODEL_TYPE]) {
+        const refusal = await assertRejects(() => save(third, type));
+        assertInstanceOf(refusal, DefinitionNameTakenError, String(refusal));
+      }
+      const named = (await serve.log()).filter((entry) =>
+        entry.keys.some((key) => key.endsWith("/edge-1.yaml"))
+      );
+      assertEquals(named.length, 2, JSON.stringify(named));
     });
   },
 });

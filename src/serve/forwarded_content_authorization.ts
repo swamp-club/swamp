@@ -1139,6 +1139,7 @@ async function checkAutoDefinition(
       !await definitionNames.isTaken(
         after.name,
         context.deps.partition,
+        op.key.toString(),
         context.deps.signal,
       );
     if (!await nameFree()) {

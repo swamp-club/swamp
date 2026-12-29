@@ -40,11 +40,12 @@ import { DefinitionNameTakenError } from "../../domain/definitions/definition_na
 import {
   commitCreated,
   commitNowOrStage,
+  currentUnitOfWork,
   runInUnitOfWork,
 } from "./unit_of_work_scope.ts";
 import { typedRecordingUnitOfWork } from "./test_helpers/staged_change_helpers.ts";
 import { createRepositoryContext } from "./repository_factory.ts";
-import { unitOfWorkBinding } from "./unit_of_work_binding.ts";
+import { typedStagers, unitOfWorkBinding } from "./unit_of_work_binding.ts";
 import { createLegacyUnitOfWork } from "./legacy_unit_of_work.ts";
 
 function fakeEngine() {
@@ -309,6 +310,30 @@ for (const outcome of ["no-unit", "unsupported", undefined] as const) {
     assertEquals(batches, []);
   });
 }
+
+Deno.test("commitCreated: commits through the v3 unit around an unbound one, as staging does", async () => {
+  const { markDirty, uow, batches } = typedRecordingUnitOfWork();
+  typedStagers.register(
+    uow,
+    (changes) => Promise.resolve(void batches.push(changes)),
+    () => uow,
+  );
+  const through: unknown[] = [];
+  bindCommitLogEngine(markDirty, {
+    ...fakeEngine(),
+    appendToOpenUnit: (_changes, options) => {
+      through.push([currentUnitOfWork() === uow, options?.claimsName]);
+      return Promise.resolve("committed");
+    },
+  });
+  await runInUnitOfWork(uow, () =>
+    runInUnitOfWork(
+      createLegacyUnitOfWork(undefined, { flush: undefined }),
+      () => commitCreated(markDirty, "a", [newDefinition()]),
+    ));
+  assertEquals(through, [[true, "a"]]);
+  assertEquals(batches, []);
+});
 
 Deno.test("commitCreated: with no hook inside an open unit it throws and is never staged", async () => {
   const { uow, batches } = typedRecordingUnitOfWork();

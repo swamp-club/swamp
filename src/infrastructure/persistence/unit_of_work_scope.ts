@@ -218,11 +218,14 @@ export async function commitCreated(
   name: string,
   changes: readonly TypedChange[],
 ): Promise<void> {
-  const append = markDirty === undefined
-    ? undefined
-    : directAppenders.of(markDirty);
+  // the unit staging would use, which one a use case opened may hide
+  const unit = markDirty && boundTypedStager(markDirty)?.unit;
+  const append = markDirty && directAppenders.of(markDirty);
   try {
-    if (await append?.(changes, { claimsName: name }) === true) return;
+    if (
+      unit !== undefined && append !== undefined &&
+      await runInUnitOfWork(unit, () => append(changes, { claimsName: name }))
+    ) return;
   } catch (error) {
     const cause = error instanceof AppendUnrecordedError ? error.cause : error;
     if (isNameRefusal(cause)) {

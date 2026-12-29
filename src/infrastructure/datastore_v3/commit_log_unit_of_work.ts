@@ -2014,6 +2014,7 @@ async function appendGroupIn(
             await options.definitionNames?.isTaken(
                 group.claimsName,
                 group.partition,
+                keyOfChange(group.changes[0])!,
                 options.signal,
               ) === true
           ) {

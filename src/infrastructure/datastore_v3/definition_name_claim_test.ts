@@ -32,10 +32,15 @@ function intentOf(kind: string, id: string) {
   return createIntent({ kind, autoDefinition: { id } });
 }
 
-function save(id: string, name: string, file = name): Promise<Op> {
+function save(
+  id: string,
+  name: string,
+  file = name,
+  type = "test",
+): Promise<Op> {
   return putOp({
     intent: intentOf("auto-definition.save", id),
-    key: RecordKey.create(`auto-definitions/test/${file}.yaml`),
+    key: RecordKey.create(`auto-definitions/${type}/${file}.yaml`),
     inline: btoa(`id: ${id}\nname: "${name}"\n`),
   });
 }
@@ -54,6 +59,7 @@ function fixture(compacted: ReadonlyMap<string, number> = new Map()) {
   const files = new Map<string, { owner: string; bytes: Uint8Array }>();
   const reads: string[] = [];
   const caughtUp: string[] = [];
+  let complete = true;
   const keyOf = (id: string) =>
     partitionOf({ kind: "definition", id }).toString();
   const names = definitionNamesOf("/ds", "", {
@@ -83,6 +89,7 @@ function fixture(compacted: ReadonlyMap<string, number> = new Map()) {
     catchUpPartition: (_namespace, partition) => {
       const key = partition.toString();
       caughtUp.push(key);
+      if (compacted.has(key)) complete = false;
       for (const commit of log.get(key)!.slice(applied.get(key) ?? 0)) {
         for (const op of commit.ops) {
           if (op.kind === "put" && "inline" in op.content) {
@@ -95,6 +102,12 @@ function fixture(compacted: ReadonlyMap<string, number> = new Map()) {
       }
       applied.set(key, log.get(key)!.length);
       return Promise.resolve({ applied: 1, cursor: 0 });
+    },
+    isComplete: () => complete,
+    catchUp: () => {
+      complete = true;
+      caughtUp.push("all");
+      return Promise.resolve({ applied: 0, cursor: 0 });
     },
     presentFilesUnder: () =>
       Promise.resolve([...files].map(([key, f]) => ({ key, owner: f.owner }))),
@@ -120,8 +133,18 @@ function fixture(compacted: ReadonlyMap<string, number> = new Map()) {
       );
       log.set(partition.toString(), commits);
     },
-    taken: (name: string, id: string = crypto.randomUUID()) =>
-      names.isTaken(name, partitionOf({ kind: "definition", id }), signal),
+    taken: (
+      name: string,
+      id: string = crypto.randomUUID(),
+      type = "test",
+      file = name,
+    ) =>
+      names.isTaken(
+        name,
+        partitionOf({ kind: "definition", id }),
+        `auto-definitions/${type}/${file}.yaml`,
+        signal,
+      ),
   };
 }
 
@@ -135,6 +158,28 @@ Deno.test("definitionNamesOf: applies only the definitions that bear on the name
   assertEquals(await f.taken("wanted", wanted), false, "its own name");
   assertEquals(f.caughtUp, [f.keyOf(wanted)]);
   assertEquals(f.reads, [f.keyOf(other), f.keyOf(wanted)]);
+});
+
+Deno.test("definitionNamesOf: a record kept by type and name shares its name with another type, never with its own", async () => {
+  const f = fixture();
+  const [member, id] = [crypto.randomUUID(), crypto.randomUUID()];
+  await f.land(member, save(member, "edge-1", "edge-1", "swamp/serve-member"));
+  await f.land(id, save(id, "@acme/edge", id, "swamp/serve-member"));
+  const taken = (name: string, type: string, file = name) =>
+    f.taken(name, undefined, type, file);
+  assertEquals(await taken("edge-1", "swamp/serve-share"), false);
+  assertEquals(await taken("edge-1", "swamp/serve-member"), true);
+  assertEquals(await taken("@acme/edge", "swamp/serve-share", id), false);
+  assertEquals(await taken("@acme/edge", "swamp/serve-member", id), true);
+});
+
+Deno.test("definitionNamesOf: a type that is not listed as named within its type is judged against every type", async () => {
+  const f = fixture();
+  const member = crypto.randomUUID();
+  await f.land(member, save(member, "edge-1", "edge-1", "swamp/serve-member"));
+  for (const type of ["test", "swamp/server-token", "swamp/added-later"]) {
+    assertEquals(await f.taken("edge-1", undefined, type), true, type);
+  }
 });
 
 Deno.test("definitionNamesOf: a name is free again once its definition's delete is in the log", async () => {
@@ -164,6 +209,7 @@ Deno.test("definitionNamesOf: a definition whose commits were compacted away is 
   );
   await f.land(id, save(id, "old"));
   assertEquals(await f.taken("old"), true);
+  assertEquals(f.caughtUp, [f.keyOf(id), "all"], "and the copy is complete");
 });
 
 Deno.test("definitionNamesOf: a definition with only its older commits compacted away is applied, never judged from the rest", async () => {

@@ -18,7 +18,6 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
-import { AutoDefinitionChanges } from "../../domain/datastore_v3/repository_changes.ts";
 import { ensureDir } from "@std/fs";
 import {
   basename,
@@ -38,6 +37,7 @@ import {
   withChangeSignalled,
 } from "./unit_of_work_scope.ts";
 import {
+  autoDefinitionCreate,
   definitionDeleteBatches,
   definitionSaveBatches,
   type PriorFile,
@@ -1523,7 +1523,8 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           const content = stringifyYaml(cleanData);
           // the file follows the commit, so a refused create leaves none
           await commitCreated(this.markDirtyHook, definition.name, [
-            new AutoDefinitionChanges(definition.id).write(
+            autoDefinitionCreate(
+              definition.id,
               target.key,
               new TextEncoder().encode(content),
             ),

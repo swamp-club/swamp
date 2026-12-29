@@ -159,6 +159,14 @@ export function unlessUnpartitionable<T>(build: () => T): T | undefined {
   }
 }
 
+export function autoDefinitionCreate(
+  id: string,
+  key: RecordKey,
+  content: Uint8Array,
+): TypedChange {
+  return new AutoDefinitionChanges(id).write(key, content);
+}
+
 export interface DefinitionSave {
   readonly kind: DefinitionKind;
   readonly id: string;

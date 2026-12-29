@@ -4007,6 +4007,25 @@ create its writer prepared but did not land is dropped when the name was taken
 since. A definition committed twice under one name by an older swamp stays as it
 is.
 
+The rule has a closed list of exceptions, `TYPES_NAMED_WITHIN_TYPE`
+(`control_plane_types.ts`), which the commit, outbox recovery and serve all read
+through `isTaken`. Swamp creates records of these types itself and only ever
+looks one up by type and name together, so each is judged against its own type
+alone: a hub keeps a member and that member's shares under the member's name,
+and a user's behavior may already be called `leases` or `pending`. Any other
+type, one added later included, is judged against every type. A type belongs on
+the list only when no create of it looks its name up across types; an access
+token, a grant, a group and an integration do, so they are not on it.
+
+When a compaction folded a partition the check needs, applying it loads the
+whole base, which leaves the read model incomplete. The check then catches up in
+full: an incomplete index cannot show that a name is free, and a serve would
+answer 503 until something else caught up.
+
+A create commits through the unit staging would use (`boundTypedStager`): a use
+case may have opened an unbound unit inside the v3 one, and the direct append
+alone looks only at the innermost.
+
 **Preconditions.** Only authored managed-config definitions and workflows
 carry them, so a concurrent edit or create from another checkout is refused
 (`expect-failed`) rather than silently overwritten. A create expects the

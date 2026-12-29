@@ -56,7 +56,7 @@ import { localProcess } from "./process_identity.ts";
 import { ServeCommitRefusedError } from "./serve_upstream_errors.ts";
 import { carryOfLanded } from "../../domain/datastore_v3/offline_rebase.ts";
 import {
-  autoDefinitionNameIn,
+  autoDefinitionIn,
   type DefinitionNames,
 } from "./definition_name_claim.ts";
 import { flushOfflineEntries, type OfflineFlushPort } from "./offline_flush.ts";
@@ -422,10 +422,13 @@ async function recoverNamed(
   ...args: Parameters<typeof recoverEntry>
 ): Promise<EntryOutcome> {
   const [{ definitionNames }, { base, commit }] = args;
-  const creates = base.seq === 0 ? autoDefinitionNameIn(commit) : undefined;
+  const creates = base.seq === 0 ? autoDefinitionIn(commit) : undefined;
   return creates === undefined || definitionNames === undefined
     ? await recoverEntry(...args)
-    : await definitionNames.exclusively(creates, () => recoverEntry(...args));
+    : await definitionNames.exclusively(
+      creates.name,
+      () => recoverEntry(...args),
+    );
 }
 
 async function recoverEntry(
@@ -462,10 +465,15 @@ async function recoverEntry(
   }
   // its writer died before it landed, and another checkout may have created the
   // name since; a partition's first commit is the only one that creates
-  const creates = head.seq === 0 ? autoDefinitionNameIn(commit) : undefined;
+  const creates = head.seq === 0 ? autoDefinitionIn(commit) : undefined;
   if (
     creates !== undefined &&
-    await target.definitionNames?.isTaken(creates, commit.partition, signal) ===
+    await target.definitionNames?.isTaken(
+        creates.name,
+        commit.partition,
+        creates.key,
+        signal,
+      ) ===
       true
   ) {
     return {

@@ -31,11 +31,18 @@ import { RepoPath } from "../src/domain/repo/repo_path.ts";
 import { RepoService } from "../src/domain/repo/repo_service.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
+import { SERVE_MEMBER_MODEL_TYPE } from "../src/domain/models/serve/serve_member_names.ts";
+import { SERVE_SHARE_MODEL_TYPE } from "../src/domain/models/serve/serve_share_names.ts";
+import { Data } from "../src/domain/data/data.ts";
+import type { FilesystemDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import { flushDatastoreSync } from "../src/infrastructure/persistence/datastore_sync_coordinator.ts";
 import { initializeV3Datastore } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
-import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import {
+  closeV3Datastores,
+  v3DatastoreFor,
+} from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { modelMethodRun } from "../src/libswamp/models/run.ts";
 import { createDirectTypeResolver } from "../src/cli/direct_type_resolver.ts";
 import { DefinitionNameTakenError } from "../src/domain/definitions/definition_name_taken.ts";
@@ -82,6 +89,7 @@ async function exists(path: string): Promise<boolean> {
 }
 
 interface Fixture {
+  datastore: FilesystemDatastoreConfig;
   repoA: string;
   repoB: string;
   parentType: ModelType;
@@ -138,7 +146,15 @@ async function withClones(fn: (f: Fixture) => Promise<void>): Promise<void> {
     const repoB = join(dir, "b");
     await initRepo(repoA, datastorePath);
     await initRepo(repoB, datastorePath);
-    await fn({ repoA, repoB, parentType, childType, otherType, childName });
+    await fn({
+      datastore: { type: "filesystem", path: datastorePath },
+      repoA,
+      repoB,
+      parentType,
+      childType,
+      otherType,
+      childName,
+    });
   } finally {
     await closeV3Datastores();
     await flushDatastoreSync();
@@ -328,6 +344,80 @@ for (
     });
   });
 }
+
+Deno.test("saveCreated: a create past a compacted history leaves the clone's copy complete, and commits what its command had staged", async () => {
+  await withClones(async (f) => {
+    const a = await open(f.repoA);
+    const b = await open(f.repoB);
+    const named = (name: string) =>
+      Definition.create({ name, globalArguments: {} });
+    const [folded, made] = [named("folded"), named("made")];
+    await create(a, f.childType, folded);
+    const { commitStore } = v3DatastoreFor(f.repoA, f.datastore);
+    await commitStore.compactHistory(Number.MAX_SAFE_INTEGER, {
+      fence: commitStore.writerFence()!,
+    });
+    const modelId = crypto.randomUUID();
+    await runInRootUnitOfWork(b.repoContext, { flush: undefined }, async () => {
+      await b.repoContext.unifiedDataRepo.save(
+        f.childType,
+        modelId,
+        Data.create({
+          name: "staged",
+          contentType: "text/plain",
+          lifetime: "infinite",
+          garbageCollection: 10,
+          tags: { type: "resource" },
+          ownerDefinition: { ownerType: "manual", ownerRef: "test" },
+        }),
+        new TextEncoder().encode("kept"),
+      );
+      await b.repoContext.definitionRepo.saveCreated!(f.childType, made);
+    });
+    assertEquals(
+      v3DatastoreFor(f.repoB, f.datastore).readModel.isComplete(),
+      true,
+    );
+    const staged = (ctx: Ctx) =>
+      ctx.repoContext.unifiedDataRepo.getContent(
+        f.childType,
+        modelId,
+        "staged",
+        1,
+      );
+    assertEquals(new TextDecoder().decode((await staged(b))!), "kept");
+    await closeV3Datastores();
+    const again = await open(f.repoA);
+    assertEquals(new TextDecoder().decode((await staged(again))!), "kept");
+    for (const { name, id } of [folded, made]) {
+      assertEquals(await idsNamed(again, name), [id]);
+    }
+  });
+});
+
+Deno.test("saveCreated: a hub's member and that member's shares keep one name each under their own type, and a second member of the name is refused", async () => {
+  await withClones(async (f) => {
+    const a = await open(f.repoA);
+    const b = await open(f.repoB);
+    const named = () =>
+      Definition.create({ name: "edge-1", globalArguments: {} });
+    const [member, share] = [named(), named()];
+    await create(a, SERVE_MEMBER_MODEL_TYPE, member);
+    await create(b, SERVE_SHARE_MODEL_TYPE, share);
+    await assertRejects(
+      () => create(b, SERVE_MEMBER_MODEL_TYPE, named()),
+      DefinitionNameTakenError,
+    );
+    await assertRejects(
+      () => create(b, f.childType, named()),
+      DefinitionNameTakenError,
+    );
+    assertEquals(
+      (await idsNamed(b, "edge-1")).sort(),
+      [member.id, share.id].sort(),
+    );
+  });
+});
 
 Deno.test("workflow step by type: a name whose behavior another clone deleted is created again under a new id", async () => {
   await withClones(async (f) => {
