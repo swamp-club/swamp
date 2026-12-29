@@ -1510,6 +1510,7 @@ export {
   type InstallResult,
   isScopedExtensionName,
   isVersionConstraint,
+  type MissingDependency,
   parseExtensionRef,
   resolveServerUrl,
   type ShadowedTypeInfo,

@@ -2311,7 +2311,15 @@ pulled automatically.
 
 - The manifest lists dependencies by scoped name (e.g., `@keeb/network`).
 - Each is checked against `upstream_extensions.json` and pulled recursively if
-  not installed.
+  not listed there.
+- A listed one is not installed again, even when its files are missing, as in a
+  git clone: the lockfile is committed and `.swamp/` is not. `extension pull`
+  then ends by naming it, in `--json` as `missingDependencies`, and
+  `swamp extension install` restores it at the locked version. The check is
+  `findMissingPulledExtensions`, as for `extension list`, so a dependency with
+  only some of its files is named too. One the auto-resolver installs is not.
+- With a shared (managed) lockfile, a listed dependency with missing files is
+  installed at the version it pins, since another checkout may have listed it.
 - Recursion stops at depth 10 to prevent circular dependency loops.
 - An `alreadyPulled` set tracks extensions visited in one pull session to avoid
   repeat work.

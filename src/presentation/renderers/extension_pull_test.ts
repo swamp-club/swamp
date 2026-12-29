@@ -253,3 +253,66 @@ Deno.test("createExtensionPullRenderer: json mode reports a first install with p
     },
   );
 });
+
+const PULLED: InstallResult = {
+  name: "@test/ext",
+  version: "2026.10.01.1",
+  description: undefined,
+  extractedFiles: [],
+  integrityStatus: "verified",
+  repository: undefined,
+  platforms: [],
+  safetyWarnings: [],
+  binaries: [],
+  conflicts: [],
+  missingSourceFiles: [],
+  hasSkills: false,
+  hasSkillScripts: false,
+  skillFiles: [],
+  dependencies: ["@test/a", "@test/b"],
+  dependencyResults: [],
+  extendsTypes: [],
+  pruned: [],
+  createdPaths: [],
+};
+const MISSING = [
+  { name: "@test/a", version: "2026.01.01.1", state: "absent" as const },
+  { name: "@test/b", version: "2026.01.02.1", state: "truncated" as const },
+];
+
+function completed(mode: "log" | "json", missing?: typeof MISSING): string {
+  return captureConsole(() => {
+    createExtensionPullRenderer(mode).handlers().completed({
+      kind: "completed",
+      data: PULLED,
+      ...(missing && { missingDependencies: missing }),
+    });
+  });
+}
+
+Deno.test("createExtensionPullRenderer: log mode ends by naming missing dependencies and the command that restores them", () => {
+  const plain = completed("log");
+  for (
+    const [missing, words] of [
+      [MISSING, "2 dependencies of"],
+      [MISSING.slice(0, 1), "1 dependency of"],
+    ] as const
+  ) {
+    const out = completed("log", [...missing]);
+    const last = out.trimEnd().split("\n").at(-1)!;
+    assertStringIncludes(last, words);
+    assertStringIncludes(last, "swamp extension install");
+    for (const { name } of missing) assertStringIncludes(last, name);
+    assert(!plain.includes("swamp extension install"));
+  }
+});
+
+Deno.test("createExtensionPullRenderer: json mode adds one document for missing dependencies, and nothing without them", () => {
+  const plain = completed("json");
+  const out = completed("json", MISSING);
+  assert(out.startsWith(plain));
+  assertEquals(JSON.parse(out.slice(plain.length)), {
+    missingDependencies: MISSING,
+    restoreWith: "swamp extension install",
+  });
+});

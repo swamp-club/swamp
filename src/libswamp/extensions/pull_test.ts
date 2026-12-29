@@ -32,6 +32,7 @@ import {
   applyInstall,
   computeOrphanDiff,
   ConflictError,
+  createExtensionPullDeps,
   detectConflicts,
   extensionPull,
   type ExtensionPullDeps,
@@ -397,6 +398,137 @@ Deno.test(
     await Deno.remove(deps.repoDir, { recursive: true });
   },
 );
+
+const DEP_MANIFEST = ".swamp/pulled-extensions/@stub/dep/manifest.yaml";
+const DEP_SKILL = ".claude/skills/dep/SKILL.md";
+
+/** pulls @stub/ext, which needs @stub/dep, in a repo whose lockfile lists `locked` */
+async function pullWithLocked(
+  locked: Record<string, string[]>,
+  options: {
+    present?: string[];
+    /** written by the install itself */
+    installs?: string[];
+    result?: (result: InstallResult) => InstallResult;
+    localLockfilePath?: string;
+    deps?: Partial<ExtensionPullDeps>;
+  } = {},
+): Promise<ExtensionPullEvent | undefined> {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp_pull_missing_" });
+  const write = async (files: string[] = []) => {
+    for (const file of files) {
+      await ensureDir(dirname(join(repoDir, file)));
+      await Deno.writeTextFile(join(repoDir, file), "x");
+    }
+  };
+  try {
+    const lockfilePath = join(repoDir, "upstream_extensions.json");
+    await Deno.writeTextFile(
+      lockfilePath,
+      JSON.stringify(Object.fromEntries(
+        Object.entries(locked).map(([name, files]) => [
+          name,
+          { version: "2026.01.01.1", pulledAt: "2026-01-01T00:00:00Z", files },
+        ]),
+      )),
+    );
+    await write(options.present);
+    const ref: ExtensionRef = { name: "@stub/ext", version: "1.0.0" };
+    const deps = await createExtensionPullDeps(
+      "http://127.0.0.1:1",
+      lockfilePath,
+      [],
+      repoDir,
+      { localLockfilePath: options.localLockfilePath },
+    );
+    const events = await collectEvents(extensionPull(
+      createLibSwampContext(),
+      {
+        ...deps,
+        getExtension: () => Promise.resolve(null),
+        installExtensionFn: async () => {
+          await write(options.installs);
+          const result = {
+            ...makeStubInstallResult(ref),
+            dependencies: ["@stub/dep@>=2026.01.01.1"],
+          };
+          return options.result?.(result) ?? result;
+        },
+        ...options.deps,
+      },
+      { ref, force: false },
+    ));
+    return events.at(-1);
+  } finally {
+    await Deno.remove(repoDir, { recursive: true });
+  }
+}
+
+function missingNamed(event: ExtensionPullEvent | undefined) {
+  assertEquals(event?.kind, "completed");
+  return event?.kind === "completed" ? event.missingDependencies : undefined;
+}
+
+Deno.test("extensionPull: names a dependency the lockfile lists whose files are missing, and no other extension", async () => {
+  const event = await pullWithLocked({
+    "@stub/dep": [DEP_MANIFEST],
+    "@stub/other": [".swamp/pulled-extensions/@stub/other/manifest.yaml"],
+  });
+  assertEquals(missingNamed(event), [
+    { name: "@stub/dep", version: "2026.01.01.1", state: "absent" },
+  ]);
+});
+
+Deno.test("extensionPull: names a dependency of which only committed skill files are present", async () => {
+  const event = await pullWithLocked(
+    { "@stub/dep": [DEP_MANIFEST, DEP_SKILL] },
+    { present: [DEP_SKILL] },
+  );
+  assertEquals(missingNamed(event), [
+    { name: "@stub/dep", version: "2026.01.01.1", state: "truncated" },
+  ]);
+});
+
+Deno.test("extensionPull: names a missing dependency of a dependency it installed", async () => {
+  const event = await pullWithLocked(
+    { "@stub/dep": [DEP_MANIFEST] },
+    {
+      result: (result) => ({
+        ...result,
+        dependencies: ["@stub/mid"],
+        dependencyResults: [{ ...result, name: "@stub/mid" }],
+      }),
+    },
+  );
+  assertEquals(missingNamed(event)?.map((d) => d.name), ["@stub/dep"]);
+});
+
+Deno.test("extensionPull: names nothing when the dependency is there after the pull", async () => {
+  for (const when of ["present", "installs"] as const) {
+    const event = await pullWithLocked(
+      { "@stub/dep": [DEP_MANIFEST] },
+      { [when]: [DEP_MANIFEST] },
+    );
+    assertEquals(missingNamed(event), undefined, when);
+    assertEquals(Object.keys(event!), ["kind", "data"], when);
+  }
+});
+
+Deno.test("extensionPull: names nothing that waits for the auto-resolver in a team's checkout", async () => {
+  const event = await pullWithLocked(
+    { "@stub/dep": [DEP_MANIFEST] },
+    { localLockfilePath: "/nonexistent/upstream_extensions.json" },
+  );
+  assertEquals(missingNamed(event), undefined);
+});
+
+Deno.test("extensionPull: a lookup of missing dependencies that fails does not fail the pull", async () => {
+  const event = await pullWithLocked(
+    { "@stub/dep": [DEP_MANIFEST] },
+    { deps: { findMissing: () => Promise.reject(new Error("unreadable")) } },
+  );
+  assertEquals(missingNamed(event), undefined);
+});
 
 Deno.test(
   "extensionPull: emits only installing when install short-circuits (alreadyPulled)",
