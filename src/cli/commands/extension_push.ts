@@ -546,7 +546,21 @@ export const extensionPushCommand = new Command()
         graphDependencies: resolved.graphDependencies,
         symlinkedPaths: new Set(resolved.symlinkedPaths.keys()),
       };
+      // bundles embed paths from the repo, so the cache key keeps the folder in
+      // its labels; the review path and contentHash name files from
+      // reviewHashRoot
       const cacheHash = await computePackageCacheHash(cacheHashInput);
+      const reviewHashInput = {
+        ...cacheHashInput,
+        rootDir: resolved.reviewHashRoot,
+      };
+      const contentHash = resolved.reviewHashRoot === resolved.extensionsRoot
+        ? cacheHash
+        : await computePackageCacheHash(reviewHashInput);
+      // a report under the cache key is only named, never accepted
+      const previousContentHash = contentHash !== cacheHash
+        ? cacheHash
+        : undefined;
       const cached = await cache.get(cacheHash);
       if (cached) {
         cliCtx.logger
@@ -605,7 +619,8 @@ export const extensionPushCommand = new Command()
           ...projectInputs,
           bareImports: resolved.bareImports,
           graphDependencies: resolved.graphDependencies,
-          contentHash: cacheHash,
+          contentHash,
+          ...(previousContentHash !== undefined ? { previousContentHash } : {}),
           cachedArchive: cached?.archiveBytes,
           cachedArchiveIndex: cached?.metadata.archiveIndex,
         });
@@ -719,7 +734,7 @@ export const extensionPushCommand = new Command()
               manifest.version = bumped.value;
               // The version is part of the content hash, so bumping it
               // changes the hash and therefore the review-report path.
-              const bumpedHash = await computePackageCacheHash(cacheHashInput);
+              const bumpedHash = await computePackageCacheHash(reviewHashInput);
               try {
                 prepared = await extensionPushPrepare(ctx, prepareDeps, {
                   manifest,

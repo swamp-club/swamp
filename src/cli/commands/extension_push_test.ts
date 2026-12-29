@@ -112,7 +112,7 @@ Deno.test("resolveWarningsGate: no warnings proceeds without a record in every m
   }
 });
 
-Deno.test("buildAcceptedWarnings: keeps safety warnings and drops the review skeleton and every remediation", () => {
+Deno.test("buildAcceptedWarnings: keeps safety warnings and drops the review skeleton, previous report path and every remediation", () => {
   const record = buildAcceptedWarnings({
     safetyWarnings: [{
       ruleId: "deno-command",
@@ -136,6 +136,7 @@ Deno.test("buildAcceptedWarnings: keeps safety warnings and drops the review ske
             reviewedAt: "<ISO-8601 timestamp>",
             dimensions: [],
           },
+          previousReportPath: "/tmp/swamp-extension-review/_test_ext-old.json",
         },
         {
           ruleId: "bare-specifiers",
@@ -173,6 +174,7 @@ Deno.test("buildAcceptedWarnings: keeps safety warnings and drops the review ske
     ],
   });
   assertEquals("skeleton" in record.review[0], false);
+  assertEquals("previousReportPath" in record.review[0], false);
   assertEquals("dependencyTrust" in record, false);
 });
 

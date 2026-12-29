@@ -341,6 +341,17 @@ the swamp repo dir, so it does not depend on where the swamp repo sits. CI
 publishes from a swamp repo initialised inside the extension directory; a dry
 run from a sibling repo, with the root inferred from the manifest or named by
 `--extensions-dir`, hashes the same (see the `swamp` skill's publish reference).
+Under `paths.base: manifest` the content hash (the dry run's `contentHash` and
+the review report path) labels files from the manifest directory instead, so it
+is the same in any folder or worktree of a swamp repo and matches publish,
+unless the extension uses files, a `deno.json` or a lock from outside its
+manifest directory. The package cache stays keyed by the extensions-root
+labelling, because the archive is not folder-independent: bundles carry esbuild
+path comments from the repo, and modules outside the manifest directory land
+under `_shared/` by their path from the extensions root. For these extensions
+`quality`'s `cacheHash` is therefore not push's `contentHash`. When no review
+report exists under the content hash but one exists under the cache key, the
+missing-report warning names it (`previousReportPath`) without accepting it.
 
 ### Pull
 

@@ -338,6 +338,8 @@ export interface ExtensionPushPrepareInput {
   graphDependencies: GraphDependencies;
   leftOutProjectFiles?: string[];
   contentHash?: string;
+  /** the extensions-root hash of the same content; its report is named, never accepted */
+  previousContentHash?: string;
   /**
    * the caller must validate that the cache key matches the current source
    * state.
@@ -2425,6 +2427,14 @@ export async function runQualityFindings(
     const dims = applicableDimensions(reviewKinds);
     reviewInput.report = {
       reportPath: reviewReportPath(input.manifest.name, input.contentHash),
+      ...(input.previousContentHash !== undefined
+        ? {
+          previousReportPath: reviewReportPath(
+            input.manifest.name,
+            input.previousContentHash,
+          ),
+        }
+        : {}),
       extensionName: input.manifest.name,
       extensionVersion: input.manifest.version,
       applicableDimensions: dims,

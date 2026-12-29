@@ -24,7 +24,11 @@ This is step 4 of the Development Workflow in
 report surfaces as a warning the user must confirm before the push proceeds (it
 is not a hard block — a benign version bump should not brick a push). The report
 is bound to a content hash: any source change (or version bump) moves the report
-path, so a prior review no longer matches and a fresh one is requested.
+path, so a prior review no longer matches and a fresh one is requested. For a
+`paths.base: manifest` extension inside a swamp repo, a report recorded before
+swamp named its files from the manifest directory sits under the earlier hash;
+the warning names that file (`previousReportPath`) and the path to rename it to
+when the code is unchanged.
 
 Workflow:
 

@@ -50,7 +50,11 @@ import { UserError } from "../../domain/errors.ts";
 import { RegistryServerError } from "../../domain/extensions/registry_unavailable_error.ts";
 import type { CollectiveEntitlement } from "../../domain/extensions/extension_publish_checks.ts";
 import type { ExtensionManifest } from "../../domain/extensions/extension_manifest.ts";
-import type { ReviewFinding } from "../../domain/extensions/extension_review_rules.ts";
+import {
+  type ExtensionReviewInput,
+  type ReviewFinding,
+  reviewReportPath,
+} from "../../domain/extensions/extension_review_rules.ts";
 import { MAX_EXTENSION_ARCHIVE_BYTES } from "../../domain/extensions/extension_archive_limits.ts";
 import {
   extractTarGz,
@@ -671,6 +675,56 @@ Deno.test("extensionPushPrepare: review-rule warnings are returned in result", a
     result.reviewRulesResult.warnings[0].ruleId,
     "testing-completeness",
   );
+});
+
+async function reviewRequestFor(
+  overrides: Partial<ExtensionPushPrepareInput>,
+): Promise<ExtensionReviewInput["report"]> {
+  let request: ExtensionReviewInput["report"];
+  const deps = makePrepareDeps({
+    checkReviewRules: (input) => {
+      request = input.report;
+      return Promise.resolve({
+        errors: [{
+          ruleId: "stop",
+          dimension: "Schema strictness",
+          severity: "high" as const,
+          file: "model.ts",
+          message: "stop after the review request",
+        }],
+        warnings: [],
+        passed: false,
+      });
+    },
+  });
+  const input = makePrepareInput({
+    allModelFiles: ["/tmp/test-repo/extensions/models/m.ts"],
+    ...overrides,
+  });
+  await assertRejects(() => extensionPushPrepare(ctx, deps, input));
+  return request;
+}
+
+Deno.test("extensionPushPrepare: the review request names the previous report path only when a previous hash is given", async () => {
+  const withPrevious = await reviewRequestFor({
+    contentHash: "newhash",
+    previousContentHash: "oldhash",
+  });
+  assertEquals(
+    withPrevious?.reportPath,
+    reviewReportPath("@testuser/test-ext", "newhash"),
+  );
+  assertEquals(
+    withPrevious?.previousReportPath,
+    reviewReportPath("@testuser/test-ext", "oldhash"),
+  );
+
+  const without = await reviewRequestFor({ contentHash: "newhash" });
+  assertEquals(
+    without?.reportPath,
+    reviewReportPath("@testuser/test-ext", "newhash"),
+  );
+  assertEquals(without?.previousReportPath, undefined);
 });
 
 Deno.test("extensionPushPrepare: dry run collects every registry check as passed", async () => {
