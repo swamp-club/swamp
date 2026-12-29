@@ -479,7 +479,7 @@ async function recoverEntry(
     return {
       kind: "dropped",
       reason: "refused",
-      detail: `another definition already has the name ${creates}`,
+      detail: `another definition already has the name ${creates.name}`,
     };
   }
   // its content cannot be stored again, so a commit naming a missing chunk

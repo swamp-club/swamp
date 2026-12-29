@@ -186,10 +186,8 @@ export function definitionNamesOf(
 }
 
 /**
- * the newest content committed for each file of these definitions, from one
- * read of the log and one of the base; none for a file whose newest content
- * is chunked, or whose partition has a commit that does not read as one or an
- * op that names no file
+ * the newest committed content per file, from one read of the log and one of
+ * the base; a file it cannot be sure of gets none
  */
 function committedContents(
   commitStore: Pick<

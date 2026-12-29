@@ -213,7 +213,15 @@ for (const taken of [true, false]) {
         `release with ${taken ? 0 : 1} landed`,
       ]);
       assertEquals(report.landed, taken ? 0 : 1);
-      assertEquals(report.drops.map((d) => d.reason), taken ? ["refused"] : []);
+      assertEquals(
+        report.drops.map(({ reason, detail }) => ({ reason, detail })),
+        taken
+          ? [{
+            reason: "refused",
+            detail: "another definition already has the name shared",
+          }]
+          : [],
+      );
       assertEquals((await commitsOf(store, partition)).length, taken ? 0 : 1);
     });
   });
