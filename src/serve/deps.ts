@@ -243,9 +243,11 @@ export async function createWorkflowRunDeps(
                 (n) => repoContext.definitionRepo.findByNameGlobalFromIndex(n),
               ),
             getModelDef: (type) => resolveModelType(type, getAutoResolver()),
-            saveDefinition: (type, def) => {
+            saveDefinition: (type, def, creates) => {
               refuseSaveInRun(resolvedModelDef, def.name);
-              return autoDefRepo.save(type, def);
+              return creates
+                ? autoDefRepo.saveCreated(type, def)
+                : autoDefRepo.save(type, def);
             },
             getDefinitionPath: (type, id) =>
               autoDefRepo.getPath(type, id as DefinitionId),
@@ -477,7 +479,7 @@ export async function createModelMethodRunDeps(
       };
     },
     createAndSaveDefinition: isDirectExecution
-      ? async (type, definition) => {
+      ? async (type, definition, creates) => {
         const autoDefRepo = new YamlDefinitionRepository(
           repoDir,
           repoContext.eventBus,
@@ -488,7 +490,9 @@ export async function createModelMethodRunDeps(
         autoDefRepo.observeSaves((path) =>
           repoContext.definitionRepo.noteSaved(path)
         );
-        await autoDefRepo.save(type, definition);
+        await (creates
+          ? autoDefRepo.saveCreated(type, definition)
+          : autoDefRepo.save(type, definition));
       }
       : undefined,
     getDefinitionPath: isDirectExecution

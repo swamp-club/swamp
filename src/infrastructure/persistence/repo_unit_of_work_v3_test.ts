@@ -32,8 +32,16 @@ import {
   AutoDefinitionChanges,
   recordKeyOf,
 } from "../../domain/datastore_v3/repository_changes.ts";
-import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
-import { commitNowOrStage, runInUnitOfWork } from "./unit_of_work_scope.ts";
+import {
+  AppendUnrecordedError,
+  type TypedChange,
+} from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
+import {
+  commitCreated,
+  commitNowOrStage,
+  runInUnitOfWork,
+} from "./unit_of_work_scope.ts";
 import { typedRecordingUnitOfWork } from "./test_helpers/staged_change_helpers.ts";
 import { createRepositoryContext } from "./repository_factory.ts";
 import { unitOfWorkBinding } from "./unit_of_work_binding.ts";
@@ -240,3 +248,35 @@ Deno.test("commitNowOrStage: an engine that takes no direct append gets the chan
 Deno.test("commitNowOrStage: a context with no hook does nothing", async () => {
   await commitNowOrStage(undefined, []);
 });
+
+for (
+  const { reason, thrown } of [
+    { reason: "name-taken", thrown: DefinitionNameTakenError },
+    { reason: "key-owned-elsewhere", thrown: DefinitionNameTakenError },
+    { reason: "forbidden", thrown: Error },
+  ]
+) {
+  Deno.test(`commitCreated: a create refused as ${reason} throws and is never staged`, async () => {
+    const { markDirty, uow, batches } = typedRecordingUnitOfWork();
+    const claimed: unknown[] = [];
+    const refusal = Object.assign(new Error(`refused: ${reason}`), { reason });
+    bindCommitLogEngine(markDirty, {
+      ...fakeEngine(),
+      appendToOpenUnit: (_changes, options) => {
+        claimed.push(options?.claimsName);
+        return Promise.reject(new AppendUnrecordedError(refusal, true));
+      },
+    });
+    const change = new AutoDefinitionChanges(crypto.randomUUID()).write(
+      recordKeyOf(["auto-definitions", "test", "a.yaml"]),
+      new Uint8Array([1]),
+    );
+    const error = await assertRejects(
+      () => runInUnitOfWork(uow, () => commitCreated(markDirty, "a", [change])),
+      thrown,
+    );
+    if (thrown === Error) assertEquals(error, refusal);
+    assertEquals(claimed, ["a"]);
+    assertEquals(batches, []);
+  });
+}

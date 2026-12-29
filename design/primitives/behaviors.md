@@ -631,7 +631,10 @@ on the behavior of a run further up the chain), the nested run uses that lock
 instead of waiting on itself. A call by type and name that finds no definition
 creates one under the per-name create lock a direct run and a workflow step use
 (`withCreateLock` on the definition repository), looking the name up again
-inside it, so overlapping first calls share one definition and its one lock. A
+inside it, so overlapping first calls share one definition and its one lock.
+First calls from two checkouts of one datastore share one too: the commit of the
+second is refused, and it uses the first's definition (see "The commit decides
+who owns a name" in [datastores](../enablers/datastores.md)). A
 lock that cannot be taken within the lock timeout returns `{ ok: false }`: two
 behaviors whose methods call each other fail this way rather than hang. The
 lock comes from the `nestedRunLock` the

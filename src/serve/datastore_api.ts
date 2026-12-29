@@ -172,6 +172,7 @@ import {
   TxnIdReusedError,
 } from "../infrastructure/datastore_v3/forwarded_commit.ts";
 import {
+  definitionNameLockKey,
   type HeldPartitionLocks,
   isRunIdLockKey,
   partitionLockKey,
@@ -3928,7 +3929,10 @@ class DatastoreApi {
     const landed = await withForwardedSection(
       this.#v3,
       "exclusive",
-      [],
+      // serve's own creates do not wait on the gate, only on the name
+      content.namesClaimed().map((name) =>
+        definitionNameLockKey(this.#v3.namespace, name)
+      ),
       async () => {
         await this.#catchUp();
         const recheck = await authorizeCommit(
@@ -4846,7 +4850,7 @@ async function withForwardedSection<T>(
 /**
  * the write partition, every partition the content check read, and each run
  * id the commit is judged against across every workflow (a first record's id,
- * a snapshot's key, which names the run id alone)
+ * a snapshot's key, which names the run id alone), and each name it creates
  */
 function forwardedLockKeys(
   namespace: string,
@@ -4860,6 +4864,9 @@ function forwardedLockKeys(
   }
   for (const runId of content?.runIdsJudged() ?? []) {
     keys.add(runIdLockKey(namespace, runId));
+  }
+  for (const name of content?.namesClaimed() ?? []) {
+    keys.add(definitionNameLockKey(namespace, name));
   }
   for (
     const key of runIdLockKeysOf(

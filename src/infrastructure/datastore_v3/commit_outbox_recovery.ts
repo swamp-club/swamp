@@ -55,6 +55,10 @@ import {
 import { localProcess } from "./process_identity.ts";
 import { ServeCommitRefusedError } from "./serve_upstream_errors.ts";
 import { carryOfLanded } from "../../domain/datastore_v3/offline_rebase.ts";
+import {
+  autoDefinitionNameIn,
+  type DefinitionNames,
+} from "./definition_name_claim.ts";
 import { flushOfflineEntries, type OfflineFlushPort } from "./offline_flush.ts";
 import type { SqliteCommitStore } from "./sqlite_commit_store.ts";
 
@@ -72,6 +76,7 @@ export interface OutboxRecoveryTarget {
     };
   readonly chunkStore: Pick<ChunkStore, "missing" | "syncStored">;
   readonly offline?: OfflineFlushPort;
+  readonly definitionNames?: DefinitionNames;
 }
 
 export interface RecoverCommitOutboxOptions {
@@ -442,6 +447,20 @@ async function recoverEntry(
       kind: "dropped",
       reason: "head-moved",
       ...(options.forwarded === true ? { detail: FORWARDED_HEAD_MOVED } : {}),
+    };
+  }
+  // its writer died before it landed, and another checkout may have created the
+  // name since; a partition's first commit is the only one that creates
+  const creates = head.seq === 0 ? autoDefinitionNameIn(commit) : undefined;
+  if (
+    creates !== undefined &&
+    await target.definitionNames?.isTaken(creates, commit.partition, signal) ===
+      true
+  ) {
+    return {
+      kind: "dropped",
+      reason: "refused",
+      detail: `another definition already has the name ${creates}`,
     };
   }
   // its content cannot be stored again, so a commit naming a missing chunk

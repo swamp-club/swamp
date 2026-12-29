@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import "../src/domain/models/models.ts";
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { z } from "zod";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
@@ -36,6 +36,8 @@ import { flushDatastoreSync } from "../src/infrastructure/persistence/datastore_
 import { initializeV3Datastore } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { modelMethodRun } from "../src/libswamp/models/run.ts";
+import { createDirectTypeResolver } from "../src/cli/direct_type_resolver.ts";
+import { DefinitionNameTakenError } from "../src/domain/definitions/definition_name_taken.ts";
 import { createWorkerModelRunDeps } from "../src/libswamp/worker/run_deps.ts";
 
 await initializeLogging({});
@@ -81,6 +83,7 @@ interface Fixture {
   repoB: string;
   parentType: ModelType;
   childType: ModelType;
+  otherType: ModelType;
   childName: string;
 }
 
@@ -89,17 +92,20 @@ async function withClones(fn: (f: Fixture) => Promise<void>): Promise<void> {
   const parentType = ModelType.create(`test/run-model-parent-${suffix}`);
   const childType = ModelType.create(`test/run-model-child-${suffix}`);
   const childName = `item-${suffix}`;
-  modelRegistry.register({
-    type: childType,
-    version: "2026.01.01.1",
-    methods: {
-      ping: {
-        description: "does nothing",
-        arguments: z.object({}),
-        execute: () => Promise.resolve({}),
+  const otherType = ModelType.create(`test/run-model-other-${suffix}`);
+  for (const type of [childType, otherType]) {
+    modelRegistry.register({
+      type,
+      version: "2026.01.01.1",
+      methods: {
+        ping: {
+          description: "does nothing",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
       },
-    },
-  });
+    });
+  }
   modelRegistry.register({
     type: parentType,
     version: "2026.01.01.1",
@@ -129,12 +135,13 @@ async function withClones(fn: (f: Fixture) => Promise<void>): Promise<void> {
     const repoB = join(dir, "b");
     await initRepo(repoA, datastorePath);
     await initRepo(repoB, datastorePath);
-    await fn({ repoA, repoB, parentType, childType, childName });
+    await fn({ repoA, repoB, parentType, childType, otherType, childName });
   } finally {
     await closeV3Datastores();
     await flushDatastoreSync();
     modelRegistry.invalidateType(parentType);
     modelRegistry.invalidateType(childType);
+    modelRegistry.invalidateType(otherType);
     if (Deno.build.os === "windows") {
       await Deno.remove(dir, { recursive: true }).catch(() => {});
     } else {
@@ -210,5 +217,161 @@ Deno.test("runModel: a behavior created by type on one clone is the one another 
       );
       assert(!(await exists(childFile)), `${childFile} was written`);
     }
+  });
+});
+
+Deno.test("runModel: a clone that opened before another one created a behavior by type uses that behavior, not a second one of the same name", async () => {
+  await withClones(async (f) => {
+    const a = await open(f.repoA);
+    const b = await open(f.repoB);
+    await spawnFrom(a, f.repoA, f);
+    const created = await childIds(a, f);
+    assertEquals(created.length, 1, "clone A created the child once");
+    await spawnFrom(b, f.repoB, f);
+    assertEquals(await childIds(b, f), created, "clone B uses A's child");
+  });
+});
+
+/** what a workflow step of a type and a name does before its method runs */
+async function resolveFrom(
+  ctx: Ctx,
+  repoDir: string,
+  type: ModelType,
+  name: string,
+): Promise<string> {
+  const resolve = createDirectTypeResolver(repoDir, ctx.repoContext);
+  let id = "";
+  await runInRootUnitOfWork(ctx.repoContext, { flush: undefined }, async () => {
+    id =
+      (await resolve(type.normalized, name, "ping", {}, undefined, new Set()))
+        .definition.id;
+  });
+  return id;
+}
+
+function create(ctx: Ctx, type: ModelType, definition: Definition) {
+  return runInRootUnitOfWork(
+    ctx.repoContext,
+    { flush: undefined },
+    () => ctx.repoContext.definitionRepo.saveCreated!(type, definition),
+  );
+}
+
+async function idsNamed(ctx: Ctx, name: string): Promise<string[]> {
+  return (await ctx.repoContext.definitionRepo.findAllIncludingAutoGlobal())
+    .filter((entry) => entry.definition.name === name)
+    .map((entry) => entry.definition.id);
+}
+
+Deno.test("workflow step by type: a clone that opened before another one created the name uses that behavior", async () => {
+  await withClones(async (f) => {
+    const a = await open(f.repoA);
+    const b = await open(f.repoB);
+    const id = await resolveFrom(a, f.repoA, f.childType, f.childName);
+    assertEquals(await resolveFrom(b, f.repoB, f.childType, f.childName), id);
+    assertEquals(await idsNamed(b, f.childName), [id]);
+  });
+});
+
+Deno.test("workflow step by type: clones that create ten names at the same moment agree on one behavior for each", async () => {
+  await withClones(async (f) => {
+    const a = await open(f.repoA);
+    const b = await open(f.repoB);
+    const names = Array.from({ length: 10 }, (_, i) => `${f.childName}-${i}`);
+    const pairs = await Promise.all(names.map((name) =>
+      Promise.all([
+        resolveFrom(a, f.repoA, f.childType, name),
+        resolveFrom(b, f.repoB, f.childType, name),
+      ])
+    ));
+    for (const [first, second] of pairs) assertEquals(first, second);
+  });
+});
+
+Deno.test("workflow step by type: a name another clone just created under another type is refused", async () => {
+  await withClones(async (f) => {
+    const a = await open(f.repoA);
+    const b = await open(f.repoB);
+    const id = await resolveFrom(a, f.repoA, f.childType, f.childName);
+    await assertRejects(
+      () => resolveFrom(b, f.repoB, f.otherType, f.childName),
+      Error,
+      f.childName,
+    );
+    assertEquals(await idsNamed(b, f.childName), [id]);
+  });
+});
+
+for (
+  const [kind, name] of [["a filename", "taken"], [
+    "no filename",
+    "@acme/taken",
+  ]]
+) {
+  Deno.test(`saveCreated: a clone whose lookup was before another's create is refused and leaves nothing, for a name that is ${kind}`, async () => {
+    await withClones(async (f) => {
+      const a = await open(f.repoA);
+      const b = await open(f.repoB);
+      const winner = Definition.create({ name, globalArguments: {} });
+      const loser = Definition.create({ name, globalArguments: {} });
+      await create(a, f.childType, winner);
+      await assertRejects(
+        () => create(b, f.childType, loser),
+        DefinitionNameTakenError,
+      );
+      assertEquals(await idsNamed(b, name), [winner.id]);
+      await closeV3Datastores();
+      assertEquals(await idsNamed(await open(f.repoB), name), [winner.id]);
+    });
+  });
+}
+
+Deno.test("workflow step by type: a name whose behavior another clone deleted is created again under a new id", async () => {
+  await withClones(async (f) => {
+    const a = await open(f.repoA);
+    const b = await open(f.repoB);
+    const first = await resolveFrom(a, f.repoA, f.childType, f.childName);
+    const found = await a.repoContext.definitionRepo.findByNameGlobal(
+      f.childName,
+    );
+    await runInRootUnitOfWork(
+      a.repoContext,
+      { flush: undefined },
+      () =>
+        a.repoContext.definitionRepo.delete(f.childType, found!.definition.id),
+    );
+    const second = await resolveFrom(b, f.repoB, f.childType, f.childName);
+    assert(second !== first, "the deleted id came back");
+    assertEquals(await idsNamed(b, f.childName), [second]);
+  });
+});
+
+Deno.test("workflow step by type: a create that died after its commit, before its file, is found again under its id", async () => {
+  await withClones(async (f) => {
+    const a = await open(f.repoA);
+    const write = Deno.rename;
+    Deno.rename = (from, to) =>
+      String(to).endsWith(`${f.childName}.yaml`)
+        ? Promise.reject(new Error("the process died here"))
+        : write(from, to);
+    try {
+      await assertRejects(
+        () => resolveFrom(a, f.repoA, f.childType, f.childName),
+        Error,
+        "died here",
+      );
+    } finally {
+      Deno.rename = write;
+    }
+    await closeV3Datastores();
+    const b = await open(f.repoB);
+    const id = await resolveFrom(b, f.repoB, f.childType, f.childName);
+    await closeV3Datastores();
+    const again = await open(f.repoA);
+    assertEquals(
+      await resolveFrom(again, f.repoA, f.childType, f.childName),
+      id,
+    );
+    assertEquals(await idsNamed(again, f.childName), [id]);
   });
 });

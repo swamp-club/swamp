@@ -114,6 +114,7 @@ import { WriterFencedError } from "../../domain/datastore_v3/writer_lease.ts";
 import { DatastoreOwner } from "../../domain/datastore_v3/datastore_owner.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
+  DEFINITION_PARTITION_RANGE,
   PartitionKey,
   RUN_PARTITION_RANGE,
   SHARED_KEY_PARTITION_RANGE,
@@ -3372,6 +3373,19 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       }
     }
     return Promise.resolve(keys);
+  }
+
+  definitionHeads(
+    namespace: string,
+  ): readonly { readonly partition: string; readonly seq: number }[] {
+    this.#assertOpen();
+    return this.#db.prepare(
+      "SELECT partition, seq FROM partition_heads WHERE namespace = ? AND partition >= ? AND partition < ?",
+    ).all(
+      namespace,
+      DEFINITION_PARTITION_RANGE.from,
+      DEFINITION_PARTITION_RANGE.to,
+    ) as { partition: string; seq: number }[];
   }
 
   /** a run's partition names its workflow too, which a lock on the run lacks */

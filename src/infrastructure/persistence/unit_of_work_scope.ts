@@ -25,7 +25,14 @@ import type {
 } from "../../domain/datastore/unit_of_work.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { resourceRootUrl } from "../runtime/resource_root.ts";
-import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import {
+  AppendUnrecordedError,
+  type TypedChange,
+} from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import {
+  DefinitionNameTakenError,
+  isNameRefusal,
+} from "../../domain/definitions/definition_name_taken.ts";
 import { legacyUnitOfWorkTarget } from "./legacy_unit_of_work.ts";
 import {
   directAppenders,
@@ -200,6 +207,30 @@ export async function stageTyped(
   unitWrites.signal(bound.unit);
   const changes = await build();
   if (changes.length > 0) await bound.stage(changes);
+}
+
+/**
+ * commits a new auto-definition or throws, never staging it past a failure: a
+ * run would otherwise commit data under an id whose definition never lands
+ */
+export async function commitCreated(
+  markDirty: MarkDirtyHook | undefined,
+  name: string,
+  changes: readonly TypedChange[],
+): Promise<void> {
+  const append = markDirty === undefined
+    ? undefined
+    : directAppenders.of(markDirty);
+  try {
+    if (await append?.(changes, { claimsName: name }) === true) return;
+  } catch (error) {
+    const cause = error instanceof AppendUnrecordedError ? error.cause : error;
+    if (isNameRefusal(cause)) {
+      throw new DefinitionNameTakenError(name);
+    }
+    throw cause;
+  }
+  await stageTyped(markDirty, () => changes);
 }
 
 /**

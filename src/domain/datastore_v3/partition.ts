@@ -35,6 +35,11 @@ export type CommitRejection =
   | "seq-gap"
   | "stale-fence"
   /**
+   * the commit creates an auto-definition whose name another live one holds;
+   * raised by whoever lands the commit, never by the partition
+   */
+  | "name-taken"
+  /**
    * a lease op's fence is below the partition's lease fence: the lease it was
    * taken under has since changed hands
    */

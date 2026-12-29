@@ -103,7 +103,10 @@ import { inUserConfigEdit } from "./config_edit_scope.ts";
 import type { RecordLastChange } from "./record_last_change.ts";
 import { UserError } from "../../domain/errors.ts";
 import { isAccessDenied, isNetworkFailure } from "./network_failure.ts";
+import type { DefinitionNames } from "./definition_name_claim.ts";
+import { isNameRefusal } from "../../domain/definitions/definition_name_taken.ts";
 import {
+  definitionNameLockKey,
   type HeldPartitionLocks,
   partitionLockKey,
   partitionLocksOf,
@@ -307,6 +310,8 @@ export interface CommitLogUnitOptions {
    */
   readonly commitSection?: <T>(land: () => Promise<T>) => Promise<T>;
   readonly fenceNow?: () => number | undefined;
+  /** absent only where no unit creates an auto-definition */
+  readonly definitionNames?: DefinitionNames;
   /**
    * a forwarded section's keys: its append runs under them rather than queueing
    * behind itself on a lock it holds
@@ -478,6 +483,7 @@ interface Group {
    */
   readonly expectedSeq?: number;
   readonly principal?: string;
+  readonly claimsName?: string;
 }
 
 interface RunWaiter {
@@ -1352,6 +1358,9 @@ export function createCommitLogUnitOfWork(
         formedAt: clock().getTime(),
         changes: checked,
         formation: 0,
+        ...(appendOptions?.claimsName === undefined
+          ? {}
+          : { claimsName: appendOptions.claimsName }),
       };
       // Its own outbox record: a failure here never discards what the unit has
       // prepared, and an entry left prepared lands once, as a retry would.
@@ -1375,7 +1384,10 @@ export function createCommitLogUnitOfWork(
           },
         );
       } catch (error) {
-        if (error instanceof CommitRejectedError) {
+        if (
+          error instanceof CommitRejectedError ||
+          (group.claimsName !== undefined && isNameRefusal(error))
+        ) {
           await discardEntries(options, own, [group]);
         }
         throw error;
@@ -1896,6 +1908,12 @@ async function appendGroupIn(
     );
   }
   const outbox = options.sink.outbox;
+  if (group.claimsName !== undefined) {
+    await options.definitionNames?.catchUp(
+      group.claimsName,
+      options.signal,
+    );
+  }
   // Read before any content is stored or refreshed: a sweep that starts,
   // deletes and ends before the entry is prepared moves the epoch.
   const sweepBefore = await outbox?.sweepState();
@@ -1977,6 +1995,9 @@ async function appendGroupIn(
       [
         partitionLockKey(options.namespace, group.partition),
         ...runIdLockKeysOf(options.namespace, intentsOf(group)),
+        ...(group.claimsName === undefined
+          ? []
+          : [definitionNameLockKey(options.namespace, group.claimsName)]),
       ],
       async () => {
         // A seq gap means another writer moved the head between the read and
@@ -1988,6 +2009,19 @@ async function appendGroupIn(
           );
           const head = base ??
             await options.sink.head(options.namespace, group.partition);
+          if (
+            group.claimsName !== undefined &&
+            await options.definitionNames?.isTaken(
+                group.claimsName,
+                group.partition,
+                options.signal,
+              ) === true
+          ) {
+            throw new CommitRejectedError(
+              "name-taken",
+              `Another definition already has the name ${group.claimsName}`,
+            );
+          }
           // Asked on each attempt, since the writer that moved the head may be
           // the owner this group's puts yield to, and after the head read, so
           // an owner landing after this check leaves a seq gap that asks again.
@@ -2151,13 +2185,19 @@ async function appendGroupIn(
     }
     return false;
   };
+  const { definitionNames } = options;
+  const { claimsName } = group;
+  const landNamed = () =>
+    claimsName === undefined || definitionNames === undefined
+      ? land()
+      : definitionNames.exclusively(claimsName, land);
   try {
-    if (options.commitSection === undefined) return await land();
+    if (options.commitSection === undefined) return await landNamed();
     let entered = false;
     try {
       return await options.commitSection(() => {
         entered = true;
-        return land();
+        return landNamed();
       });
     } catch (error) {
       // the section's lease was never taken, so nothing of the commit was sent
@@ -2596,6 +2636,9 @@ async function landedDespite(
   options: CommitLogUnitOptions,
   unitOutbox: UnitOutbox,
 ): Promise<boolean> {
+  // refused for its name, so another definition holds it and this one is not in
+  // the datastore; serve cannot be asked for a partition it never had
+  if (group.claimsName !== undefined && isNameRefusal(error)) return false;
   const outbox = options.sink.outbox;
   if (
     outbox?.landedSeq === undefined || !unitOutbox.prepared.has(group.txnId)

@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
-import { assert, assertEquals } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertInstanceOf,
+  assertRejects,
+} from "@std/assert";
 import { Command } from "@cliffy/command";
 import { z } from "zod";
 import {
@@ -32,7 +37,9 @@ import {
 } from "../src/cli/remote_run.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
-import type { ModelType } from "../src/domain/models/model_type.ts";
+import { ModelType } from "../src/domain/models/model_type.ts";
+import { DefinitionNameTakenError } from "../src/domain/definitions/definition_name_taken.ts";
+import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import {
   type Client,
@@ -45,6 +52,7 @@ import {
   withClientEnv,
   withScratch,
   writeCommand,
+  writeInOpenCommand,
 } from "./serve_upstream_fixtures.ts";
 import type { GrantSpec } from "./serve_upstream_server.ts";
 
@@ -384,6 +392,147 @@ Deno.test({
       assert(String(error).includes("could not reach serve"), String(error));
       assertEquals(ran, []);
       assertEquals(String(error).includes("lease acquire"), false);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: serve takes one auto-definition per name, whichever member's lands first",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      registerMethods(serve.modelType);
+      const env = serveEnv(serve, "alice-token");
+      const outcomes: string[] = [];
+      for (const member of ["first", "second"]) {
+        const client = await scratch.client(member, { managedConfig: true });
+        try {
+          await writeCommand(
+            scratch,
+            client,
+            env,
+            (repos) =>
+              repos.definitionRepo.saveCreated!(
+                serve.modelType,
+                Definition.create({ name: "shared", globalArguments: {} }),
+              ),
+          );
+          outcomes.push("landed");
+        } catch (error) {
+          outcomes.push(`refused: ${error}`);
+        }
+      }
+      const named = (await serve.log()).filter((entry) =>
+        entry.keys.some((key) => key.endsWith("/shared.yaml"))
+      );
+      assertEquals(named.length, 1, JSON.stringify({ outcomes, named }));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: a member whose create loses the name to another member's runs once, on the behavior that has it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      const ran: string[] = [];
+      registerMethods(serve.modelType, (method) => ran.push(method));
+      const winner = await scratch.client("winner", { managedConfig: true });
+      const loser = await scratch.client("loser", { managedConfig: true });
+      const saved = Definition.create({ name: "raced", globalArguments: {} });
+      // the winner lands after the loser looked the name up, before it creates
+      const saveCreated = YamlDefinitionRepository.prototype.saveCreated;
+      let raced = false;
+      YamlDefinitionRepository.prototype.saveCreated = async function (
+        type,
+        definition,
+      ) {
+        if (!raced) {
+          raced = true;
+          await writeInOpenCommand(
+            scratch,
+            winner,
+            serveEnv(serve, "alice-token"),
+            (repos) => repos.definitionRepo.saveCreated!(type, saved),
+          );
+        }
+        return await saveCreated.call(this, type, definition);
+      };
+      try {
+        assertEquals(
+          await run(scratch, loser, serve, [
+            `@${serve.modelType.normalized}`,
+            "write",
+            "raced",
+          ]),
+          undefined,
+        );
+      } finally {
+        YamlDefinitionRepository.prototype.saveCreated = saveCreated;
+      }
+      assert(raced, "the loser reached its create");
+      assertEquals(ran, ["write"]);
+      const log = await serve.log();
+      const data = log.filter((e) => e.keys.some((k) => k.includes("/out/1/")));
+      assertEquals(data.length, 1, JSON.stringify(log));
+      assertEquals(
+        (await dataCommitsOf(serve, saved.id)).length,
+        1,
+        JSON.stringify(log),
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: serve refuses an auto-definition whose name another holds under another type",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      registerMethods(serve.modelType);
+      const env = serveEnv(serve, "alice-token");
+      const otherType = ModelType.create(`${serve.modelType.normalized}-other`);
+      registerMethods(otherType);
+      const first = await scratch.client("first", { managedConfig: true });
+      const second = await scratch.client("second", { managedConfig: true });
+      const shared = () =>
+        Definition.create({ name: "shared", globalArguments: {} });
+      // the second's copy is from before the first landed, so only serve knows
+      const refusal = await assertRejects(() =>
+        writeCommand(scratch, second, env, async (repos) => {
+          await writeInOpenCommand(
+            scratch,
+            first,
+            env,
+            (other) =>
+              other.definitionRepo.saveCreated!(serve.modelType, shared()),
+          );
+          await repos.definitionRepo.saveCreated!(otherType, shared());
+        })
+      );
+      assertInstanceOf(refusal, DefinitionNameTakenError, String(refusal));
+      const named = (await serve.log()).filter((entry) =>
+        entry.keys.some((key) => key.endsWith("/shared.yaml"))
+      );
+      assertEquals(named.length, 1, JSON.stringify(named));
     });
   },
 });

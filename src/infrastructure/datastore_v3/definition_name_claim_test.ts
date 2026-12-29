@@ -1,0 +1,188 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals } from "@std/assert";
+import type { Commit } from "../../domain/datastore_v3/commit.ts";
+import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
+import { createIntent } from "../../domain/datastore_v3/intent.ts";
+import { type Op, putOp, tombstoneOp } from "../../domain/datastore_v3/op.ts";
+import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
+import { modelCommit } from "../../domain/datastore_v3/v3_test_helpers.ts";
+import { definitionNamesOf } from "./definition_name_claim.ts";
+
+const signal = new AbortController().signal;
+
+function intentOf(kind: string, id: string) {
+  return createIntent({ kind, autoDefinition: { id } });
+}
+
+function save(id: string, name: string, file = name): Promise<Op> {
+  return putOp({
+    intent: intentOf("auto-definition.save", id),
+    key: RecordKey.create(`auto-definitions/test/${file}.yaml`),
+    inline: btoa(`id: ${id}\nname: "${name}"\n`),
+  });
+}
+
+function remove(id: string, file: string): Op {
+  return tombstoneOp({
+    intent: intentOf("auto-definition.delete", id),
+    key: RecordKey.create(`auto-definitions/test/${file}.yaml`),
+  });
+}
+
+/** a log other checkouts append to, and this checkout's copy of it */
+function fixture(compacted: ReadonlySet<string> = new Set()) {
+  const log = new Map<string, Commit[]>();
+  const applied = new Map<string, number>();
+  const files = new Map<string, { owner: string; bytes: Uint8Array }>();
+  const reads: string[] = [];
+  const caughtUp: string[] = [];
+  const keyOf = (id: string) =>
+    partitionOf({ kind: "definition", id }).toString();
+  const names = definitionNamesOf("/ds", "", {
+    definitionHeads: () =>
+      [...log].map(([partition, commits]) => ({
+        partition,
+        seq: commits.length,
+      })),
+    readPartition: (_namespace, partition, from) => {
+      const key = partition.toString();
+      reads.push(key);
+      if (compacted.has(key)) {
+        return Promise.reject(new CommitsCompactedError(0, "compacted", 1));
+      }
+      return Promise.resolve(
+        log.get(key)!.slice(from - 1).map((commit, i) => ({
+          cursor: from + i,
+          commit,
+        })),
+      );
+    },
+  }, {
+    appliedDefinitionSeqs: () => Promise.resolve(applied),
+    catchUpPartition: (_namespace, partition) => {
+      const key = partition.toString();
+      caughtUp.push(key);
+      for (const commit of log.get(key)!.slice(applied.get(key) ?? 0)) {
+        for (const op of commit.ops) {
+          if (op.kind === "put" && "inline" in op.content) {
+            files.set(op.key.toString(), {
+              owner: key,
+              bytes: new TextEncoder().encode(atob(op.content.inline)),
+            });
+          } else if (op.kind === "tombstone") files.delete(op.key.toString());
+        }
+      }
+      applied.set(key, log.get(key)!.length);
+      return Promise.resolve({ applied: 1, cursor: 0 });
+    },
+    presentFilesUnder: () =>
+      Promise.resolve([...files].map(([key, f]) => ({ key, owner: f.owner }))),
+    recordBytes: (_namespace, _partition, key) =>
+      Promise.resolve({
+        record: undefined as never,
+        bytes: files.get(key)!.bytes,
+      }),
+  });
+  return {
+    names,
+    reads,
+    caughtUp,
+    keyOf,
+    async land(id: string, op: Op | Promise<Op>) {
+      const partition = partitionOf({ kind: "definition", id });
+      const commits = log.get(partition.toString()) ?? [];
+      commits.push(
+        modelCommit(commits.length + 1, [await op], {
+          partition,
+          txnId: crypto.randomUUID(),
+        }),
+      );
+      log.set(partition.toString(), commits);
+    },
+    taken: (name: string, id: string = crypto.randomUUID()) =>
+      names.isTaken(name, partitionOf({ kind: "definition", id }), signal),
+  };
+}
+
+Deno.test("definitionNamesOf: applies only the definitions that bear on the name, and reads each new commit once", async () => {
+  const f = fixture();
+  const [wanted, other] = [crypto.randomUUID(), crypto.randomUUID()];
+  await f.land(other, save(other, "other"));
+  assertEquals(await f.taken("wanted"), false);
+  await f.land(wanted, save(wanted, "wanted"));
+  assertEquals(await f.taken("wanted"), true);
+  assertEquals(await f.taken("wanted", wanted), false, "its own name");
+  assertEquals(f.caughtUp, [f.keyOf(wanted)]);
+  assertEquals(f.reads, [f.keyOf(other), f.keyOf(wanted)]);
+});
+
+Deno.test("definitionNamesOf: a name is free again once its definition's delete is in the log", async () => {
+  const f = fixture();
+  const id = crypto.randomUUID();
+  await f.land(id, save(id, "gone"));
+  assertEquals(await f.taken("gone"), true);
+  await f.land(id, remove(id, "gone"));
+  assertEquals(await f.taken("gone"), false);
+});
+
+Deno.test("definitionNamesOf: a definition stored under its id holds the name its content declares, until its delete", async () => {
+  const f = fixture();
+  const id = crypto.randomUUID();
+  await f.land(id, save(id, "@acme/thing", id));
+  assertEquals(await f.taken("@acme/other"), false);
+  assertEquals(f.caughtUp, [], "its name is known from the log");
+  assertEquals(await f.taken("@acme/thing"), true);
+  await f.land(id, remove(id, id));
+  assertEquals(await f.taken("@acme/thing"), false);
+});
+
+Deno.test("definitionNamesOf: a definition whose commits were compacted away is applied, never taken as free", async () => {
+  const id = crypto.randomUUID();
+  const f = fixture(
+    new Set([partitionOf({ kind: "definition", id }).toString()]),
+  );
+  await f.land(id, save(id, "old"));
+  assertEquals(await f.taken("old"), true);
+});
+
+Deno.test("definitionNamesOf: claims of one name run one at a time across handles on one datastore", async () => {
+  const [a, b] = [fixture().names, fixture().names];
+  const order: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => release = resolve);
+  const first = a.exclusively("n", async () => {
+    order.push("a in");
+    await gate;
+    order.push("a out");
+  });
+  const second = b.exclusively("n", () => {
+    order.push("b in");
+    return Promise.resolve();
+  });
+  await b.exclusively("m", () => {
+    order.push("other name");
+    release();
+    return Promise.resolve();
+  });
+  await Promise.all([first, second]);
+  assertEquals(order, ["a in", "other name", "a out", "b in"]);
+});

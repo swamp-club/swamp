@@ -27,6 +27,10 @@ import {
   type HeadIdentity,
   outboxKeyOf,
 } from "../../domain/datastore_v3/commit_outbox.ts";
+import { createIntent } from "../../domain/datastore_v3/intent.ts";
+import { putOp } from "../../domain/datastore_v3/op.ts";
+import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import { WriterFencedError } from "../../domain/datastore_v3/writer_lease.ts";
 import {
   blobPut,
@@ -48,6 +52,7 @@ import {
   type RecoverCommitOutboxOptions,
   requeueRetryableRejections,
 } from "./commit_outbox_recovery.ts";
+import type { DefinitionNames } from "./definition_name_claim.ts";
 import { SqliteCommitOutbox } from "./sqlite_commit_outbox.ts";
 import { setLocalProcessForTesting } from "./process_identity.ts";
 import {
@@ -74,6 +79,7 @@ interface Fixture {
   recover(
     fence: number,
     writerAlive?: RecoverCommitOutboxOptions["writerAlive"] | "default",
+    definitionNames?: DefinitionNames,
   ): ReturnType<typeof recoverCommitOutbox>;
 }
 
@@ -99,11 +105,16 @@ async function withFixture(fn: (fixture: Fixture) => Promise<void>) {
           await store.headIdentity(commit.namespace, commit.partition),
       });
     },
-    async recover(fence, writerAlive = () => false) {
+    async recover(fence, writerAlive = () => false, definitionNames) {
       await store.raiseWriterFence(fence);
       await outbox.recordFence(fence);
       return await recoverCommitOutbox(
-        { outbox, commitStore: store, chunkStore },
+        {
+          outbox,
+          commitStore: store,
+          chunkStore,
+          ...(definitionNames === undefined ? {} : { definitionNames }),
+        },
         {
           fence,
           writer: RECOVERER,
@@ -162,6 +173,38 @@ Deno.test("recoverCommitOutbox: lands an entry whose head is unchanged once, und
     assertEquals((await commitsOf(store)).length, 1);
   });
 });
+
+for (const taken of [true, false]) {
+  Deno.test(`recoverCommitOutbox: ${taken ? "drops" : "lands"} the create of a writer that died, when its name is ${taken ? "held by another definition" : "free"}`, async () => {
+    await withFixture(async ({ store, prepare, recover }) => {
+      const id = crypto.randomUUID();
+      const partition = partitionOf({ kind: "definition", id });
+      await prepare(modelCommit(1, [
+        await putOp({
+          intent: createIntent({
+            kind: "auto-definition.save",
+            autoDefinition: { id },
+          }),
+          key: RecordKey.create("auto-definitions/test/shared.yaml"),
+          inline: btoa(`id: ${id}\nname: shared\n`),
+        }),
+      ], { partition, writer: DEAD, fence: 1, at: NOW.toISOString() }));
+      const asked: string[] = [];
+      const report = await recover(2, undefined, {
+        catchUp: () => Promise.resolve(),
+        exclusively: (_name, fn) => fn(),
+        isTaken: (name) => {
+          asked.push(name);
+          return Promise.resolve(taken);
+        },
+      });
+      assertEquals(asked, ["shared"]);
+      assertEquals(report.landed, taken ? 0 : 1);
+      assertEquals(report.drops.map((d) => d.reason), taken ? ["refused"] : []);
+      assertEquals((await commitsOf(store, partition)).length, taken ? 0 : 1);
+    });
+  });
+}
 
 Deno.test("recoverCommitOutbox: settles an entry whose commit landed before its writer died", async () => {
   await withFixture(async ({ store, outbox, prepare, recover }) => {

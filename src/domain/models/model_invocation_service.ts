@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  DefinitionNameTakenError,
+  MAX_CREATE_ATTEMPTS,
+} from "../definitions/definition_name_taken.ts";
 import { UserError } from "../errors.ts";
 import {
   type DefinitionSecrets,
@@ -1017,6 +1021,7 @@ export class ModelInvocationService {
     ) => Promise<RunModelResult | null>,
     targets?: RunTargetPolicy,
     mayCreate = false,
+    attempt = 1,
   ): Promise<ResolveResult> {
     const modelDef = await resolveModelType(
       options.modelType,
@@ -1114,9 +1119,21 @@ export class ModelInvocationService {
         tags: options.definitionTags && { ...options.definitionTags },
         globalArguments: globalArgs,
       });
-      await (definitionRepo.saveCreated
-        ? definitionRepo.saveCreated(modelDef.type, definition)
-        : definitionRepo.save(modelDef.type, definition));
+      try {
+        await (definitionRepo.saveCreated
+          ? definitionRepo.saveCreated(modelDef.type, definition)
+          : definitionRepo.save(modelDef.type, definition));
+      } catch (error) {
+        if (!(error instanceof DefinitionNameTakenError)) throw error;
+        if (attempt === MAX_CREATE_ATTEMPTS) return failureOf(error);
+        return await this.#resolveByType(
+          options,
+          recheck,
+          targets,
+          true,
+          attempt + 1,
+        );
+      }
       logger
         .info`Auto-created definition ${options.name} for type ${options.modelType}`;
     }

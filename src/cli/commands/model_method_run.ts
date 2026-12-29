@@ -618,7 +618,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               };
             },
             createAndSaveDefinition: isDirectExecution
-              ? async (type, definition) => {
+              ? async (type, definition, creates) => {
                 const autoDefRepo = new YamlDefinitionRepository(
                   repoDir,
                   undefined,
@@ -626,7 +626,9 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                   false,
                   repoContext.markDirty,
                 );
-                await autoDefRepo.save(type, definition);
+                await (creates
+                  ? autoDefRepo.saveCreated(type, definition)
+                  : autoDefRepo.save(type, definition));
                 if (createsDefinition) {
                   created = {
                     modelType: type.normalized,

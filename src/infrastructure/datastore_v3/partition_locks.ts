@@ -125,6 +125,11 @@ export function runIdLockKey(namespace: string, runId: string): string {
 
 const RUN_ID_PREFIX = "run-id\u0000";
 
+/** two creates of one name have partitions of their own, so they queue here */
+export function definitionNameLockKey(namespace: string, name: string): string {
+  return `definition-name\u0000${namespace}\u0000${name}`;
+}
+
 export function isRunIdLockKey(key: string): boolean {
   return key.startsWith(RUN_ID_PREFIX);
 }

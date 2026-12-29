@@ -89,7 +89,10 @@ import {
   NetReplayPlanner,
 } from "../../domain/datastore_v3/materialisation.ts";
 import type { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
-import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
+import {
+  DEFINITION_PARTITION_RANGE,
+  PartitionKey,
+} from "../../domain/datastore_v3/partition_key.ts";
 import {
   type CatchUpResult,
   CheckoutCopyAtRiskError,
@@ -4623,6 +4626,21 @@ export class SqliteReadModel implements ReadModel {
       if (page.length < this.#pageSize) break;
     }
     return { applied, cursor: this.#state.cursor() };
+  }
+
+  appliedDefinitionSeqs(
+    namespace: string,
+  ): Promise<ReadonlyMap<string, number>> {
+    return this.#afterPage(() =>
+      this.#state.appliedSeqsIn(namespace, DEFINITION_PARTITION_RANGE)
+    );
+  }
+
+  presentFilesUnder(
+    namespace: string,
+    dir: string,
+  ): Promise<readonly { readonly key: string; readonly owner: string }[]> {
+    return this.#afterPage(() => this.#state.presentFilesUnder(namespace, dir));
   }
 
   liveRecords(

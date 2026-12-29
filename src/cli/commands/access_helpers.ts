@@ -213,7 +213,7 @@ export function buildModelMethodRunDeps(
       };
     },
     createAndSaveDefinition: isDirectExecution
-      ? async (type, definition) => {
+      ? async (type, definition, creates) => {
         const autoDefRepo = new YamlDefinitionRepository(
           repoDir,
           undefined,
@@ -221,7 +221,9 @@ export function buildModelMethodRunDeps(
           false,
           repoContext.markDirty,
         );
-        await autoDefRepo.save(type, definition);
+        await (creates
+          ? autoDefRepo.saveCreated(type, definition)
+          : autoDefRepo.save(type, definition));
       }
       : undefined,
     getDefinitionPath: isDirectExecution

@@ -387,10 +387,7 @@ export interface ModelMethodRunDeps {
     methodName: string,
     definitionId: string,
   ) => Promise<RunLog>;
-  createAndSaveDefinition?: (
-    type: ModelType,
-    definition: Definition,
-  ) => Promise<void>;
+  createAndSaveDefinition?: DirectExecutionDeps["saveDefinition"];
   getDefinitionPath?: (type: ModelType, id: string) => string;
   autoDefinitionsDir?: string;
   /** a create of a name whose data has no definition is refused */
@@ -687,11 +684,11 @@ export async function* modelMethodRun(
                     },
                     getModelDef: deps.getModelDef,
                     saveDefinition: authorizeSave === undefined
-                      ? (type, definition) => {
+                      ? (type, definition, creates) => {
                         refuseSaveInRun(resolvedModelDef, definition.name);
-                        return save(type, definition);
+                        return save(type, definition, creates);
                       }
-                      : async (type, definition) => {
+                      : async (type, definition, creates) => {
                         const created = !lookedUp.has(definition.id);
                         if (!await authorizeSave(type, definition, created)) {
                           throw new DefinitionSaveRefused(
@@ -700,7 +697,7 @@ export async function* modelMethodRun(
                             resolvedModelDef.definedBy === "admin",
                           );
                         }
-                        await save(type, definition);
+                        await save(type, definition, creates);
                         await input.definitionSaved?.(type, definition);
                       },
                     getDefinitionPath: deps.getDefinitionPath,

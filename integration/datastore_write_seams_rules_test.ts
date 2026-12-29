@@ -342,7 +342,7 @@ function hookReferencesOutsideSignalChange(
           );
           const after = source.slice(start + match[0].length);
           if (
-            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|commitNowOrStage|typedStagingActive|requiresUnitOfWork|versionFloorSource|unitAdmitsKey|storedVersionOf|committedOrFileOnly|liveVersionsOf|forwardsToServe)\(\s*$/
+            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|commitCreated|commitNowOrStage|typedStagingActive|requiresUnitOfWork|versionFloorSource|unitAdmitsKey|storedVersionOf|committedOrFileOnly|liveVersionsOf|forwardsToServe)\(\s*$/
               .test(
                 before,
               ) &&
