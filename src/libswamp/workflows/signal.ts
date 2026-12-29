@@ -52,8 +52,9 @@ import {
   dropLostStarts,
   dropStartPayload,
   findLostStarts,
-  keepStartPayload,
+  keepClaimedStart,
   type SignalRunStarter,
+  type SignalRunStartResult,
   type SignalTriggerStartDeps,
   startHeldSignals,
   startHeldSignalsOf,
@@ -1498,17 +1499,25 @@ async function deliverToTrigger(
       return { error: unreadableRecord(`holding ${named}`) };
     }
     if (claim.kind === "contended") break;
-    await keepStartPayload(
+    const claimed = await keepClaimedStart(
       store,
       claim.start,
       input.payload as Record<string, unknown>,
     );
-    const result = await startRun({
-      workflow,
-      start: claim.start,
-      inputs: mapped.inputs,
-      ...(input.chain !== undefined ? { chain: input.chain } : {}),
-    });
+    if (claimed === "restarting") {
+      return { started: startedAnswer(workflow, claim.start) };
+    }
+    const result: SignalRunStartResult = claimed === "gone"
+      ? {
+        kind: "refused",
+        message: "this server could not confirm that it still holds the item.",
+      }
+      : await startRun({
+        workflow,
+        start: claim.start,
+        inputs: mapped.inputs,
+        ...(input.chain !== undefined ? { chain: input.chain } : {}),
+      });
     if (result.kind === "refused") {
       try {
         await endSignalStart(store, claim.start, deps.now?.() ?? new Date(), {

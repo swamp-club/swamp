@@ -32,6 +32,8 @@ import {
   endSignalStart,
   findSignalStart,
   findUnrecordedStarts,
+  isOverForGood,
+  lostRunIsOver,
   releaseUnrecordedSignalStart,
   sentBy,
   type SignalStart,
@@ -134,7 +136,7 @@ export async function releaseUnrecordedStart(
   options: { restart: boolean; mayRemove?: () => Promise<boolean> },
 ): Promise<"kept" | "freed" | "unreadable"> {
   // before the item is freed, so stopping between the two loses no signal
-  const kept = options.restart && await markSignalStartLost(store, start);
+  let kept = options.restart && await markSignalStartLost(store, start);
   const { mayRemove } = options;
   const ended = mayRemove
     ? await releaseUnrecordedSignalStart(store, start, now, {
@@ -143,6 +145,9 @@ export async function releaseUnrecordedStart(
     })
     : await endSignalStart(store, start, now, { notStarted: true });
   if (ended === "unreadable") return "unreadable";
+  // again now it is freed: the claimant may have been slow to keep it, and
+  // looks at its claim only after it has
+  kept ||= options.restart && await markSignalStartLost(store, start);
   if (kept) return "kept";
   await dropStartPayload(store, start);
   return "freed";
@@ -319,7 +324,7 @@ async function runnableNow(
  * kept once the item is claimed, so a payload always belongs to a claim that
  * was won; without it a lost run only frees its item, so the run goes ahead
  */
-export async function keepStartPayload(
+async function keepStartPayload(
   store: Pick<SignalWaitStore, "saveSignalStartPayload">,
   start: SignalStart,
   payload: Record<string, unknown>,
@@ -336,6 +341,46 @@ export async function keepStartPayload(
         error: error instanceof Error ? error.message : String(error),
       },
     );
+  }
+}
+
+/**
+ * keeps the payload, then looks whether the claim still stands: a serve that
+ * took over may have released it before there was a payload to restart from.
+ * "restarting" when that serve has the run in hand, "gone" when nobody does
+ */
+export async function keepClaimedStart(
+  store: SignalWaitStore,
+  start: SignalStart,
+  payload: Record<string, unknown>,
+): Promise<"stands" | "restarting" | "gone"> {
+  if (start.owner === undefined) return "stands";
+  await keepStartPayload(store, start, payload);
+  try {
+    const current = await currentSignalStart(store, start);
+    if (
+      current.kind === "held" &&
+      current.start.generation === start.generation
+    ) return "stands";
+    const kept = await store.findSignalStartPayload(start);
+    if (kept.kind === "found" && kept.record.lost) return "restarting";
+    // never its own claim, which counts again once a failed read passes
+    const again = await findSignalStart(
+      store,
+      start,
+      (other) =>
+        other.runId === start.runId && other.generation !== start.generation,
+    );
+    return again === undefined ? "gone" : "restarting";
+  } catch (error) {
+    logger.warn(
+      "Whether run {runId}, which a signal starts, still holds its item could not be read, so it is not started: {error}",
+      {
+        runId: start.runId,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+    return "gone";
   }
 }
 
@@ -381,48 +426,45 @@ export async function restartLostStart(
     ? { idempotencyKey, submittedBy }
     : undefined;
   const again = sent && sentBy(sent);
-  const settled = async (claimed?: SignalStart): Promise<boolean> =>
-    await findSignalStart(
-        store,
-        start,
-        (other) =>
-          other.generation !== claimed?.generation &&
-          (other.runId === start.runId ||
-            other.receiptId === start.receiptId || again?.(other) === true),
-      ) !== undefined ||
-    (sent !== undefined &&
+  // the payload is only removed on what stays true, so a serve that stalls
+  // before it removes one never takes it from a run started again meanwhile
+  const settled = async (
+    claimed?: SignalStart,
+  ): Promise<"over" | "live" | "no"> => {
+    const started = await lostRunIsOver(
+      store,
+      start,
+      (other) => other.receiptId === start.receiptId || again?.(other) === true,
+      claimed,
+    );
+    if (started === "over") return started;
+    const over = (sent !== undefined &&
       await findSignalByIdempotencyKey(
           store,
           scopedWaitKey(start),
           sent,
           now,
         ) !== undefined) ||
-    await deps.isSettled?.(start) === true;
-  if (await settled()) {
-    await store.removeSignalStartPayload(start);
-    return "dropped";
-  }
-  const drop = async (why: string): Promise<"dropped"> => {
-    logger.warn(
-      "Run {runId} of workflow {workflow}, which a signal started, was lost before it was recorded and is not started again: {reason}",
-      { runId: start.runId, workflow: start.workflowName, reason: why },
-    );
-    await store.removeSignalStartPayload(start);
-    deps.onStartDropped?.(start, why);
-    return "dropped";
+      await deps.isSettled?.(start) === true;
+    return over ? "over" : started;
   };
-  const restarts = (start.restarts ?? 0) + 1;
-  if (restarts > MAX_CONSECUTIVE_AUTO_CONTINUATIONS) {
-    return await drop("restart_limit");
+  const before = await settled();
+  if (before === "live") return "busy";
+  if (before === "over") {
+    await store.removeSignalStartPayload(start);
+    return "dropped";
   }
-  const checked = await runnableNow(deps, {
-    workflowId: start.workflowId,
-    workflowName: start.workflowName,
-    key: start.key,
-    ...(start.scope !== undefined ? { scope: start.scope } : {}),
-    payload: lost.payload,
-  });
-  if (checked.kind !== "runnable") return await drop(checked.kind);
+  const restarts = (start.restarts ?? 0) + 1;
+  const checked: RunnableNow | { readonly kind: "restart_limit" } =
+    restarts > MAX_CONSECUTIVE_AUTO_CONTINUATIONS
+      ? { kind: "restart_limit" }
+      : await runnableNow(deps, {
+        workflowId: start.workflowId,
+        workflowName: start.workflowName,
+        key: start.key,
+        ...(start.scope !== undefined ? { scope: start.scope } : {}),
+        payload: lost.payload,
+      });
   const claim = await claimSignalStart(store, {
     workflowId: start.workflowId,
     workflowName: start.workflowName,
@@ -442,19 +484,36 @@ export async function restartLostStart(
   if (claim.kind !== "acquired") return "left";
   // asked again now the item is held: another serve can have started the run
   // and seen it end since the first look
-  let over = true;
+  let after: "over" | "live" | "no" = "over";
   try {
-    over = await settled(claim.start);
+    after = await settled(claim.start);
   } finally {
-    if (over) {
+    if (after !== "no") {
       await endSignalStart(store, claim.start, now, { notStarted: true });
     }
   }
-  if (over) {
+  if (after === "live") return "busy";
+  if (after === "over") {
     await store.removeSignalStartPayload(start);
     return "dropped";
   }
-  await keepStartPayload(store, claim.start, lost.payload);
+  // given up on under its own claim, so no other serve starts it meanwhile
+  const drop = async (why: string): Promise<"dropped" | "busy"> => {
+    await endSignalStart(store, claim.start, now, {
+      notStarted: true,
+      givenUp: true,
+    });
+    if (!await isOverForGood(store, claim.start)) return "busy";
+    logger.warn(
+      "Run {runId} of workflow {workflow}, which a signal started, was lost before it was recorded and is not started again: {reason}",
+      { runId: start.runId, workflow: start.workflowName, reason: why },
+    );
+    deps.onStartDropped?.(start, why);
+    await store.removeSignalStartPayload(start);
+    return "dropped";
+  };
+  if (checked.kind !== "runnable") return await drop(checked.kind);
+  // the payload stays as it is, marked lost, until the run is saved
   const result = await deps.startRun({
     workflow: checked.workflow,
     start: claim.start,
@@ -462,13 +521,10 @@ export async function restartLostStart(
     ...(start.chain !== undefined ? { chain: start.chain } : {}),
   });
   if (result.kind === "refused") {
-    try {
-      // no run was launched, so this try does not count towards the limit
-      await store.saveSignalStartPayload(lost);
-    } finally {
-      await endSignalStart(store, claim.start, now, { notStarted: true });
-    }
-    return result.denied ? await drop("start_denied") : "left";
+    if (result.denied) return await drop("start_denied");
+    // no run was launched, so this try does not count towards the limit
+    await endSignalStart(store, claim.start, now, { notStarted: true });
+    return "left";
   }
   logger.info(
     "Started run {runId} of workflow {workflow} again: a signal started it, and it was lost before it was recorded",
@@ -540,7 +596,16 @@ async function startFromHold(
   }, now);
   // another release of this hold, or another signal's run, holds the item
   if (claim.kind !== "acquired") return "left";
-  await keepStartPayload(store, claim.start, hold.payload);
+  const claimed = await keepClaimedStart(store, claim.start, hold.payload);
+  if (claimed === "gone") {
+    await endSignalStart(store, claim.start, now, { notStarted: true });
+    await dropStartPayload(store, claim.start);
+    return "left";
+  }
+  if (claimed === "restarting") {
+    await lapse(store, hold, now);
+    return "started";
+  }
   const result = await deps.startRun({
     workflow,
     start: claim.start,

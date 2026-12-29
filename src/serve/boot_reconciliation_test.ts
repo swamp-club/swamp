@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { configure, type LogRecord, reset } from "@logtape/logtape";
+import { entryRunRecorded, PendingRunEntries } from "./pending_run_entries.ts";
 import {
   assert,
   assertEquals,
@@ -2936,6 +2938,30 @@ Deno.test("webhookReplayTargets: follows routes a reload added after boot", asyn
 
 const LIVE_PEER: PendingRunOwner = { instanceId: "peer-live", pid: 101 };
 const GONE_PEER: PendingRunOwner = { instanceId: "peer-gone", pid: 102 };
+async function captureWarnings<T>(
+  work: () => Promise<T>,
+): Promise<{ result: T; warnings: string[] }> {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [{
+      category: ["serve"],
+      lowestLevel: "warning",
+      sinks: ["capture"],
+    }],
+    reset: true,
+  });
+  try {
+    const result = await work();
+    return {
+      result,
+      warnings: records.map(({ properties }) => JSON.stringify(properties)),
+    };
+  } finally {
+    await reset();
+  }
+}
+
 const SELF: PendingRunOwner = { instanceId: "self", pid: 103 };
 const peerAlive = (owner: PendingRunOwner) =>
   Promise.resolve(owner.instanceId === LIVE_PEER.instanceId);
@@ -3785,4 +3811,237 @@ Deno.test("reconcileRemoteInterruptedRuns: a suspended run with cut-off work is 
 
     assertEquals(interrupted, listed ? [runId] : []);
   }
+});
+
+function judged(
+  entries: PendingRunEntry[],
+  recorded: (id: string) => Promise<boolean>,
+  extra: Partial<ReplayPendingRunsDeps> = {},
+) {
+  const h = createReplayHarness(entries);
+  const forgotten: string[] = [];
+  const pendingRuns = new PendingRunEntries({
+    runTracker: {
+      enqueuePendingRun: () => {},
+      deletePendingRun: (id) => {
+        forgotten.push(id);
+        const at = entries.findIndex((entry) => entry.id === id);
+        if (at >= 0) entries.splice(at, 1);
+      },
+    },
+  });
+  const deps: ReplayPendingRunsDeps = {
+    ...h.deps,
+    claimAs: SELF,
+    pendingRuns,
+    replayedRuns: new Set(),
+    isRecorded: (entry) => recorded(entry.id),
+    ...extra,
+  };
+  return { ...h, deps, forgotten, pendingRuns };
+}
+
+const queued = (id: string, owner?: PendingRunOwner): PendingRunEntry => ({
+  id,
+  source: "webhook",
+  workflowIdOrName: "deploy",
+  route: "/hooks/deploy",
+  createdAt: "2026-01-01T00:00:00.000Z",
+  ...(owner ? { owner } : {}),
+});
+
+Deno.test("replayPendingRuns: an entry whose run is recorded is dropped once that record is saved, and one with none is started", async () => {
+  const order: string[] = [];
+  const h = judged(
+    [queued("recorded"), queued("missing")],
+    (id) => Promise.resolve(id === "recorded"),
+    {
+      confirmSaved: () => {
+        order.push("confirmed");
+        return Promise.resolve();
+      },
+    },
+  );
+  assertEquals(await replayPendingRuns(h.deps), 1);
+  assertEquals(h.webhookReplays.map((r) => r.pendingRunId), ["missing"]);
+  assertEquals(h.forgotten, ["recorded"]);
+  assertEquals(order, ["confirmed"]);
+});
+
+Deno.test("replayPendingRuns: an entry whose recorded run is not saved yet is kept", async () => {
+  const h = judged([queued("a")], () => Promise.resolve(true), {
+    confirmSaved: () => Promise.reject(new Error("bucket down")),
+  });
+  assertEquals(await replayPendingRuns(h.deps), 0);
+  assertEquals(h.forgotten, []);
+});
+
+Deno.test("replayPendingRuns: an entry whose record cannot be read is kept with a warning, then continued or started once", async () => {
+  for (const recorded of [true, false]) {
+    let readable = false;
+    const h = judged(
+      [queued("a", { instanceId: "gone", pid: 9, host: "h" })],
+      () =>
+        readable
+          ? Promise.resolve(recorded)
+          : Promise.reject(new Error("record unreadable")),
+      { ownerAlive: () => Promise.resolve(false), sweep: true },
+    );
+    for (let pass = 0; pass < 2; pass++) {
+      const { result, warnings } = await captureWarnings(() =>
+        replayPendingRuns(h.deps)
+      );
+      assertEquals(result, 0);
+      assertEquals(
+        warnings.filter((line) =>
+          line.includes('"id":"a"') && line.includes("record unreadable")
+        ).length,
+        1,
+      );
+    }
+    assertEquals([h.forgotten, h.webhookReplays], [[], []]);
+    readable = true;
+    await replayPendingRuns(h.deps);
+    // as the queue does with an entry a replay gives it
+    if (!recorded) h.pendingRuns.held.add("a");
+    await replayPendingRuns(h.deps);
+    assertEquals(h.webhookReplays.length, recorded ? 0 : 1);
+    assertEquals(h.forgotten, recorded ? ["a"] : []);
+  }
+});
+
+Deno.test("replayPendingRuns: this process's own entry is started again only when nothing here holds it", async () => {
+  const h = judged([queued("a", SELF)], () => Promise.resolve(false), {
+    sweep: true,
+  });
+  h.pendingRuns.held.add("a");
+  assertEquals(await replayPendingRuns(h.deps), 0);
+  h.pendingRuns.held.delete("a");
+  assertEquals(await replayPendingRuns({ ...h.deps, readRemote: false }), 0);
+  assertEquals(await replayPendingRuns(h.deps), 1);
+  assertEquals(h.webhookReplays.length, 1);
+});
+
+Deno.test("replayPendingRuns: an entry forgotten here whose delete failed is deleted again, never started", async () => {
+  const deletes: string[] = [];
+  let down = true;
+  const entry = queued("a", SELF);
+  const store = {
+    list: (prefix: string) =>
+      Promise.resolve(prefix === "pending-runs/" ? ["pending-runs/a"] : []),
+    get: () => Promise.resolve(new TextEncoder().encode(JSON.stringify(entry))),
+    put: () => Promise.resolve(),
+    delete: (key: string) => {
+      deletes.push(key);
+      return down ? Promise.reject(new Error("down")) : Promise.resolve();
+    },
+  };
+  const pendingRuns = new PendingRunEntries({ controlPlaneStore: store });
+  const h = judged([], () => Promise.resolve(false), {
+    controlPlaneStore: store as unknown as ControlPlaneStore,
+    pendingRuns,
+    sweep: true,
+    configuredWebhookWorkflows: new Set(["deploy"]),
+    configuredWebhookRoutes: new Set(["/hooks/deploy"]),
+  });
+  await pendingRuns.forget("a");
+  down = false;
+  assertEquals(await replayPendingRuns(h.deps), 0);
+  assertEquals(h.webhookReplays, []);
+  assertEquals(deletes, ["pending-runs/a", "pending-runs/a"]);
+  assertEquals(pendingRuns.isOwed("a"), false);
+});
+
+Deno.test("replayPendingRuns: two overlapping passes over one gone peer's remote entry start it once", async () => {
+  const entry = queued("a", { instanceId: "gone", pid: 9, host: "h" });
+  const pass = (
+    shared: ReturnType<typeof judged>,
+    store: ReturnType<typeof createInMemoryControlPlaneStore>,
+    sweep: boolean,
+  ) =>
+    replayPendingRuns({
+      ...shared.deps,
+      controlPlaneStore: store as unknown as ControlPlaneStore,
+      ownerAlive: () => Promise.resolve(false),
+      configuredWebhookWorkflows: new Set(["deploy"]),
+      configuredWebhookRoutes: new Set(["/hooks/deploy"]),
+      sweep,
+    });
+  // the second begins at each point the first waits on the store
+  for (let at = 0; at < 8; at++) {
+    const store = createInMemoryControlPlaneStore({ "pending-runs/a": entry });
+    const h = judged([], () => Promise.resolve(false));
+    // queues whatever it is offered, so only the passes keep a second out
+    h.deps.webhookService = {
+      enqueueForReplay: (replay: ReplayedWebhook) => {
+        h.pendingRuns.held.add(replay.pendingRunId);
+        h.webhookReplays.push(replay);
+        return true;
+      },
+    } as unknown as ReplayPendingRunsDeps["webhookService"];
+    let calls = 0;
+    let second: Promise<number> | undefined;
+    const beside =
+      <A extends unknown[], R>(fn: (...args: A) => Promise<R>) =>
+      async (...args: A): Promise<R> => {
+        if (calls++ === at) second ??= pass(h, store, true);
+        const result = await fn(...args);
+        await Promise.resolve();
+        return result;
+      };
+    store.get = beside(store.get);
+    store.put = beside(store.put);
+    store.putIfAbsent = beside(store.putIfAbsent!);
+    store.list = beside(store.list);
+    const first = await pass(h, store, false);
+    second ??= pass(h, store, true);
+    assertEquals(first + await second, 1, `second pass at call ${at}`);
+    assertEquals(h.webhookReplays.length, 1);
+  }
+});
+
+Deno.test("replayPendingRuns: a record committed after an earlier entry's confirmation gets one of its own before its entry goes", async () => {
+  let committed = 1;
+  let covered = 0;
+  const coveredWhenForgotten: Record<string, boolean> = {};
+  const commit: Record<string, number> = { a: 1, b: 2 };
+  const h = judged(
+    [queued("a"), queued("b", SELF)],
+    () => Promise.resolve(true),
+    {
+      confirmSaved: () => {
+        covered = committed;
+        // the second entry's run records itself while the first is confirmed
+        committed = 2;
+        return Promise.resolve();
+      },
+    },
+  );
+  const forget = h.pendingRuns.forget.bind(h.pendingRuns);
+  h.pendingRuns.forget = (id, key) => {
+    coveredWhenForgotten[id] = covered >= commit[id];
+    return forget(id, key);
+  };
+  assertEquals(await replayPendingRuns(h.deps), 0);
+  assertEquals(coveredWhenForgotten, { a: true, b: true });
+});
+
+Deno.test("replayPendingRuns: an entry whose run has a record no commit holds is kept and not started, then dropped once it is committed", async () => {
+  let committed = false;
+  const h = judged(
+    [queued("a")],
+    () => Promise.resolve(false),
+    {
+      isRecorded: entryRunRecorded(
+        () => Promise.resolve({ workflowId: crypto.randomUUID() }),
+        { isRunCommitted: () => Promise.resolve(committed) },
+      ),
+    },
+  );
+  assertEquals(await replayPendingRuns(h.deps), 0);
+  assertEquals(h.forgotten, []);
+  committed = true;
+  assertEquals(await replayPendingRuns(h.deps), 0);
+  assertEquals(h.forgotten, ["a"]);
+  assertEquals(h.webhookReplays, []);
 });

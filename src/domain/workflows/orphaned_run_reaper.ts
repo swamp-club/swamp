@@ -445,7 +445,7 @@ export interface RunRecordStore {
 
 /** thisWorkflowOnly reads the row's own workflow, never every run directory */
 export type RunRecordLookup = (
-  row: ActiveRun,
+  row: Pick<ActiveRun, "id" | "workflowName">,
   options?: { thisWorkflowOnly?: boolean },
 ) => Promise<RunRecord | null>;
 

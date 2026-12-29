@@ -1995,9 +1995,27 @@ a high `active` with slow progress means the runs themselves are waiting. The
 state is per route, so the per-token health view filters it with its webhook.
 The admin serve config reports the limit as `maxConcurrentWebhookRuns`.
 
-A verified request becomes a pending run before it executes, so a crash between
-receipt and completion is replayed at next boot (`src/serve/webhook.ts`). The
-delivery's receipt id is the pending-run id and the run id: every queued
+A verified request becomes a pending run before it is answered, so a crash after
+the answer never loses it (`src/serve/webhook.ts`; swamp-club#6532). What the
+sender sees:
+
+- **The entry is written:** 200 `queued`. The run starts after that. With a
+  remote control plane the answer waits for this one write to the bucket, never
+  for a publish.
+- **The entry cannot be written:** 503 with `Retry-After`. Nothing is queued,
+  the delivery claim is released, and `webhook_rejected` gives the reason.
+- **The write takes longer than 5 s** (`PENDING_RUN_WRITE_TIMEOUT_MS`): the same
+  503, since common senders stop waiting after 10 s. The write may still land,
+  so serve deletes the entry once it settles, and shutdown waits for that within
+  the same limit. If serve dies before it is deleted, the next serve runs it, and
+  so does the sender's retry: this delivery can run twice.
+- **A drain, a lost lead or a full queue arises during the write:** 503, and the
+  entry is taken back.
+
+So while the bucket is away webhooks are refused, not accepted on trust: a
+sender that does not retry loses its delivery, and sees the error.
+
+The delivery's receipt id is the pending-run id and the run id: every queued
 response, including an extension `respond` that also enqueues, carries it in
 an `X-Swamp-Run-Id` header, and a replay starts the run under the same id. The
 id is a correlation id, not proof a run exists: a refused run creates no
@@ -2044,7 +2062,7 @@ as its instance id. The coordination records:
 | ------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `heartbeats/<instanceId>`                   | `InstanceHeartbeatService` every 30 s; deleted on clean stop, or replaced by a stopped record (`stoppedAt`) when the stop could not push its interrupted runs | Reconciliation (stale after 90 s, or at once when stopped), `run.attach`, run cancel and `run.doctor`, continuation claims, signal starts with no run record, `/api/v1/cluster/instances` (`stopped`) |
 | `active-runs/<instanceId>/<runId>`          | `writeActiveRun` on run start, deleted on finish                | `run.attach` from another instance; swept when the owner is declared dead |
-| `pending-runs/<id>`                         | Cron and webhook triggers, dual-written with the SQLite tracker | `replayPendingRuns` at boot                                                |
+| `pending-runs/<id>`                         | Cron and webhook triggers, dual-written with the SQLite tracker | `replayPendingRuns` at boot and on the sweep; removed once the run is saved |
 | `fire-records/<workflowId>/<time>`          | `putIfAbsent` by whichever instance wins the cron fire          | Reaper (4 h TTL)                                                           |
 | `claims/reconcile-instance/<instanceId>`    | `putIfAbsent` by the instance that will reap a dead peer        | `cleanupExpiredClaims` (5 min TTL)                                         |
 | `waits/<waitId>`                            | The executor, when a `wait_for_signal` step starts waiting      | `workflow signal`, `workflow waits`; removed when the run ends            |
@@ -2055,7 +2073,7 @@ as its instance id. The coordination records:
 | `signal-starts/<workflowId>/<key>/[s-<hash>/]<generation>` | `putIfAbsent` by a signal that starts a run; an end by whoever releases the item | The next signal for the item, and the sweep, which removes an item's records 7 days after it ended; removed with the workflow |
 | `signal-open/<workflowId>/<key>/[s-<hash>/]<generation>` | The serve that claimed the item, and the sweep where one is missing | The count behind the limit on open items; removed when the item ends, or with the workflow |
 | `signal-start-floors/<workflowId>/<floor>` | The sweep, before it removes an item's records | A signal for an item with no records, which starts above the highest; the newest few are kept, and all go with the workflow |
-| `signal-start-payloads/<workflowId>/<runId>` | The serve that claimed the item, right after the claim | The sweep that starts a lost run again; removed once the run is recorded, or with the workflow |
+| `signal-start-payloads/<workflowId>/<runId>` | The serve that claimed the item, right after the claim | The sweep that starts a lost run again; removed once the run is saved, or with the workflow |
 | `token-secrets/*`                           | `ControlPlaneVaultProvider`; `encryption-key` is the co-located key, or a marker with `token-secrets` set | Token auth on every instance                                               |
 
 **Boot.** Before accepting traffic an instance
@@ -2574,6 +2592,51 @@ calls are bounded, and shutdown waits for a pass in flight only within its
 deadline. Two processes on one v3 datastore cannot overlap as one serve,
 since both would need the writer lease; on v3 a restart without downtime is a
 team rolled one node at a time.
+
+**What started a run is kept until the run is saved** (swamp-club#6532): a
+queued webhook or cron entry, and a signal's payload. An entry is an object of
+its own in the control plane, so deleting it counts at once, while a run's
+record on S3 or GCS counts only under a published head. Deleting first left a
+crash in between with neither. Saved means that a published head covers the
+record, or that it is committed where nothing replicates. A commit that failed
+or was refused never counts, even when the run goes on without it.
+`WorkflowRunCheckpointer` reports it once and `executeWorkflowWithLocks` passes
+it on as `onAccepted`. A run that is refused, is cancelled by a user or fails
+before it has a record is over, and its entry goes too, or every start would
+fail it again. One that shutdown, a lost lease or an unreachable datastore
+stopped keeps its entry.
+
+- **An entry's id is its run's id,** for cron runs too, and such a run is never
+  started under another id (`runIdRequired`).
+- **Replay looks for the run first.** Recorded: the entry is dropped, once that
+  record is saved (each record is confirmed after it is read), and recovery
+  continues the run. Missing: the run starts under
+  the entry's id. Starting it repeats nothing, since a run a takeover does not
+  find never started a step (see "A workflow run serve executes publishes as it
+  goes" in `design/enablers/datastore-litestream.md`). Unreadable: the entry is
+  kept, a warning names it and the error, and the next pass tries again. So is
+  one whose run has a record that no commit holds (`assertRunCommitted`): a
+  restart removes that file, and the run then starts. A run
+  whose commits failed while its steps went on is missing too, so if serve then
+  dies its steps are done again rather than lost.
+- **One set of held ids per process** (`PendingRunEntries`), shared by the
+  webhook service, every scheduler a reload builds, and the replay. A held entry
+  is queued, in flight or being withdrawn, and no replay starts it. Passes of the
+  replay can overlap, so each claims an entry in the process (`judge`) from its
+  first check until it is queued. About once a
+  minute the sweep also judges this process's own entries that nothing holds.
+- **Where a missing record proves nothing,** on a datastore an extension syncs,
+  an entry is still deleted before its run: replaying one there could do its work
+  twice.
+
+**Mixed versions can run work twice.** An older serve does not look for the run
+before it replays an entry. If a newer serve dies between saving a run and
+deleting its entry, and an older one takes over, the older one finds the id
+taken and starts the work again under a new id, beside the run recovery
+continues. The window is one deletion. The other way round, an entry an older
+serve left is run once by the newer one. But an older serve deletes an entry
+before its run is saved, so until every serve is updated, one still on the old
+version can lose work as before. Update every serve that shares a datastore.
 
 **Rolling a team.** On a v3 team the writer lease is still released only at
 the end of the leader's teardown, after the drain: parking runs, saving

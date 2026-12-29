@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { collect } from "../libswamp/testing.ts";
 import { createLibSwampContext } from "../libswamp/context.ts";
 import {
@@ -25,9 +26,10 @@ import {
   type WorkflowSignalDeps,
   type WorkflowSignalEvent,
 } from "../libswamp/workflows/signal.ts";
-import type {
-  SignalRunStart,
-  SignalRunStarter,
+import {
+  releaseUnrecordedStart,
+  type SignalRunStart,
+  type SignalRunStarter,
 } from "../libswamp/workflows/signal_trigger_start.ts";
 import { Workflow } from "../domain/workflows/workflow.ts";
 import { Job } from "../domain/workflows/job.ts";
@@ -49,6 +51,7 @@ import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.
 import type { ConnectionContext } from "./handlers/shared.ts";
 import { SERVE_INSTANCE_CAPABILITIES } from "./instance_heartbeat.ts";
 import {
+  createSignalRunStarter,
   newSignalStartSweepState,
   SIGNAL_START_ABSENT_GRACE_MS,
   SIGNAL_START_REMOVAL_CAPABILITY,
@@ -896,4 +899,151 @@ Deno.test("signalRunRecorded: a repository that knows of commits decides, and on
   assertEquals(await answers(() => Promise.resolve(true)), true);
   assertEquals(await answers(() => Promise.reject(new Error("x"))), false);
   assertEquals(await answers(undefined), true);
+});
+
+Deno.test("sweepSignalStarts: an ended run frees its item, and a recorded one its payload, only once the record is saved", async () => {
+  for (const status of ["succeeded", "running"]) {
+    const f = sharedFixture();
+    assertEquals((await signal(f, "one", { owner: THERE })).kind, "started");
+    const { start } = f.started[0];
+    f.runStatus.set(start.runId, status);
+    let down = true;
+    Object.assign(f.ctx, {
+      confirmReplicated: () =>
+        down ? Promise.reject(new Error("bucket down")) : Promise.resolve(),
+    });
+    const kept = async () =>
+      (await f.waits.findSignalStartPayload(start)).kind === "found";
+    await sweepWith(f, SOON, thereGone);
+    assertEquals(await kept(), true);
+    assertEquals((await currentSignalStart(f.waits, item(f))).kind, "held");
+    down = false;
+    await sweepWith(f, SOON, thereGone);
+    assertEquals(await kept(), false);
+    assertEquals(
+      (await currentSignalStart(f.waits, item(f))).kind,
+      status === "succeeded" ? "free" : "held",
+    );
+    assertEquals(f.started.length, 1);
+  }
+});
+
+Deno.test("sweepSignalStarts: a lost run whose record cannot be read keeps its payload, then is started once it can be", async () => {
+  const f = sharedFixture();
+  assertEquals((await signal(f, "one", { owner: THERE })).kind, "started");
+  const { start } = f.started[0];
+  const repo = f.ctx.repoContext.workflowRunRepo as unknown as {
+    findById: (workflowId: string, runId: string) => Promise<unknown>;
+  };
+  const read = repo.findById;
+  repo.findById = () => Promise.reject(new Error("record unreadable"));
+  for (let pass = 0; pass < 2; pass++) await sweepWith(f, SOON, thereGone);
+  assertEquals(f.started.length, 1);
+  assertEquals((await f.waits.findSignalStartPayload(start)).kind, "found");
+  repo.findById = read;
+  for (let pass = 0; pass < 2; pass++) await sweepWith(f, SOON, thereGone);
+  assertEquals(f.started.map((s) => s.start.runId), [start.runId, start.runId]);
+});
+
+Deno.test("sweepSignalStarts: an absent run another serve released as lost meanwhile, and started again, keeps its payload", async () => {
+  const f = sharedFixture();
+  assertEquals((await signal(f, "one", { owner: THERE })).kind, "started");
+  const { start } = f.started[0];
+  const create = f.waits.createSignalStartRecord.bind(f.waits);
+  const past = new Date(SENT.getTime() + SIGNAL_START_ABSENT_GRACE_MS + 1);
+  let stalls = true;
+  f.waits.createSignalStartRecord = async (record) => {
+    if (stalls) {
+      stalls = false;
+      // this serve is about to end it as over: another ends it as lost first
+      assertEquals(await markSignalStartLost(f.waits, start), true);
+      await endSignalStart(f.waits, start, past, { notStarted: true });
+      await claimSignalStart(f.waits, {
+        ...start,
+        owner: { instanceId: "third", pid: 3 },
+        restarts: 1,
+      }, past);
+    }
+    return await create(record);
+  };
+  await sweepWith(f, past, { ownerAlive: () => Promise.resolve(true) });
+  const kept = await f.waits.findSignalStartPayload(start);
+  assert(kept.kind === "found" && kept.record.lost);
+});
+
+/** the run repository answers that the record is, or is not, committed */
+function commits(f: Fixture, committed: () => boolean): void {
+  Object.assign(f.ctx.repoContext.workflowRunRepo, {
+    isRunCommitted: () => Promise.resolve(committed()),
+  });
+}
+
+Deno.test("sweepSignalStarts: a record whose commit failed frees no item and removes no payload until it is committed", async () => {
+  for (const status of ["succeeded", "running"]) {
+    const f = sharedFixture();
+    let committed = false;
+    commits(f, () => committed);
+    assertEquals((await signal(f, "one", { owner: HERE })).kind, "started");
+    const { start } = f.started[0];
+    f.runStatus.set(start.runId, status);
+    const kept = async () =>
+      (await f.waits.findSignalStartPayload(start)).kind === "found";
+    await sweepWith(f, SOON, thereGone);
+    assertEquals(await kept(), true);
+    assertEquals((await currentSignalStart(f.waits, item(f))).kind, "held");
+    committed = true;
+    await sweepWith(f, SOON, thereGone);
+    assertEquals(await kept(), false);
+    assertEquals(
+      (await currentSignalStart(f.waits, item(f))).kind,
+      status === "succeeded" ? "free" : "held",
+    );
+    assertEquals(f.started.length, 1);
+  }
+});
+
+Deno.test("sweepSignalStarts: a lost run's payload outlives a record whose commit failed, and starts the run once that file is gone", async () => {
+  const f = sharedFixture();
+  commits(f, () => false);
+  assertEquals((await signal(f, "one", { owner: THERE })).kind, "started");
+  const { start } = f.started[0];
+  await releaseUnrecordedStart(f.waits, start, SOON, { restart: true });
+  f.runStatus.set(start.runId, "failed");
+  await sweepWith(f, SOON, thereGone);
+  assertEquals((await f.waits.findSignalStartPayload(start)).kind, "found");
+  assertEquals(f.started.length, 1);
+  f.runStatus.clear();
+  await sweepWith(f, SOON, thereGone);
+  assertEquals(f.started.map((s) => s.start.runId), [start.runId, start.runId]);
+});
+
+Deno.test("createSignalRunStarter: a run that ends with its record uncommitted keeps its item and payload", async () => {
+  for (const committed of [false, true]) {
+    const f = sharedFixture();
+    commits(f, () => committed);
+    Object.assign(f.ctx, { repoDir: "/none", authConfig: { mode: "none" } });
+    const ended = Promise.withResolvers<void>();
+    f.startRun = createSignalRunStarter(
+      f.ctx,
+      { principal: undefined, sourceIp: "test" },
+      (_dir, _repo, _config, input) => {
+        f.runStatus.set(input.runId!, "failed");
+        ended.resolve();
+        return Promise.resolve();
+      },
+    );
+    assertEquals((await signal(f, "one", { owner: HERE })).kind, "started");
+    await ended.promise;
+    if (committed) {
+      await waitFor(
+        () => f.waits.signalStartPayloads.size === 0,
+        "the payload's removal",
+      );
+    } else await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(
+      (await currentSignalStart(f.waits, item(f))).kind,
+      committed ? "free" : "held",
+    );
+    assertEquals(f.waits.signalStartPayloads.size, committed ? 0 : 1);
+  }
 });

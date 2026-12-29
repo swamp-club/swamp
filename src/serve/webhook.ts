@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { PendingRunEntries } from "./pending_run_entries.ts";
 import {
   abortCancelled,
   type CancelIntentRecorder,
@@ -615,6 +616,14 @@ export interface WebhookServiceDeps {
   instanceId?: string;
   controlPlaneStore?:
     import("../domain/datastore/control_plane_store.ts").ControlPlaneStore;
+  /** shared with the scheduler and the replay; absent, the service has its own */
+  pendingRuns?: PendingRunEntries;
+  /**
+   * true where a missing run record shows that the run never started: an entry
+   * is then kept until its run is saved. Elsewhere it is deleted before the
+   * run, which a replay could otherwise do twice
+   */
+  keepsUntilSaved?: boolean;
   initiatedBy?: string;
   defaultVault?: string;
   runWriteFence?: RunWriteFence;
@@ -658,7 +667,10 @@ import type { LeaderLink } from "./leader_link.ts";
 import { TEAM_PEER_HEADER } from "./peer_auth.ts";
 import { withDeadline } from "../infrastructure/persistence/datastore_format_marker_reader.ts";
 import { NOT_READY_RETRY_AFTER_SECONDS } from "./serve_admission.ts";
-import type { PendingRunOwner } from "../infrastructure/persistence/run_tracker_store.ts";
+import type {
+  PendingRunEntry,
+  PendingRunOwner,
+} from "../infrastructure/persistence/run_tracker_store.ts";
 import {
   claimWebhookDelivery,
   findWebhookDelivery,
@@ -674,8 +686,6 @@ interface QueuedWebhookRun {
   receiptId?: string;
   receiptTrace?: TraceCarrier;
   pendingRunId?: string;
-  /** true once the control plane holds it */
-  putPromise?: Promise<boolean>;
   workflowIdOrName: string;
   route: string;
   payload: WebhookPayload;
@@ -796,8 +806,10 @@ export class WebhookService {
   private heldForLeader = 0;
   private heldBytesForLeader = 0;
   private endpoints: WebhookEndpoint[];
+  private readonly pendingRuns: PendingRunEntries;
 
   constructor(private readonly deps: WebhookServiceDeps) {
+    this.pendingRuns = deps.pendingRuns ?? new PendingRunEntries(deps);
     this.endpoints = [...deps.endpoints];
     this.maxConcurrentRuns = Math.max(1, deps.maxConcurrentRuns ?? 1);
     this.now = deps.now ?? Date.now;
@@ -1156,52 +1168,68 @@ export class WebhookService {
       );
     }
 
-    // no await without reject-repeats: nothing can change between the checks above and the enqueue
     const claim = endpoint.rejectRepeats === true
       ? await this.claimDelivery(endpoint, body, receiptId, sourceIp)
       : {};
     if (claim instanceof Response) return claim;
-    // a drain, lost lead or full queue can arise while the claim is awaited, and
-    // a run queued then would be acknowledged and never run, or overfill the queue
-    if (claim.key !== undefined) {
-      const reason = this.shuttingDown() || this.deps.acceptsRuns?.() === false
-        ? "Server not taking runs"
-        : this.runQueue.length >= MAX_QUEUE_DEPTH
-        ? "Queue full"
-        : undefined;
-      if (reason !== undefined) {
-        await this.releaseClaim(endpoint, claim.key);
-        this.emit({
-          kind: "webhook_rejected",
+    // a drain, lost lead or full queue can arise while the claim or the entry's
+    // write is awaited, and a run queued then would be acknowledged and never
+    // run, or overfill the queue
+    let refusal = claim.key !== undefined ? this.refusesNow() : undefined;
+    if (refusal === undefined) {
+      try {
+        const written = this.writeEntry({
+          id: receiptId,
+          receiptTrace: receipt.carrier,
+          source: "webhook",
+          workflowIdOrName: endpoint.workflowIdOrName,
+          payload: serializedPayload,
           route: endpoint.route,
-          workflowName: endpoint.workflowIdOrName,
-          reason,
-          sourceIp,
+          traceparent,
+          tracestate,
+          createdAt: new Date(this.now()).toISOString(),
+          ...(this.deps.pendingRunOwner
+            ? { owner: this.deps.pendingRunOwner }
+            : {}),
         });
-        return Response.json(
-          { error: "Server is not taking runs now, try again shortly" },
-          {
-            status: 503,
-            headers: { "retry-after": String(NOT_READY_RETRY_AFTER_SECONDS) },
-          },
-        );
+        // with nothing to await, nothing changed since the checks above
+        if (written !== undefined) refusal = await written;
+      } catch (error) {
+        logger
+          .warn`Refused a webhook delivery on ${endpoint.route}: its queue entry ${receiptId} could not be saved: ${error}`;
+        refusal = "Entry not saved";
       }
     }
-    try {
-      this.enqueueRun(
-        endpoint,
-        receiptId,
-        receipt,
-        serializedPayload,
-        webhookPayload,
-        traceparent,
-        tracestate,
-        sourceIp,
-      );
-    } catch (error) {
+    if (refusal !== undefined) {
       if (claim.key !== undefined) await this.releaseClaim(endpoint, claim.key);
-      throw error;
+      this.emit({
+        kind: "webhook_rejected",
+        route: endpoint.route,
+        workflowName: endpoint.workflowIdOrName,
+        reason: refusal,
+        sourceIp,
+      });
+      return Response.json(
+        {
+          error: refusal === "Entry not saved"
+            ? "The delivery could not be saved, try again shortly"
+            : "Server is not taking runs now, try again shortly",
+        },
+        {
+          status: 503,
+          headers: { "retry-after": String(NOT_READY_RETRY_AFTER_SECONDS) },
+        },
+      );
     }
+    this.enqueueRun(
+      endpoint,
+      receiptId,
+      receipt,
+      webhookPayload,
+      traceparent,
+      tracestate,
+      sourceIp,
+    );
 
     this.emit({
       kind: "webhook_queued",
@@ -1332,52 +1360,38 @@ export class WebhookService {
     );
   }
 
+  private refusesNow(): string | undefined {
+    if (this.shuttingDown() || this.deps.acceptsRuns?.() === false) {
+      return "Server not taking runs";
+    }
+    return this.runQueue.length >= MAX_QUEUE_DEPTH ? "Queue full" : undefined;
+  }
+
+  /**
+   * undefined when it is written at once, with no control plane to wait for;
+   * otherwise the reason to refuse the delivery that arose meanwhile, if any
+   */
+  private writeEntry(
+    entry: PendingRunEntry,
+  ): Promise<string | undefined> | undefined {
+    if (!this.deps.runTracker) return undefined;
+    if (this.deps.controlPlaneStore) {
+      return this.pendingRuns.write(entry, () => this.refusesNow());
+    }
+    this.deps.runTracker.enqueuePendingRun(entry);
+    this.pendingRuns.held.add(entry.id);
+    return undefined;
+  }
+
   private enqueueRun(
     endpoint: WebhookEndpoint,
     receiptId: string,
     receipt: ExecutionObservation,
-    serializedPayload: string,
     webhookPayload: ReturnType<typeof buildWebhookPayload>,
     traceparent: string | undefined,
     tracestate: string | undefined,
     sourceIp: string | undefined,
   ): void {
-    let pendingRunId: string | undefined;
-    let putPromise: Promise<boolean> | undefined;
-    if (this.deps.runTracker) {
-      pendingRunId = receiptId;
-      const pendingEntry = {
-        id: pendingRunId,
-        receiptTrace: receipt.carrier,
-        source: "webhook" as const,
-        workflowIdOrName: endpoint.workflowIdOrName,
-        payload: serializedPayload,
-        route: endpoint.route,
-        traceparent,
-        tracestate,
-        createdAt: new Date(this.now()).toISOString(),
-        ...(this.deps.pendingRunOwner
-          ? { owner: this.deps.pendingRunOwner }
-          : {}),
-      };
-      this.deps.runTracker.enqueuePendingRun(pendingEntry);
-      if (this.deps.controlPlaneStore) {
-        putPromise = this.deps.controlPlaneStore.put(
-          `pending-runs/${pendingRunId}`,
-          new TextEncoder().encode(JSON.stringify(pendingEntry)),
-        ).then(() => true, (err: unknown) => {
-          logger.warn(
-            "Control-plane dual-write failed for pending run {id}: {error}",
-            {
-              id: pendingRunId!,
-              error: err instanceof Error ? err.message : String(err),
-            },
-          );
-          return false;
-        });
-      }
-    }
-
     this.runQueue.push({
       phaseStartedAt: performance.now(),
       lastProgressAt: new Date(this.now()).toISOString(),
@@ -1386,8 +1400,7 @@ export class WebhookService {
       }, receipt.carrier),
       receiptId,
       receiptTrace: receipt.carrier,
-      pendingRunId,
-      putPromise,
+      ...(this.deps.runTracker ? { pendingRunId: receiptId } : {}),
       workflowIdOrName: endpoint.workflowIdOrName,
       route: endpoint.route,
       payload: webhookPayload,
@@ -1613,6 +1626,7 @@ export class WebhookService {
     return Response.json({ error: "Internal server error" }, { status: 500 });
   }
 
+  /** false when nothing was queued: a service draining or a run already held */
   enqueueForReplay(entry: {
     receiptTrace?: TraceCarrier;
     createdAt?: string;
@@ -1622,9 +1636,11 @@ export class WebhookService {
     payload: WebhookPayload;
     traceparent?: string;
     tracestate?: string;
-  }): void {
+  }): boolean {
     // The pending entry stays in the run tracker for the next boot to replay.
-    if (this.draining) return;
+    if (this.draining) return false;
+    if (this.pendingRuns.held.has(entry.pendingRunId)) return false;
+    this.pendingRuns.held.add(entry.pendingRunId);
     const original = typeof entry.createdAt === "string"
       ? Date.parse(entry.createdAt)
       : NaN;
@@ -1643,25 +1659,26 @@ export class WebhookService {
       enqueuedAt: Number.isFinite(original) ? original : this.now(),
     });
     this.processQueue();
+    return true;
   }
 
   async drain(timeoutMs: number): Promise<void> {
     this.draining = true;
-    // A dropped entry's control-plane write is what a replacement instance
-    // replays, so it must land before shutdown moves on.
     const dropped = this.runQueue.splice(0);
-    for (const entry of dropped) entry.queueObservation?.end("cancelled");
-    const shared = await Promise.all(
-      dropped.map((entry) => entry.putPromise ?? Promise.resolve(false)),
-    );
+    for (const entry of dropped) {
+      entry.queueObservation?.end("cancelled");
+      this.release(entry);
+    }
+    await this.pendingRuns.settled();
     // the next leader replays it from the control plane; a local copy left
     // behind would be replayed again when this node next leads
     if (this.queuesForNextLeader()) {
-      dropped.forEach((entry, i) => {
-        if (shared[i] && entry.pendingRunId !== undefined) {
-          this.deps.runTracker?.deletePendingRun(entry.pendingRunId);
-        }
-      });
+      for (const { pendingRunId, replayed } of dropped) {
+        // a delivery is queued only once the control plane holds it, but a
+        // replayed entry may have only its local copy
+        if (pendingRunId === undefined || replayed) continue;
+        this.deps.runTracker?.deletePendingRun(pendingRunId);
+      }
     }
     if (timeoutMs <= 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1686,7 +1703,10 @@ export class WebhookService {
     cleanupGraceMs?: number,
   ): Promise<readonly AbortedWebhookRun[]> {
     this.stopped = true;
-    for (const entry of this.runQueue) entry.queueObservation?.end("cancelled");
+    for (const entry of this.runQueue) {
+      entry.queueObservation?.end("cancelled");
+      this.release(entry);
+    }
     this.runQueue.length = 0;
     const waitMs = abortGraceMs === undefined ? undefined : stopGraceFor(
       this.running.values(),
@@ -1814,6 +1834,7 @@ export class WebhookService {
       const settled: Promise<void> = runDetached(() => this.runEntry(entry))
         .finally(() => {
           this.inFlight.delete(settled);
+          this.release(entry);
           try {
             this.processQueue();
           } catch (error) {
@@ -1843,30 +1864,13 @@ export class WebhookService {
       entry.receiptTrace ? [entry.receiptTrace] : undefined,
     );
     try {
-      const { pendingRunId, putPromise } = entry;
-      if (putPromise) await putPromise;
       // A drain that began while this entry was dequeued leaves it pending
       // for the next boot to replay rather than starting it now.
       if (this.draining) {
         observation.end("cancelled");
         return;
       }
-      if (pendingRunId && this.deps.runTracker) {
-        this.deps.runTracker.deletePendingRun(pendingRunId);
-        if (this.deps.controlPlaneStore) {
-          await this.deps.controlPlaneStore.delete(
-            `pending-runs/${pendingRunId}`,
-          ).catch((err: unknown) => {
-            logger.warn(
-              "Control-plane delete failed for pending run {id}: {error}",
-              {
-                id: pendingRunId!,
-                error: err instanceof Error ? err.message : String(err),
-              },
-            );
-          });
-        }
-      }
+      if (!this.keepsEntry(entry)) await this.forget(entry);
       // each entry starts outside any vault scope: the run enters its own
       // principal's scope, and the queue's inherited context never carries
       // another entry's
@@ -1921,6 +1925,7 @@ export class WebhookService {
         "Webhook run refused for {workflow} on {route} as {principal}: {reason}. Check with: swamp access check --subject {principal} --action run --on workflow:{workflow}",
         { workflow: entry.workflowIdOrName, route, principal, reason },
       );
+      if (this.keepsEntry(entry)) await this.forget(entry);
       return;
     }
     // events and bookkeeping keep the configured value; only the run executes
@@ -1936,6 +1941,7 @@ export class WebhookService {
     // stop() may have swept `running` while this run was still dequeuing.
     if (this.stopped) this.abortForStop(tracked);
     let runId = "";
+    let forgotten: Promise<void> | undefined;
 
     try {
       let completedRun: WorkflowRunView | undefined;
@@ -1957,6 +1963,7 @@ export class WebhookService {
           initiatedBy: this.deps.initiatedBy,
           handover: this.deps.handover?.forRun(),
           ...(entry.receiptId !== undefined ? { runId: entry.receiptId } : {}),
+          ...(this.keepsEntry(entry) ? { runIdRequired: true } : {}),
         },
         controller.signal,
         (event) => {
@@ -2028,6 +2035,13 @@ export class WebhookService {
           vaultAccess: this.deps.createVaultAccess?.(),
           defaultVault: this.deps.defaultVault,
           runWriteFence: this.deps.runWriteFence,
+          ...(this.keepsEntry(entry)
+            ? {
+              onAccepted: () => {
+                forgotten = this.forget(entry);
+              },
+            }
+            : {}),
         },
       );
 
@@ -2092,6 +2106,7 @@ export class WebhookService {
         error: message,
       });
     } finally {
+      await forgotten;
       this.running.delete(execId);
       if (runId && this.deps.controlPlaneStore && this.deps.instanceId) {
         deleteActiveRun(
@@ -2101,6 +2116,21 @@ export class WebhookService {
         );
       }
     }
+  }
+
+  private keepsEntry(entry: QueuedWebhookRun): boolean {
+    return this.deps.keepsUntilSaved === true &&
+      entry.pendingRunId !== undefined;
+  }
+
+  private async forget(entry: QueuedWebhookRun): Promise<void> {
+    if (entry.pendingRunId === undefined || !this.deps.runTracker) return;
+    await this.pendingRuns.forget(entry.pendingRunId);
+  }
+
+  private release(entry: QueuedWebhookRun): void {
+    if (entry.pendingRunId === undefined) return;
+    this.pendingRuns.held.delete(entry.pendingRunId);
   }
 
   /** Never throws: an authorizer failure refuses the run. */

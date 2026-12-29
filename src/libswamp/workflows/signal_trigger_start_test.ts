@@ -57,7 +57,9 @@ import {
   currentSignalStart,
   endSignalStart,
   MAX_OPEN_SIGNAL_STARTS,
+  type SignalStart,
 } from "../../domain/workflows/signal_start_claim.ts";
+import type { SignalWaitStore } from "../../domain/workflows/signal_wait_store.ts";
 import type { SignalStartPayload } from "../../domain/workflows/signal_start_payload.ts";
 
 const NOW = new Date("2026-03-01T00:00:00.000Z");
@@ -926,4 +928,207 @@ Deno.test("workflowSignal: a retry answered as a duplicate of the run being star
   const retry = await signal(h, { ...PR_1, idempotencyKey: "k-1" });
   assert(retry.kind === "started" && retry.data.duplicate === true);
   assertEquals(await payloadKept(h, lost.start), true);
+});
+
+/** runs `meanwhile` once, just before the store's next call of `name` */
+function justBefore(
+  waits: InMemorySignalWaitStore,
+  name: keyof InMemorySignalWaitStore,
+  meanwhile: () => Promise<unknown>,
+): SignalWaitStore {
+  let pending = true;
+  return new Proxy(waits, {
+    get: (target, member) => {
+      const found = Reflect.get(target, member);
+      if (typeof found !== "function") return found;
+      return async (...args: unknown[]) => {
+        if (member === name && pending) {
+          pending = false;
+          await meanwhile();
+        }
+        return await found.apply(target, args);
+      };
+    },
+  });
+}
+
+const elsewhere = { instanceId: "b", pid: 2 };
+const releaseLost = (h: Harness, store: SignalWaitStore = h.waits) =>
+  releaseUnrecordedStart(store, startOf(h), NOW, {
+    restart: true,
+    mayRemove: () => Promise.resolve(false),
+  });
+const startOf = (h: Harness) => {
+  const [bytes] = h.waits.signalStartRecords.values();
+  return JSON.parse(new TextDecoder().decode(bytes)) as SignalStart;
+};
+
+Deno.test("restartLostStart: a payload whose run another serve started again meanwhile stays until that run is saved", async () => {
+  const h = harness(triggered());
+  const told: string[] = [];
+  const lost = await lostStart(h);
+  // this serve saw the item free, and stalls before it looks at the starts
+  let reads = 0;
+  const other = { ...restartDeps(h, told), owner: elsewhere };
+  const store = new Proxy(h.waits, {
+    get: (target, member) => {
+      const found = Reflect.get(target, member);
+      if (typeof found !== "function") return found;
+      return async (...args: unknown[]) => {
+        if (member === "listSignalStartGenerations" && ++reads === 2) {
+          assertEquals(await restartLostStart(other, lost), "restarted");
+        }
+        return await found.apply(target, args);
+      };
+    },
+  });
+  assertEquals(
+    await restartLostStart({ ...restartDeps(h, told), store }, lost),
+    "busy",
+  );
+  const kept = await h.waits.findSignalStartPayload(lost.start);
+  assert(kept.kind === "found" && kept.record.lost);
+  assertEquals(told, ["restarted"]);
+});
+
+Deno.test("restartLostStart: a run is given up on only under a claim that still stands, and is then never started again while its signal can be sent again", async () => {
+  for (const takenOver of [true, false]) {
+    const h = harness(triggered());
+    const told: string[] = [];
+    const lost = await lostStart(h);
+    const deps = restartDeps(h, told);
+    // a stale view: here the trigger is gone, on the serve that takes over not
+    const stale = { ...deps, findWorkflowById: () => Promise.resolve(null) };
+    const other = { ...deps, owner: elsewhere };
+    // the claim is the first record written, giving up the next
+    let writes = 0;
+    const create = h.waits.createSignalStartRecord.bind(h.waits);
+    const store = new Proxy(h.waits, {
+      get: (target, member) => {
+        if (member === "createSignalStartRecord") {
+          return async (record: SignalStart) => {
+            if (++writes === 2 && takenOver) {
+              await endSignalStart(
+                h.waits,
+                { ...record, kind: "start", generation: record.generation - 1 },
+                NOW,
+                { notStarted: true },
+              );
+              assertEquals(await restartLostStart(other, lost), "restarted");
+            }
+            return await create(record);
+          };
+        }
+        const found = Reflect.get(target, member);
+        return typeof found === "function" ? found.bind(target) : found;
+      },
+    });
+    assertEquals(
+      await restartLostStart({ ...stale, store }, lost),
+      takenOver ? "busy" : "dropped",
+    );
+    assertEquals(told, takenOver ? ["restarted"] : ["trigger_removed"]);
+    assertEquals(
+      (await h.waits.listSignalStartPayloads()).length,
+      takenOver ? 1 : 0,
+    );
+    if (takenOver) continue;
+    // a payload written back late starts nothing
+    await h.waits.saveSignalStartPayload(lost);
+    assertEquals(await restartLostStart(other, lost), "dropped");
+    assertEquals(await h.waits.listSignalStartPayloads(), []);
+    const again = await signal(h, {
+      scope: "PR-1",
+      payload: { title: "one" },
+      idempotencyKey: "k-1",
+    });
+    assertEquals(again.kind, "started");
+  }
+});
+
+Deno.test("workflowSignal: a serve whose claim was released before it kept the payload starts nothing, says so and leaves no payload", async () => {
+  const h = harness(triggered());
+  h.deps.startOwner = OWNER;
+  const store = justBefore(
+    h.waits,
+    "saveSignalStartPayload",
+    async () => assertEquals(await releaseLost(h), "freed"),
+  );
+  h.deps.signalWaits = { supported: true, store };
+  assertEquals(refusal(await signal(h, { scope: "PR-1" })), "busy");
+  assertEquals(h.started, []);
+  assertEquals(await h.waits.listSignalStartPayloads(), []);
+});
+
+Deno.test("workflowSignal: a payload kept while its claim is being released is restarted by the releasing serve, and the sender is told its run id", async () => {
+  const h = harness(triggered());
+  h.deps.startOwner = OWNER;
+  // the releasing serve finds no payload, stalls, and the claimant keeps it
+  const read = Promise.withResolvers<void>();
+  const kept = Promise.withResolvers<void>();
+  let released: Promise<string> | undefined;
+  const accepting = justBefore(h.waits, "saveSignalStartPayload", async () => {
+    released = releaseLost(
+      h,
+      justBefore(h.waits, "createSignalStartRecord", async () => {
+        read.resolve();
+        await kept.promise;
+      }),
+    );
+    await read.promise;
+  });
+  const save = accepting.saveSignalStartPayload;
+  h.deps.signalWaits = {
+    supported: true,
+    store: new Proxy(accepting, {
+      get: (target, member) =>
+        member !== "saveSignalStartPayload" ? Reflect.get(target, member) : (
+          async (record: SignalStartPayload) => {
+            await save(record);
+            kept.resolve();
+            assertEquals(await released, "kept");
+          }
+        ),
+    }),
+  };
+  const answer = await signal(h, { scope: "PR-1" });
+  assert(answer.kind === "started");
+  assertEquals(h.started, []);
+  const [at] = await h.waits.listSignalStartPayloads();
+  assertEquals(at.runId, answer.data.runId);
+  const lost = await h.waits.findSignalStartPayload(at);
+  assert(lost.kind === "found" && lost.record.lost);
+  const deps = { ...restartDeps(h, []), owner: elsewhere };
+  assertEquals(await restartLostStart(deps, lost.record), "restarted");
+  assertEquals(h.started.map(({ start }) => start.runId), [at.runId]);
+});
+
+Deno.test("workflowSignal: a claim that cannot be read after its payload is kept is never answered as started by another serve", async () => {
+  const h = harness(triggered());
+  h.deps.startOwner = OWNER;
+  let kept = false;
+  let failing = false;
+  const store = new Proxy(h.waits, {
+    get: (target, member) => {
+      const found = Reflect.get(target, member);
+      if (typeof found !== "function") return found;
+      return async (...args: unknown[]) => {
+        if (member === "findSignalStartRecord" && failing) {
+          failing = false;
+          return { kind: "unreadable" };
+        }
+        const answer = await found.apply(target, args);
+        if (member === "saveSignalStartPayload" && !kept) kept = failing = true;
+        return answer;
+      };
+    },
+  });
+  h.deps.signalWaits = { supported: true, store };
+  assertEquals(refusal(await signal(h, { scope: "PR-1" })), "busy");
+  assertEquals([kept, failing], [true, false]);
+  assertEquals(h.started, []);
+  assertEquals(await h.waits.listSignalStartPayloads(), []);
+  // nothing is left behind, so the signal sent again starts its run
+  assertEquals((await signal(h, { scope: "PR-1" })).kind, "started");
+  assertEquals(h.started.length, 1);
 });

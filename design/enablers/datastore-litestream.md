@@ -1901,6 +1901,10 @@ Before, the run went on until the lease was lost and its work was thrown away.
 A step waiting this way may hold its behavior's lock, since the lock is asked
 for while the start is saved.
 
+What started such a run is kept until its first publish, or a crash before it
+would lose the run (swamp-club#6532; see "What started a run is kept until the
+run is saved" in `design/primitives/serve.md`).
+
 A run by hand on the command line confirms at its own end and is not covered,
 nor is a write in the middle of a method (swamp-club#6382).
 

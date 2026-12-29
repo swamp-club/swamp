@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { AcceptedRunOutcome } from "../domain/workflows/accepted_run.ts";
+import { mayStartLater } from "./start_later.ts";
+import { isInterruption } from "../domain/workflows/run_interruption.ts";
 import { refuseSaveInRun } from "../domain/models/definition_approval.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../domain/workflows/signal_wait_store.ts";
 import { join } from "@std/path";
@@ -699,6 +702,37 @@ export async function executeMethodRunWithLock(
   }
 }
 
+export interface ExecuteWorkflowOptions {
+  /**
+   * the run's step syncs and post-run push take its shared mode so they never
+   * overlap a poller pull; required so a new caller cannot run ungated
+   */
+  syncGate: SyncGate | undefined;
+  triggerSource?: WorkflowTriggerSource;
+  initiatedBy?: string;
+  /**
+   * entered around the run so every vault operation in it is decided for the
+   * triggering principal; every serve caller passes it; undefined where no
+   * policy applies
+   */
+  vaultAccess?: ServeRunVaultScope;
+  defaultVault?: string;
+  runWriteFence?: RunWriteFence;
+  /** handed the live run before its completed event reaches onEvent */
+  onCompletedRun?: (run: WorkflowRun) => void;
+  /**
+   * a signal run's inputs, mapped from the signal's payload and checked
+   * before its item was claimed; never resolved again here
+   */
+  signalInputs?: Record<string, unknown>;
+  /**
+   * called at most once: until then the run may be started again under its id,
+   * so what started it is kept. Not called for a run that shutdown, a lost
+   * lease or an unreachable datastore stopped before it was saved
+   */
+  onAccepted?: (outcome: AcceptedRunOutcome) => void;
+}
+
 /**
  * runs in one root unit of work whose flush is the post-run push, on every
  * outcome; call only where no root is open, since a nested root makes
@@ -713,31 +747,61 @@ export async function executeWorkflowWithLocks(
   onEvent: (event: WorkflowRunEvent) => void,
   syncService: DatastoreSyncService | undefined,
   runTracker: RunTrackerRepository | undefined,
-  options: {
-    /**
-     * the run's step syncs and post-run push take its shared mode so they never
-     * overlap a poller pull; required so a new caller cannot run ungated
-     */
-    syncGate: SyncGate | undefined;
-    triggerSource?: WorkflowTriggerSource;
-    initiatedBy?: string;
-    /**
-     * entered around the run so every vault operation in it is decided for the
-     * triggering principal; every serve caller passes it; undefined where no
-     * policy applies
-     */
-    vaultAccess?: ServeRunVaultScope;
-    defaultVault?: string;
-    runWriteFence?: RunWriteFence;
-    /** handed the live run before its completed event reaches onEvent */
-    onCompletedRun?: (run: WorkflowRun) => void;
-    /**
-     * a signal run's inputs, mapped from the signal's payload and checked
-     * before its item was claimed; never resolved again here
-     */
-    signalInputs?: Record<string, unknown>;
-  },
+  options: ExecuteWorkflowOptions,
 ): Promise<void> {
+  let told = false;
+  const tell = (outcome: AcceptedRunOutcome) => {
+    if (told) return;
+    told = true;
+    options.onAccepted?.(outcome);
+  };
+  let failure: unknown;
+  let unpublished = false;
+  let checkpointer: WorkflowRunCheckpointer | undefined;
+  try {
+    const ended = await executeLockedWorkflow(
+      repoDir,
+      repoContext,
+      datastoreConfig,
+      input,
+      signal,
+      (event) => {
+        if (event.kind === "error") failure = event.error.cause;
+        onEvent(event);
+      },
+      syncService,
+      runTracker,
+      options,
+      (created) => checkpointer = created,
+      () => tell("saved"),
+    );
+    unpublished = ended === "unpublished";
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    const cancelled = signal.aborted && !isInterruption(signal);
+    if (
+      cancelled ||
+      (!signal.aborted && !unpublished && !mayStartLater(failure))
+    ) tell(checkpointer?.letStepWork() ? "over-after-work" : "over");
+  }
+}
+
+/** unpublished: its record is committed here, and no published head covers it */
+async function executeLockedWorkflow(
+  repoDir: string,
+  repoContext: RepositoryContext,
+  datastoreConfig: DatastoreConfig,
+  input: WorkflowRunInput,
+  signal: AbortSignal,
+  onEvent: (event: WorkflowRunEvent) => void,
+  syncService: DatastoreSyncService | undefined,
+  runTracker: RunTrackerRepository | undefined,
+  options: ExecuteWorkflowOptions,
+  onCheckpointer: (checkpointer: WorkflowRunCheckpointer) => void,
+  onSaved: () => void,
+): Promise<"unpublished" | void> {
   // Pre-lookup workflow for trigger.inputs resolution — by the same rule the
   // run itself uses, so both see the same workflow.
   const workflowRepo = repoContext.workflowRepo;
@@ -776,7 +840,9 @@ export async function executeWorkflowWithLocks(
   );
   const runCheckpointer = new WorkflowRunCheckpointer(repoContext, {
     publisher,
+    onSaved,
   });
+  onCheckpointer(runCheckpointer);
   const deps = await createWorkflowRunDeps(
     repoDir,
     repoContext,
@@ -949,15 +1015,25 @@ export async function executeWorkflowWithLocks(
     );
     throw withCommittedUnknownSteps(error, runCheckpointer);
   }).finally(() => runCheckpointer.close());
+  // the root resolved, so the record of a run that has one is committed
+  const settled = () => {
+    if (runCheckpointer.hasRun()) onSaved();
+  };
+  if (publisher === undefined) return settled();
   // no reply waits for this run's end, so nothing else would confirm it soon
   if (
     options.triggerSource === "webhook" || options.triggerSource === "schedule"
   ) {
-    await publisher?.published().catch((error) => {
+    try {
+      await publisher.published();
+      return settled();
+    } catch (error) {
       logger
         .warn`The end of a ${options.triggerSource} run is saved here and is not published yet: ${error}`;
-    });
+    }
   }
+  // any other caller confirms the end itself
+  return runCheckpointer.hasRun() ? "unpublished" : undefined;
 }
 
 async function finishRunTelemetry(

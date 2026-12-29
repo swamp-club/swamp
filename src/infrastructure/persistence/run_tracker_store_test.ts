@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RunTrackedElsewhereError } from "../../domain/models/run_tracker_repository.ts";
 import { assertEquals, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { hostname } from "node:os";
@@ -2195,6 +2196,105 @@ Deno.test("RunTrackerStore: v11 migration adds what triggered a method run to a 
     });
     store.register(run);
     assertEquals(store.findById(run.id)?.triggeredBy, "manual");
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore.register: a run started again under its id replaces the row of a launch known to be over, never one that may be live, in this process or another", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    const row = (pid: number, initiatedBy: string) =>
+      ActiveRun.createWorkflowRun({
+        id: "same-run",
+        workflowName: "flow",
+        pid,
+        hostname: hostname(),
+        initiatedBy,
+      });
+    store.register(row(Deno.pid, "first"));
+    assertThrows(
+      () => store.register(row(Deno.pid, "beside it")),
+      RunTrackedElsewhereError,
+    );
+    assertEquals(store.findById("same-run")?.initiatedBy, "first");
+    store.complete("same-run", "failed");
+    store.register(row(Deno.pid, "second"));
+    // its end was not committed, so its row runs again with no launch behind it
+    store.complete("same-run", "completed");
+    assertEquals(
+      store.reopenCompleted("same-run", Deno.pid, hostname()),
+      true,
+    );
+    store.register(row(Deno.pid, "third"));
+    assertEquals(store.findById("same-run")?.initiatedBy, "third");
+    assertThrows(
+      () => store.register(row(Deno.pid, "beside it")),
+      RunTrackedElsewhereError,
+    );
+    store.complete("same-run", "failed");
+    // too high for a process id, so its process counts as gone
+    store.register(row(2 ** 30, "gone"));
+    store.register(row(Deno.ppid, "live"));
+    assertEquals(store.findById("same-run")?.initiatedBy, "live");
+    assertThrows(
+      () => store.register(row(Deno.pid, "beside it")),
+      RunTrackedElsewhereError,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore.register: no other process can register a run between judging its earlier row and replacing it", () => {
+  using tempDb = makeTempDb();
+  const row = (pid: number, initiatedBy: string) =>
+    ActiveRun.createWorkflowRun({
+      id: "same-run",
+      workflowName: "flow",
+      pid,
+      hostname: hostname(),
+      initiatedBy,
+    });
+  const outcomes: string[] = [];
+  let contending = false;
+  const contend = () => {
+    if (!contending) return;
+    const other = new DatabaseSync(tempDb.path);
+    try {
+      other.exec("PRAGMA busy_timeout=0");
+      other.exec("BEGIN IMMEDIATE");
+      other.exec("ROLLBACK");
+      outcomes.push("got in");
+    } catch (error) {
+      outcomes.push((error as Error).message);
+    } finally {
+      other.close();
+    }
+  };
+  const store = new RunTrackerStore(tempDb.path, {
+    process: {
+      pid: Deno.pid,
+      probe: () => {
+        contend();
+        return { present: false, zombie: false };
+      },
+    },
+  });
+  try {
+    store.register(row(Deno.ppid, "gone"));
+    contending = true;
+    store.register(row(Deno.pid, "second"));
+    assertEquals(outcomes, ["database is locked"]);
+    assertEquals(store.findById("same-run")?.initiatedBy, "second");
+    // refused with the typed error, and the store still works after it
+    assertThrows(
+      () => store.register(row(Deno.ppid, "third")),
+      RunTrackedElsewhereError,
+    );
+    store.complete("same-run", "completed");
+    assertEquals(store.findById("same-run")?.status, "completed");
   } finally {
     store.close();
   }

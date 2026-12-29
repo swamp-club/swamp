@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { AcceptedRunOutcome } from "../../domain/workflows/accepted_run.ts";
 import {
   abortCancelled,
   type CancelIntentRecorder,
@@ -223,6 +224,8 @@ export type WorkflowExecutor = (
   input: WorkflowRunInput,
   signal: AbortSignal,
   onEvent: (event: WorkflowRunEvent) => void,
+  /** given only for a run whose entry is kept until this is called */
+  onAccepted?: (outcome: AcceptedRunOutcome) => void,
 ) => Promise<void>;
 
 export interface PendingRunHook {
@@ -284,6 +287,13 @@ export interface ScheduledExecutionDeps {
   repoDir: string;
   executeWorkflow: WorkflowExecutor;
   pendingRunHook?: PendingRunHook;
+  /** shared by every scheduler of this process, so a rebuilt one starts no run twice */
+  heldPendingIds?: Set<string>;
+  /**
+   * true where a missing run record shows that the run never started: an entry
+   * is then kept until its run is saved, and deleted before the run elsewhere
+   */
+  keepsUntilSaved?: boolean;
   activeRunHook?: ActiveRunHook;
   cronFireDedup?: CronFireDedupCallback;
   triggerOverrides?: ReadonlyMap<string, TriggerOverride>;
@@ -455,7 +465,7 @@ export class ScheduledExecutionService {
   private readonly inFlight = new Set<Promise<void>>();
   private readonly claimed = new Set<string>();
   /** pending runs queued or in flight here; a second replay of one is ignored */
-  private readonly heldPendingIds = new Set<string>();
+  private readonly heldPendingIds: Set<string>;
   private readonly lastQueueDelayMs = new Map<string, number>();
   private draining = false;
   private stopped = false;
@@ -513,6 +523,7 @@ export class ScheduledExecutionService {
     this.triggerOverrides = deps.triggerOverrides ?? new Map();
     this.maxConcurrentRuns = Math.max(1, deps.maxConcurrentRuns ?? 1);
     this.now = deps.now ?? Date.now;
+    this.heldPendingIds = deps.heldPendingIds ?? new Set();
     this.scheduler = new WorkflowScheduler();
     this.watcher = new WorkflowWatcher(
       workflowsDirFor(deps.repoDir),
@@ -574,6 +585,7 @@ export class ScheduledExecutionService {
     // Dropped entries' pending-run writes are observed here, since
     // processQueue will never await them.
     const dropped = this.runQueue.splice(0);
+    for (const entry of dropped) this.releasePending(entry);
     const writes = await Promise.allSettled(
       dropped.map((entry) => entry.enqueuePromise),
     );
@@ -625,7 +637,7 @@ export class ScheduledExecutionService {
     await this.watcher.stop();
     this.scheduler.stop();
 
-    this.runQueue.length = 0;
+    for (const entry of this.runQueue.splice(0)) this.releasePending(entry);
 
     const waitMs = abortGraceMs === undefined ? undefined : stopGraceFor(
       this.running.values(),
@@ -1974,7 +1986,7 @@ export class ScheduledExecutionService {
       for (const key of identity) this.claimed.add(key);
       const settled: Promise<void> = this.runEntry(entry).finally(() => {
         for (const key of identity) this.claimed.delete(key);
-        if (entry.pendingRunId) this.heldPendingIds.delete(entry.pendingRunId);
+        this.releasePending(entry);
         this.inFlight.delete(settled);
         try {
           this.processQueue();
@@ -2040,17 +2052,29 @@ export class ScheduledExecutionService {
     return [...keys];
   }
 
+  private releasePending(entry: QueuedRun): void {
+    if (entry.pendingRunId) this.heldPendingIds.delete(entry.pendingRunId);
+  }
+
+  private keepsEntry(entry: QueuedRun): boolean {
+    return this.deps.keepsUntilSaved === true &&
+      entry.pendingRunId !== undefined;
+  }
+
+  private async forgetPending(entry: QueuedRun): Promise<void> {
+    if (entry.pendingRunId === undefined) return;
+    await this.deps.pendingRunHook?.delete(entry.pendingRunId);
+  }
+
   /** Never rejects: a failure is logged and the queue keeps going. */
   private async runEntry(entry: QueuedRun): Promise<void> {
     try {
-      const { pendingRunId, enqueuePromise } = entry;
+      const { enqueuePromise } = entry;
       if (enqueuePromise) await enqueuePromise;
       // A drain that began while this entry was dequeued leaves it pending
       // for the next boot to replay rather than starting it now.
       if (this.draining) return;
-      if (pendingRunId && this.deps.pendingRunHook) {
-        await this.deps.pendingRunHook.delete(pendingRunId);
-      }
+      if (!this.keepsEntry(entry)) await this.forgetPending(entry);
       // A queued fire may predate a pause made while it waited, in this
       // process or before a restart. Its pending entry is consumed either way.
       if (this.deps.schedulePauses) {
@@ -2066,6 +2090,7 @@ export class ScheduledExecutionService {
             fireTime: entry.fireTime?.toISOString(),
             replayed: entry.replayed ? true : undefined,
           });
+          if (this.keepsEntry(entry)) await this.forgetPending(entry);
           return;
         }
       }
@@ -2106,6 +2131,7 @@ export class ScheduledExecutionService {
           reason: authorization.reason ?? "denied",
         },
       );
+      if (this.keepsEntry(entry)) await this.forgetPending(entry);
       return;
     }
 
@@ -2118,6 +2144,8 @@ export class ScheduledExecutionService {
     // stop() may have swept `running` while this run was still dequeuing.
     if (this.stopped) this.abortForStop(workflowId, tracked);
     let runId = "";
+    const keeps = this.keepsEntry(entry);
+    let forgotten: Promise<void> | undefined;
 
     try {
       let completedRun: WorkflowRunView | undefined;
@@ -2136,6 +2164,9 @@ export class ScheduledExecutionService {
               workflowIdOrName: authorization.workflowIdOrName,
               inputs: override?.inputs,
               initiatedBy: this.deps.initiatedBy,
+              ...(keeps
+                ? { runId: entry.pendingRunId, runIdRequired: true }
+                : {}),
               ...(fireTime
                 ? {
                   runtimeTags: {
@@ -2197,6 +2228,14 @@ export class ScheduledExecutionService {
                 streamError = event.error.message;
               }
             },
+            keeps
+              ? () => {
+                forgotten = this.forgetPending(entry).catch((error) => {
+                  logger
+                    .warn`The pending entry of scheduled run ${entry.pendingRunId} could not be deleted: ${error}`;
+                });
+              }
+              : undefined,
           );
         },
       );
@@ -2276,6 +2315,7 @@ export class ScheduledExecutionService {
         { name: workflowName, error: message },
       );
     } finally {
+      await forgotten;
       this.running.delete(workflowId);
       if (runId) {
         this.deps.activeRunHook?.delete(runId);

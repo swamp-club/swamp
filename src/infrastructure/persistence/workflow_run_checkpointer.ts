@@ -131,6 +131,12 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
   #trailing: Promise<void> | undefined;
   #closed = false;
   #warnedFailure = false;
+  #onSaved: (() => void) | undefined;
+  /** the top-level run; published: a publish that succeeded covers its record */
+  #accepted:
+    | { readonly runId: string; committed: boolean; published: boolean }
+    | undefined;
+  #letStepWork = false;
 
   constructor(
     repoContext: CheckpointerContext,
@@ -138,9 +144,16 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
       intervalMs?: number;
       now?: () => number;
       publisher?: RunPublisher;
+      /**
+       * called once, when a takeover finds the top-level run's record: a
+       * publish covers it, or a commit where nothing is published. A failed or
+       * refused commit never counts, even when the run goes on without it
+       */
+      onSaved?: () => void;
     } = {},
   ) {
     this.#publisher = options.publisher;
+    this.#onSaved = options.onSaved;
     this.#repoContext = repoContext;
     const paced = pacing();
     this.#intervalMs = options.intervalMs ?? paced.intervalMs;
@@ -149,6 +162,45 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
   }
 
   async checkpoint(run: WorkflowRun): Promise<void> {
+    if (run.parentRun === undefined) {
+      this.#accepted ??= { runId: run.id, committed: false, published: false };
+    }
+    await this.#checkpoint(run);
+    if (runningStepsOf(run).length > 0) this.#letStepWork = true;
+    this.#reportSaved();
+  }
+
+  /** true from when a step may do its work, whether or not the run is saved */
+  letStepWork(): boolean {
+    return this.#letStepWork;
+  }
+
+  /** false when the run failed before it had a record */
+  hasRun(): boolean {
+    return this.#accepted !== undefined;
+  }
+
+  /** a commit of this process holds the top-level run's record */
+  #recordCommitted(): boolean {
+    const accepted = this.#accepted;
+    if (accepted === undefined) return false;
+    const saves = this.#runs.get(accepted.runId);
+    return accepted.committed ||
+      (saves !== undefined && saves.first <= this.#committedThrough);
+  }
+
+  #reportSaved(): void {
+    if (this.#onSaved === undefined) return;
+    const saved = this.#publisher === undefined
+      ? this.#recordCommitted() || !commitsThroughCommitLog(this.#repoContext)
+      : this.#accepted?.published === true;
+    if (!saved) return;
+    const onSaved = this.#onSaved;
+    this.#onSaved = undefined;
+    onSaved();
+  }
+
+  async #checkpoint(run: WorkflowRun): Promise<void> {
     const save = ++this.#saves;
     const seen = this.#runs.get(run.id);
     const startedSteps = runningStepsOf(run);
@@ -291,6 +343,9 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
         { withStaged: true },
       );
       if (outcome === "unsupported") this.#journalRefused = true;
+      if (outcome === "committed" && this.#accepted?.runId === run.id) {
+        this.#accepted.committed = true;
+      }
     } catch (error) {
       throw new StepStartUnrecordedError(error, {
         workflowId: run.workflowId,
@@ -479,8 +534,10 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
   ): Promise<void> {
     if (this.#publisher === undefined) return;
     const covers = [...this.#unpublished.get(run.id) ?? []];
+    const coversRecord = this.#recordCommitted();
     try {
       await this.#publisher.published();
+      if (coversRecord) this.#accepted!.published = true;
     } catch (error) {
       const waiting = run.jobs.flatMap((job) =>
         job.steps

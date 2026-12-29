@@ -2568,3 +2568,79 @@ Deno.test("ScheduledExecutionService: a run parked for a restart is reported nei
     [],
   );
 });
+
+Deno.test("ScheduledExecutionService: a kept entry is deleted once its run is saved, and the run has the entry's id", async () => {
+  for (const outcome of ["saved", "over", undefined] as const) {
+    const deleted: string[] = [];
+    const inputs: { runId?: string; runIdRequired?: boolean }[] = [];
+    const held = new Set<string>();
+    const service = new ScheduledExecutionService({
+      workflowRepo: createMockWorkflowRepo([createTestWorkflow("wf")]),
+      repoDir: "/tmp/nonexistent-test-repo",
+      keepsUntilSaved: true,
+      heldPendingIds: held,
+      executeWorkflow: (input, _signal, _onEvent, onAccepted) => {
+        assertEquals(deleted, []);
+        inputs.push(input);
+        if (outcome !== undefined) onAccepted?.(outcome);
+        return Promise.resolve();
+      },
+      pendingRunHook: {
+        enqueue: () => Promise.resolve(),
+        delete: (id) => {
+          deleted.push(id);
+          return Promise.resolve();
+        },
+      },
+    });
+    const entry = { pendingRunId: "p-1", workflowIdOrName: "wf" };
+    assertEquals(service.enqueueForReplay(entry), true);
+    assertEquals(held.has("p-1"), true);
+    await waitFor(() => held.size === 0, "the run's end");
+    await service.stop();
+    assertEquals(deleted, outcome === undefined ? [] : ["p-1"]);
+    assertEquals(
+      inputs.map(({ runId, runIdRequired }) => [
+        runId,
+        runIdRequired,
+      ]),
+      [["p-1", true]],
+    );
+  }
+});
+
+Deno.test("ScheduledExecutionService: a rebuilt scheduler starts no run the one before it still runs, and takes what that one dropped", async () => {
+  const held = new Set<string>();
+  const runs: (string | undefined)[] = [];
+  const gate = Promise.withResolvers<void>();
+  const build = () =>
+    new ScheduledExecutionService({
+      workflowRepo: createMockWorkflowRepo([createTestWorkflow("wf")]),
+      repoDir: "/tmp/nonexistent-test-repo",
+      keepsUntilSaved: true,
+      heldPendingIds: held,
+      executeWorkflow: async (input) => {
+        runs.push(input.runId);
+        await gate.promise;
+      },
+      pendingRunHook: {
+        enqueue: () => Promise.resolve(),
+        delete: () => Promise.resolve(),
+      },
+    });
+  const first = build();
+  const running = { pendingRunId: "p-1", workflowIdOrName: "wf" };
+  const waiting = { pendingRunId: "p-2", workflowIdOrName: "wf" };
+  first.enqueueForReplay(running);
+  first.enqueueForReplay(waiting);
+  await waitFor(() => runs.length === 1, "the first run");
+  await first.drain(0);
+  const second = build();
+  assertEquals(second.enqueueForReplay(running), false);
+  assertEquals(second.enqueueForReplay(waiting), true);
+  gate.resolve();
+  await waitFor(() => held.size === 0, "both runs' end");
+  await first.stop();
+  await second.stop();
+  assertEquals(runs, ["p-1", "p-2"]);
+});

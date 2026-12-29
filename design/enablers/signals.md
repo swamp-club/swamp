@@ -399,19 +399,37 @@ about line 270); serve's `startRun` where it builds its signal deps
   is accepted first, whether started, held or taken by a wait, removes that
   payload, so the signal runs once. With no kept payload the run is given up on,
   audited as `workflow.signal.start_dropped` with `reason=payload_not_kept`. A run
-  that was reported started is never started again, even when its record is
-  missing, and a run whose first save failed but which was then saved as `failed`
+  that was saved, or that failed here for good after a step may have worked, is
+  never started again, even when its record is missing, and a run whose first save failed but which was then saved as `failed`
   is a start like any other. If the release cannot be written either, the next
   sweep makes it.
 - **A run its serve lost.** Each start records the serve that claimed the item
   (`owner`: instance, pid and host). Once the item is claimed, the signal's
   payload is kept under `signal-start-payloads/`
-  (`src/domain/workflows/signal_start_payload.ts`), and it is removed as soon as
-  the run is recorded. When a sweep finds a start with no run record whose owner
+  (`src/domain/workflows/signal_start_payload.ts`), and it is removed once the run
+  is saved: on S3 and GCS, once a published head covers its record. A record only
+  this serve has is lost with it (swamp-club#6532), so the sweep confirms a record
+  before it removes a payload, and a run's end before it releases the item. When a sweep finds a start with no run record whose owner
   is gone, it reads the record once more, releases the item and starts the run
   again under the same run ID (`restartLostStart`). The sender's run ID stays
   true, and a signal held for the run is still taken by it. The owner is judged
   by its process on the same host, and by its heartbeat elsewhere.
+- **When a kept payload is removed.** The store has no conditional delete, and a
+  serve that lost the lead can stall just before a delete and make it long after.
+  So a payload is removed only on a fact that stays true: its run is saved (its
+  record is committed, not only a file, and a published head covers it) or was
+  cancelled, its signal was accepted again and that start is over, or its start
+  has an end after which the run never starts again. A live start is no such fact,
+  since its run can still be lost. A run is given up on under a claim of its own,
+  whose end says `givenUp`; the payload goes only if that end is the one stored. A
+  restart does not write the payload again: it stays marked lost until the run is
+  saved, so a stalled serve has no older copy to put over a newer one.
+- **A claim released before its payload was kept.** The claimant keeps the payload
+  and then looks at its claim; whoever releases a claim ends it and then looks for
+  a payload again. So one of the two sees the other. If the releasing serve has the
+  payload, it starts the run, and the sender is answered `started` with that run
+  ID. Otherwise the claimant starts nothing, removes the payload and answers
+  `busy`, and the sender sends again.
 - **What a restart checks.** The payload is mapped again, and the workflow must
   still have its name and trigger. The run is decided for
   `service:signal-trigger` under the grants in force then, and attributed to the
@@ -440,18 +458,23 @@ about line 270); serve's `startRun` where it builds its signal deps
     have run steps without pushing the run's record;
   - one in a repository that keeps its run records outside the datastore.
 
+  A run also stays lost when the store fails just as a takeover looks for its
+  payload the second time. A signal answered `busy` because its claim was
+  released can still run, if the releasing serve marks the payload in the moment
+  the claimant removes it, or if the claimant cannot read its claim while that
+  serve is already starting the run again. Sending it again then runs it twice.
   A crash between claiming the item and keeping the payload releases the item
   without starting the run; the sender had no answer yet. A run whose record a
   v3 failover lost releases its item too, and is not started again, since its
   payload is gone once it is recorded. A signal that arrives between the release
-  and the restart can start its run first, and the lost one waits for that run to
-  end. After a failed launch that restart waits for the next sweep, up to ten
-  minutes, and a signal held for the lost run waits with it unless the item's next
-  signal starts it sooner. A signal sent again without an idempotency key cannot be
-  matched to its lost run, so both run. A serve on another host that is alive but
-  writes no heartbeat for the stale TTL counts as gone, so a run it has not
-  recorded yet can start twice. With the continuation sweep off (an interval of
-  0), nothing here runs.
+  and the restart can start its run first, and the lost one waits for that run
+  to end. After a failed launch that restart waits for the next sweep, up to ten
+  minutes, and a signal held for the lost run waits with it unless the item's
+  next signal starts it sooner. A signal sent again without an idempotency key
+  cannot be matched to its lost run, so both run. A serve on another host that
+  is alive but writes no heartbeat for the stale TTL counts as gone, so a run it
+  has not recorded yet can start twice. With the continuation sweep off (an
+  interval of 0), nothing here runs.
 
   A signal held for a run that ends elsewhere than its launch starts the next run
   at the next sweep or the item's next signal, not at once. Instances sharing a

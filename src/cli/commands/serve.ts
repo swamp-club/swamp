@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  entryRunRecorded,
+  PendingRunEntries,
+} from "../../serve/pending_run_entries.ts";
 import { runCallerAccess } from "../../serve/agent/caller_access.ts";
 import { RunningAgents } from "../../domain/agents/running_agents.ts";
 import { FIRE_CLAIM_TTL_MS } from "../../serve/fire_claim_ttl.ts";
@@ -5972,6 +5976,14 @@ export const serveCommand = new Command()
       }
     });
     connectionCtx.continuedScheduledRuns = continuedScheduledRuns;
+    const pendingRuns = new PendingRunEntries({
+      runTracker,
+      ...(controlPlaneStore ? { controlPlaneStore } : {}),
+    });
+    // where runs live in the datastore, a missing record shows that a run
+    // never started, so what started it is kept until its record is saved
+    const keepsUntilSaved = repoContext.signalWaits?.supported === true &&
+      repoContext.signalWaits.localRunAbsenceIsAuthoritative === true;
     // assigned once the replay it shares with boot is built
     let replayOwnPendingCron = (
       _service: ScheduledExecutionService,
@@ -5995,7 +6007,7 @@ export const serveCommand = new Command()
           triggerAuthorizer,
           connectionCtx,
         ),
-        executeWorkflow: (input, signal, onEvent) =>
+        executeWorkflow: (input, signal, onEvent, onAccepted) =>
           executeWorkflowWithLocks(
             resolvedRepoDir,
             repoContext,
@@ -6015,8 +6027,11 @@ export const serveCommand = new Command()
               ),
               defaultVault: repoMarker?.defaultVault,
               runWriteFence,
+              ...(onAccepted ? { onAccepted } : {}),
             },
           ),
+        heldPendingIds: pendingRuns.held,
+        keepsUntilSaved,
         pendingRunHook: {
           enqueue: async (queued) => {
             const entry = { ...queued, owner: pendingRunOwner };
@@ -6038,24 +6053,7 @@ export const serveCommand = new Command()
               }
             }
           },
-          delete: async (id) => {
-            runTracker.deletePendingRun(id);
-            if (controlPlaneStore) {
-              try {
-                await controlPlaneStore.delete(
-                  `pending-runs/${id}`,
-                );
-              } catch (err: unknown) {
-                logger.warn(
-                  "Control-plane delete failed for cron pending run {id}: {error}",
-                  {
-                    id,
-                    error: err instanceof Error ? err.message : String(err),
-                  },
-                );
-              }
-            }
-          },
+          delete: (id) => pendingRuns.forget(id),
         },
         activeRunHook: controlPlaneStore && instanceId
           ? {
@@ -6967,6 +6965,8 @@ export const serveCommand = new Command()
       runTracker,
       instanceId,
       controlPlaneStore,
+      pendingRuns,
+      keepsUntilSaved,
       initiatedBy: principalToString(WEBHOOK_PRINCIPAL),
       defaultVault: repoMarker?.defaultVault,
       runWriteFence,
@@ -10110,6 +10110,24 @@ export const serveCommand = new Command()
       ? withStoreDeadline(controlPlaneStore)
       : undefined;
     const replayedRuns = new Set<string>();
+    const findRunRecord = runRecordFinder(
+      repoContext.workflowRunRepo,
+      repoContext.workflowRepo,
+    );
+    const judgesPending = {
+      pendingRuns,
+      ...(keepsUntilSaved
+        ? {
+          isRecorded: entryRunRecorded(
+            findRunRecord,
+            repoContext.workflowRunRepo,
+          ),
+        }
+        : {}),
+      ...(confirmReplicated !== undefined
+        ? { confirmSaved: () => confirmReplicated() }
+        : {}),
+    };
     const replayPending = async (
       deferred: Set<string>,
       sweep = false,
@@ -10130,6 +10148,7 @@ export const serveCommand = new Command()
         deferred,
         claimAs: pendingRunOwner,
         replayedRuns,
+        ...judgesPending,
         sweep,
         readRemote,
       });
@@ -10144,6 +10163,7 @@ export const serveCommand = new Command()
         configuredCronWorkflows,
         claimAs: pendingRunOwner,
         ownCronOnly: true,
+        ...judgesPending,
         createdBefore,
         signal,
       });
