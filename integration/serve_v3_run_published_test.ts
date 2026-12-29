@@ -731,9 +731,13 @@ for (const releases of [true, false]) {
       const file = (name: string) => JSON.stringify(join(env.root, name));
       const datastore = JSON.stringify(env.datastorePath);
       const helpers = `
-import { acquireV3WriterLock, v3WriterFence, v3WriterLockHandle } from ${
-        src("src/infrastructure/datastore_v3/v3_writer_lock.ts")
-      };
+import { existsSync } from "@std/fs";
+import {
+  acquireV3WriterLock,
+  holdsCurrentV3WriterLease,
+  v3WriterFence,
+  v3WriterLockHandle,
+} from ${src("src/infrastructure/datastore_v3/v3_writer_lock.ts")};
 import { confirmV3Replicated, startV3ReplicationUpkeep } from ${
         src("src/infrastructure/datastore_v3/v3_repo_context.ts")
       };
@@ -773,11 +777,15 @@ if (${releases}) {
 const publisher = await serveRunPublisher(REPO_DIR, repoContext, datastoreConfig);
 const fence = v3WriterFence(${datastore});
 await saveRun("start");
-await Deno.writeTextFile(${file("committed")}, "");
-await until(() => there(${file("taken")}));
+Deno.writeTextFileSync(${file("committed")}, "");
+// blocks the thread: a renewal would retake the released lease before the other machine has it
+const idle = new Int32Array(new SharedArrayBuffer(4));
+while (!existsSync(${file("taken")})) Atomics.wait(idle, 0, 0, 50);
 if (${releases}) {
   await until(() => v3WriterFence(${datastore}) !== fence);
   await until(async () => (await runs().catch(() => [])).includes("other"));
+} else {
+  await until(() => !holdsCurrentV3WriterLease(${datastore}));
 }
 const outcome = await publisher.published()
   .then(() => "published", (error) => error.name);
