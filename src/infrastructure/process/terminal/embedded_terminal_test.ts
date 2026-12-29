@@ -42,8 +42,9 @@ Deno.test("embeddedTerminalCommand: macOS script runs sh -c with the launcher un
   const { args } = embeddedTerminalCommand(INPUT, "darwin");
   assertEquals(args.slice(0, 4), ["-q", "/dev/null", "/bin/sh", "-c"]);
   const inner = args[4];
-  assert(inner.startsWith("tty > "), inner);
-  assert(inner.includes("stty rows 40 cols 120"), inner);
+  // a resize waits for the tty file, so the starting size must already be set
+  assert(inner.startsWith("stty rows 40 cols 120 "), inner);
+  assert(inner.includes("; tty > "), inner);
   assert(inner.includes("exec '/bin/zsh' -l -i -c "), inner);
 });
 
@@ -81,4 +82,13 @@ Deno.test("Scrollback: keeps the newest output within the limit, and always the 
   assertEquals(back.chunks.map((c) => c.byteLength), [4, 4]);
   back.push(new Uint8Array(25));
   assertEquals(back.chunks.map((c) => c.byteLength), [25]);
+});
+
+Deno.test("Scrollback: is trimmed only once output was dropped", () => {
+  const back = new Scrollback(10);
+  back.push(new Uint8Array(6));
+  back.push(new Uint8Array(4));
+  assertEquals(back.trimmed, false);
+  back.push(new Uint8Array(1));
+  assertEquals(back.trimmed, true);
 });

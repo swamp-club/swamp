@@ -38,6 +38,7 @@ import {
   lookSteps,
 } from "./look_steps.ts";
 import type { StartStatus, SwampifyProgress } from "./types.ts";
+import { readSizeFrame, TerminalSizer } from "./terminal_size.ts";
 import { TrustPrompt } from "./trust_prompt.ts";
 import { copyText } from "../../components/clipboard.ts";
 
@@ -81,6 +82,7 @@ export function EmbeddedTerminal(
   trustPrompt.current = onTrustPrompt;
   const exited = useRef(onExit);
   exited.current = onExit;
+  const screen = useRef<HTMLDivElement | null>(null);
   const host = useRef<HTMLDivElement | null>(null);
   const [state, setState] = useState<TerminalState>("connecting");
   const [exitCode, setExitCode] = useState<number | null>(null);
@@ -96,7 +98,8 @@ export function EmbeddedTerminal(
 
   useEffect(() => {
     const el = host.current;
-    if (!el) return;
+    const box = screen.current;
+    if (!el || !box) return;
     let disposed = false;
     let cleanup = () => {};
     // xterm measures the cell from the font it draws with; measuring before
@@ -107,7 +110,7 @@ export function EmbeddedTerminal(
     ]).catch(() => []);
     void fonts.then(() => {
       if (disposed) return;
-      cleanup = attach(el);
+      cleanup = attach(el, box);
     });
     return () => {
       disposed = true;
@@ -115,7 +118,7 @@ export function EmbeddedTerminal(
     };
   }, [client]);
 
-  function attach(el: HTMLDivElement): () => void {
+  function attach(el: HTMLDivElement, box: HTMLDivElement): () => void {
     const term = new Terminal({
       cursorBlink: true,
       fontFamily: '"JetBrains Mono", ui-monospace, monospace',
@@ -133,7 +136,6 @@ export function EmbeddedTerminal(
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(el);
-    fit.fit();
     term.focus();
 
     const socket = client.openTerminalSocket();
@@ -143,8 +145,20 @@ export function EmbeddedTerminal(
         socket.send(JSON.stringify(frame));
       }
     };
-    const sendSize = () =>
-      send({ type: "resize", cols: term.cols, rows: term.rows });
+    const sizer = new TerminalSizer({
+      fits: () => {
+        // a scrollbar shown for another page's size must not shrink the fit
+        box.style.overflow = "hidden";
+        try {
+          return fit.proposeDimensions();
+        } finally {
+          box.style.overflow = "";
+        }
+      },
+      ask: ({ cols, rows }) => send({ type: "resize", cols, rows }),
+      // queued behind the output drawn at the old size: xterm resizes at once
+      draw: ({ cols, rows }) => term.write("", () => term.resize(cols, rows)),
+    });
 
     const trust = new TrustPrompt({
       read: () => visibleRows(term),
@@ -165,7 +179,7 @@ export function EmbeddedTerminal(
       };
       setNow(opened);
       setState("running");
-      sendSize();
+      sizer.connected();
     };
     socket.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
@@ -182,6 +196,8 @@ export function EmbeddedTerminal(
       }
       try {
         const frame = JSON.parse(String(event.data));
+        const size = readSizeFrame(frame);
+        if (size !== null) sizer.told(size);
         if (frame?.type === "replayed") {
           // runs once the history before it is drawn
           term.write("", () => trust.replayed());
@@ -230,15 +246,10 @@ export function EmbeddedTerminal(
       firstInput.current?.();
     });
     const binary = term.onBinary((data) => send({ type: "input", data }));
-    const resized = term.onResize(() => sendSize());
-    const observer = new ResizeObserver(() => {
-      try {
-        fit.fit();
-      } catch {
-        // detached
-      }
-    });
-    observer.observe(el);
+    const observer = new ResizeObserver(() => sizer.boxChanged());
+    observer.observe(box, { box: "border-box" });
+    const focused = () => sizer.focused();
+    el.addEventListener("focusin", focused);
 
     return () => {
       if (typeRef) typeRef.current = null;
@@ -249,7 +260,7 @@ export function EmbeddedTerminal(
       input.dispose();
       keyed.dispose();
       binary.dispose();
-      resized.dispose();
+      el.removeEventListener("focusin", focused);
       socket.close();
       term.dispose();
     };
@@ -288,7 +299,9 @@ export function EmbeddedTerminal(
           </span>
         )}
       </div>
-      <div className="start-embedded-term-screen" ref={host} />
+      <div className="start-embedded-term-screen" ref={screen}>
+        <div className="start-embedded-term-host" ref={host} />
+      </div>
     </div>
   );
 }

@@ -870,6 +870,7 @@ Deno.test("startStartServer: /start/pty marks where the kept output ends and liv
   const session = {
     attach(attached: EmbeddedTerminalViewer) {
       viewer = attached;
+      attached.size({ cols: 120, rows: 40 });
       attached.data(encoder.encode("kept one"));
       attached.data(encoder.encode("kept two"));
       return () => {};
@@ -895,13 +896,16 @@ Deno.test("startStartServer: /start/pty marks where the kept output ends and liv
         );
       const closed = new Promise((resolve) => ws.onclose = resolve);
       try {
-        await waitFor(() => frames.length === 3, "the kept output and its end");
+        await waitFor(() => frames.length === 4, "the kept output and its end");
+        viewer?.size({ cols: 90, rows: 30 });
         viewer?.data(encoder.encode("live"));
-        await waitFor(() => frames.length === 4, "the live output");
+        await waitFor(() => frames.length === 6, "the live output");
         assertEquals(frames, [
+          '{"type":"size","cols":120,"rows":40}',
           "kept one",
           "kept two",
           '{"type":"replayed"}',
+          '{"type":"size","cols":90,"rows":30}',
           "live",
         ]);
       } finally {

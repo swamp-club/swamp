@@ -334,6 +334,14 @@ them all.
   prompt: its trust banner shows only while the prompt is the question on
   screen, and **Trust this folder** sends Enter only once the screen shows Yes
   highlighted.
+- **The size of the terminal in the page.** The pseudo-terminal has one size and
+  every page draws at it: an agent that skips over blank cells leaves garbled
+  text on a screen of any other size. A page asks for the size it fits when it
+  connects, when its box changes and when its terminal gains focus. The latest
+  ask wins, and a `size` frame tells every page just before the agent is
+  signalled. The output kept for late pages is limited, so once some was dropped
+  the next ask after a page attaches makes the agent redraw, by a brief change
+  of size when the size itself is unchanged.
 - **What the server reads.** For a workspace with behaviors, each status runs
   this binary's own `swamp data query` for method-summary reports (the last
   run) and Swampify items. A status never waits on it: start serves the
