@@ -71,7 +71,7 @@ export function definitionNamesOf(
   namespace: string,
   commitStore: Pick<
     SqliteCommitStore,
-    "definitionHeads" | "definitionOpsAfter"
+    "baseDefinitionRecords" | "definitionHeads" | "definitionOpsAfter"
   >,
   readModel: Pick<
     SqliteReadModel,
@@ -129,6 +129,8 @@ export function definitionNamesOf(
         signal,
       );
       scanned.delete(partition);
+      // the base just loaded holds every other folded partition too
+      if (!readModel.isComplete()) break;
     }
     // a partition folded by a compaction loads the whole base, which leaves the
     // index incomplete until the feed past it is applied; an incomplete index
@@ -147,6 +149,7 @@ export function definitionNamesOf(
       await catchUp(name, signal);
       const own = partition.toString();
       const typeDir = directoryOf(key);
+      const keptById: { readonly key: string; readonly owner: string }[] = [];
       const withinType = isNamedWithinType(
         typeDir.slice(SWAMP_SUBDIRS.autoDefinitions.length + 1),
       );
@@ -160,20 +163,65 @@ export function definitionNamesOf(
         if (withinType && directoryOf(held) !== typeDir) continue;
         const file = fileOf(held);
         if (file === `${name}.yaml`) return true;
-        // stored under its id: only the content says the name
-        if (!UUID_FILE.test(file)) continue;
-        const stored = await readModel.recordBytes(
-          namespace,
-          PartitionKey.parse(owner),
-          held,
-        );
-        if (stored !== undefined && declaredName(stored.bytes) === name) {
-          return true;
-        }
+        if (UUID_FILE.test(file)) keptById.push({ key: held, owner });
+      }
+      if (keptById.length === 0) return false;
+      // stored under its id: only the content says the name. Opening each file
+      // would hold the writer lease for as long as there are such definitions
+      const contents = committedContents(commitStore, namespace, keptById);
+      for (const { key: held, owner } of keptById) {
+        const content = contents.get(owner)?.get(held);
+        const bytes = content !== undefined ? bytesOf(content) : (
+          await readModel.recordBytes(
+            namespace,
+            PartitionKey.parse(owner),
+            held,
+          )
+        )?.bytes;
+        if (bytes !== undefined && declaredName(bytes) === name) return true;
       }
       return false;
     },
   };
+}
+
+/**
+ * the newest content committed for each file of these definitions, from one
+ * read of the log and one of the base; none for a file whose newest content
+ * is chunked, or whose partition has a commit that does not read as one
+ */
+function committedContents(
+  commitStore: Pick<
+    SqliteCommitStore,
+    "baseDefinitionRecords" | "definitionOpsAfter"
+  >,
+  namespace: string,
+  files: readonly { readonly owner: string }[],
+): ReadonlyMap<string, ReadonlyMap<string, string>> {
+  const contents = new Map(
+    files.map(({ owner }) => [owner, new Map<string, string>()]),
+  );
+  const set = (partition: string, key: string, inline: string | null) => {
+    if (inline === null) contents.get(partition)?.delete(key);
+    else contents.get(partition)?.set(key, inline);
+  };
+  for (
+    const { partition, key, inline } of commitStore.baseDefinitionRecords(
+      namespace,
+    )
+  ) set(partition, key, inline);
+  const unread = new Set<string>();
+  for (
+    const op of commitStore.definitionOpsAfter(
+      namespace,
+      [...contents.keys()].map((partition) => ({ partition, seq: 0 })),
+    )
+  ) {
+    if (op.kind === null) unread.add(op.partition);
+    else if (op.key !== null) set(op.partition, op.key, op.inline);
+  }
+  for (const partition of unread) contents.delete(partition);
+  return contents;
 }
 
 function directoryOf(key: string): string {

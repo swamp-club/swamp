@@ -3580,6 +3580,32 @@ Deno.test({
   },
 });
 
+Deno.test("SqliteCommitStore.baseDefinitionRecords: gives what a compaction folded of each definition's files, and nothing of other partitions", async () => {
+  await withStore(async (store) => {
+    const id = "00000000-0000-4000-8000-000000000001";
+    const partition = partitionOf({ kind: "definition", id });
+    const key = RecordKey.create(`auto-definitions/test/${id}.yaml`);
+    const inline = btoa(`name: "@acme/a"`);
+    await store.append(modelCommit(1, [
+      await putOp({
+        intent: createIntent({
+          kind: "auto-definition.save",
+          autoDefinition: { id },
+        }),
+        key,
+        inline,
+      }),
+    ], { partition, txnId: "definition" }));
+    await store.append(modelCommit(1, [await savePut("a", 1)]));
+    assertEquals(store.baseDefinitionRecords(""), []);
+    await store.compactHistory(Number.MAX_SAFE_INTEGER);
+    assertEquals(
+      store.baseDefinitionRecords("").map((row) => ({ ...row })),
+      [{ partition: partition.toString(), key: key.toString(), inline }],
+    );
+  });
+});
+
 Deno.test("SqliteCommitStore.definitionOpsAfter: gives each op past the seq asked for, with content only for a file named by an id", async () => {
   await withStore(async (store, path) => {
     const [named, byId, other] = [1, 2, 3].map((n) =>

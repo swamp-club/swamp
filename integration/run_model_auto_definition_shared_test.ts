@@ -351,8 +351,13 @@ Deno.test("saveCreated: a create past a compacted history leaves the clone's cop
     const b = await open(f.repoB);
     const named = (name: string) =>
       Definition.create({ name, globalArguments: {} });
-    const [folded, made] = [named("folded"), named("made")];
+    const [folded, byId, made] = [
+      named("folded"),
+      named("@acme/folded"),
+      named("made"),
+    ];
     await create(a, f.childType, folded);
+    await create(a, f.childType, byId);
     const { commitStore } = v3DatastoreFor(f.repoA, f.datastore);
     await commitStore.compactHistory(Number.MAX_SAFE_INTEGER, {
       fence: commitStore.writerFence()!,
@@ -378,6 +383,10 @@ Deno.test("saveCreated: a create past a compacted history leaves the clone's cop
       v3DatastoreFor(f.repoB, f.datastore).readModel.isComplete(),
       true,
     );
+    await assertRejects(
+      () => create(b, f.childType, named(byId.name)),
+      DefinitionNameTakenError,
+    );
     const staged = (ctx: Ctx) =>
       ctx.repoContext.unifiedDataRepo.getContent(
         f.childType,
@@ -389,7 +398,7 @@ Deno.test("saveCreated: a create past a compacted history leaves the clone's cop
     await closeV3Datastores();
     const again = await open(f.repoA);
     assertEquals(new TextDecoder().decode((await staged(again))!), "kept");
-    for (const { name, id } of [folded, made]) {
+    for (const { name, id } of [folded, byId, made]) {
       assertEquals(await idsNamed(again, name), [id]);
     }
   });

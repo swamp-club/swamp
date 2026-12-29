@@ -3428,6 +3428,24 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     ) as unknown as DefinitionOpRow[];
   }
 
+  /** what the compacted base holds of each definition's files; no inline when chunked */
+  baseDefinitionRecords(
+    namespace: string,
+  ): readonly {
+    readonly partition: string;
+    readonly key: string;
+    readonly inline: string | null;
+  }[] {
+    this.#assertOpen();
+    return this.#db.prepare(
+      "SELECT partition, record_key AS key, inline FROM base_records WHERE namespace = ? AND partition >= ? AND partition < ?",
+    ).all(
+      namespace,
+      DEFINITION_PARTITION_RANGE.from,
+      DEFINITION_PARTITION_RANGE.to,
+    ) as { partition: string; key: string; inline: string | null }[];
+  }
+
   /** a run's partition names its workflow too, which a lock on the run lacks */
   runPartitionsOf(namespace: string, runId: string): readonly PartitionKey[] {
     this.#assertOpen();

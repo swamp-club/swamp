@@ -4017,6 +4017,12 @@ under the member's name, a user's behavior may already be called `leases` or
 has its name. Any other type, one added later included, is judged against every
 type. A rules test ties the list to the lookups in the source.
 
+A definition whose name cannot be a file name is stored under its id, so only
+its content says the name. The check reads the newest committed content of all of
+them at once, from the log and the compacted base (`definitionOpsAfter`,
+`baseDefinitionRecords`), since it holds the writer lease meanwhile; it opens a
+file only when the store does not hold its content inline.
+
 When a compaction folded a partition the check needs, applying it loads the
 whole base, which leaves the read model incomplete. The check then catches up in
 full: an incomplete index cannot show that a name is free, and a serve would

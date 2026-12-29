@@ -25,6 +25,7 @@ import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import { modelCommit } from "../../domain/datastore_v3/v3_test_helpers.ts";
 import { definitionNamesOf } from "./definition_name_claim.ts";
+import type { DefinitionOpRow } from "./sqlite_commit_store.ts";
 
 const signal = new AbortController().signal;
 
@@ -59,6 +60,22 @@ function fixture(compacted: ReadonlyMap<string, number> = new Map()) {
   const files = new Map<string, { owner: string; bytes: Uint8Array }>();
   const reads: string[] = [];
   const caughtUp: string[] = [];
+  const base: { partition: string; key: string; inline: string | null }[] = [];
+  const opened: string[] = [];
+  const newest: { row: Partial<DefinitionOpRow> } = { row: {} };
+  const apply = (key: string) => {
+    for (const commit of log.get(key)!.slice(applied.get(key) ?? 0)) {
+      for (const op of commit.ops) {
+        if (op.kind === "put" && "inline" in op.content) {
+          files.set(op.key.toString(), {
+            owner: key,
+            bytes: new TextEncoder().encode(atob(op.content.inline)),
+          });
+        } else if (op.kind === "tombstone") files.delete(op.key.toString());
+      }
+    }
+    applied.set(key, log.get(key)!.length);
+  };
   let complete = true;
   const keyOf = (id: string) =>
     partitionOf({ kind: "definition", id }).toString();
@@ -68,6 +85,7 @@ function fixture(compacted: ReadonlyMap<string, number> = new Map()) {
         partition,
         seq: commits.length,
       })),
+    baseDefinitionRecords: () => base,
     definitionOpsAfter: (_namespace, after) =>
       after.flatMap(({ partition, seq }) => {
         reads.push(partition);
@@ -81,6 +99,7 @@ function fixture(compacted: ReadonlyMap<string, number> = new Map()) {
             inline: op.kind === "put" && "inline" in op.content
               ? op.content.inline
               : null,
+            ...(commit.seq === log.get(partition)!.length ? newest.row : {}),
           }))
         );
       }),
@@ -90,37 +109,33 @@ function fixture(compacted: ReadonlyMap<string, number> = new Map()) {
       const key = partition.toString();
       caughtUp.push(key);
       if (compacted.has(key)) complete = false;
-      for (const commit of log.get(key)!.slice(applied.get(key) ?? 0)) {
-        for (const op of commit.ops) {
-          if (op.kind === "put" && "inline" in op.content) {
-            files.set(op.key.toString(), {
-              owner: key,
-              bytes: new TextEncoder().encode(atob(op.content.inline)),
-            });
-          } else if (op.kind === "tombstone") files.delete(op.key.toString());
-        }
-      }
-      applied.set(key, log.get(key)!.length);
+      apply(key);
       return Promise.resolve({ applied: 1, cursor: 0 });
     },
     isComplete: () => complete,
     catchUp: () => {
       complete = true;
       caughtUp.push("all");
+      for (const key of log.keys()) apply(key);
       return Promise.resolve({ applied: 0, cursor: 0 });
     },
     presentFilesUnder: () =>
       Promise.resolve([...files].map(([key, f]) => ({ key, owner: f.owner }))),
-    recordBytes: (_namespace, _partition, key) =>
-      Promise.resolve({
+    recordBytes: (_namespace, _partition, key) => {
+      opened.push(key);
+      return Promise.resolve({
         record: undefined as never,
         bytes: files.get(key)!.bytes,
-      }),
+      });
+    },
   });
   return {
     names,
     reads,
     caughtUp,
+    base,
+    opened,
+    newest,
     keyOf,
     async land(id: string, op: Op | Promise<Op>) {
       const partition = partitionOf({ kind: "definition", id });
@@ -200,6 +215,68 @@ Deno.test("definitionNamesOf: a definition stored under its id holds the name it
   assertEquals(await f.taken("@acme/thing"), true);
   await f.land(id, remove(id, id));
   assertEquals(await f.taken("@acme/thing"), false);
+});
+
+Deno.test("definitionNamesOf: a definition stored under its id is judged by its newest committed content, without opening its file", async () => {
+  const f = fixture();
+  const id = crypto.randomUUID();
+  await f.land(id, save(id, "@acme/it's", id));
+  assertEquals(await f.taken("@acme/it's"), true);
+  assertEquals(await f.taken("@acme/other"), false);
+  await f.land(id, save(id, "@acme/renamed", id));
+  assertEquals(await f.taken("@acme/renamed"), true);
+  assertEquals(await f.taken("@acme/it's"), false);
+  assertEquals(f.opened, []);
+});
+
+for (
+  const [what, row] of [
+    ["is chunked", { inline: null }],
+    ["is in a commit that does not read as one", {
+      kind: null,
+      key: null,
+      inline: null,
+    }],
+  ] as const
+) {
+  Deno.test(`definitionNamesOf: a definition stored under its id is judged by its file when its newest content ${what}`, async () => {
+    const f = fixture();
+    const id = crypto.randomUUID();
+    await f.land(id, save(id, "@acme/old", id));
+    await f.land(id, save(id, "@acme/new", id));
+    f.newest.row = row;
+    assertEquals(await f.taken("@acme/old"), false);
+    assertEquals(await f.taken("@acme/new"), true);
+  });
+}
+
+Deno.test("definitionNamesOf: after a compaction one definition loads the base and one catch-up does the rest", async () => {
+  const ids = [1, 2, 3].map(() => crypto.randomUUID());
+  const keys = ids.map((id) =>
+    partitionOf({ kind: "definition", id }).toString()
+  );
+  const f = fixture(new Map(keys.map((key) => [key, 1])));
+  for (const id of ids) await f.land(id, save(id, `n-${id}`));
+  assertEquals(await f.taken(`n-${ids[2]}`), true);
+  assertEquals(f.caughtUp, [keys[0], "all"]);
+});
+
+Deno.test("definitionNamesOf: a definition stored under its id is judged by the compacted base when the log no longer holds it, and by its file when neither does", async () => {
+  const id = crypto.randomUUID();
+  const partition = partitionOf({ kind: "definition", id }).toString();
+  const f = fixture(new Map([[partition, 1]]));
+  await f.land(id, save(id, "@acme/old", id));
+  const key = `auto-definitions/test/${id}.yaml`;
+  assertEquals(await f.taken("@acme/old"), true);
+  assertEquals(f.opened, [key]);
+  f.base.push({
+    partition,
+    key,
+    inline: btoa(`id: ${id}\nname: "@acme/old"\n`),
+  });
+  assertEquals(await f.taken("@acme/old"), true);
+  assertEquals(await f.taken("@acme/other"), false);
+  assertEquals(f.opened, [key]);
 });
 
 Deno.test("definitionNamesOf: a definition whose commits were compacted away is applied, never taken as free", async () => {
