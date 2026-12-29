@@ -193,7 +193,14 @@ export function behaviorOrphaned(
           owners.length > 1 ? " --id <id>" : ""
         }' to bind the name to that id, or 'swamp data prune' to delete ` +
           `that data and start afresh.`
-        : `Run 'swamp data prune' to delete that data and start afresh.`)
+        : `Do not run 'swamp data prune' until you know whose data this is. ` +
+          `It deletes all data that has no definition, for everyone, and ` +
+          `this may be a teammate's work or your own refused offline work. ` +
+          `'swamp datastore status' lists work kept in this checkout, and ` +
+          `'swamp data prune --dry-run --json' lists what a prune would ` +
+          `delete. If it is a teammate's, ask whoever ran it: they may be ` +
+          `able to bring the ${w.noun} back. To start afresh without ` +
+          `deleting it, use another name.`)
     ),
     {
       idOrName,

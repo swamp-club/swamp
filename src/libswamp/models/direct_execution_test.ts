@@ -2533,7 +2533,7 @@ Deno.test("resolveOrCreateDefinition: an existing definition is adopted without 
   assertEquals(asked, false);
 });
 
-Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, the orphan refusal names only data prune", async () => {
+Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, the orphan refusal warns off data prune", async () => {
   const modelDef = createTestModelDef(undefined, { run: z.object({}) });
   const result = await resolveOrCreateDefinition(
     {
@@ -2560,7 +2560,10 @@ Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, th
   if (!result.ok) {
     assertEquals(result.error.code, "behavior_orphaned");
     assertEquals(result.error.message.includes("reconnect"), false);
-    assertStringIncludes(result.error.message, "'swamp data prune'");
+    assertStringIncludes(
+      result.error.message,
+      "Do not run 'swamp data prune' until you know whose data this is.",
+    );
   }
 });
 

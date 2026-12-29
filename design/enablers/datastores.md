@@ -1100,8 +1100,9 @@ that reads only the cache would treat the name as new.
   behavior keeps its id and is no orphan. `behavior get` reports the same
   error for a missed name or id. The catalog is local, so this sees only data
   the checkout has pulled; recovery is the primary path. On v3, where
-  `reconnect` refuses, the message names only `swamp data prune`
-  (`orphansReconnectable`). While a definition file cannot be read, the
+  `reconnect` refuses (`orphansReconnectable`), the message warns against
+  `swamp data prune` until the reader knows whose data it is: a prune deletes
+  all data without a definition, for everyone. While a definition file cannot be read, the
   definition may be in it, so the message names the files and suggests neither
   (`unreadableDefinitions`).
 - **A first run locks what it created**: a direct run whose definition did not

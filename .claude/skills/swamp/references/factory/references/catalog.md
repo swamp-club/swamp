@@ -615,8 +615,9 @@ The README also has an incident process with `triggers` that signal workflow
 - Needs item 2026.12.24.1 or later; an older item needs
   `noteSources: ["@swamp/factory/outputs"]`.
 - A kill in the very first run leaves "no behavior definition".
-  `swamp data prune` clears it, but deletes all data without a definition, for
-  everyone: run it with `--dry-run --json` first, and only if all of it may go.
+  `swamp data prune` clears it, along with your other data without a definition:
+  run it with `--dry-run --json` first, and only if all it lists may go. It
+  leaves out others' data; `--include-others` deletes that too, for everyone.
 
 **Dependencies:** `@swamp/factory/item`.
 
