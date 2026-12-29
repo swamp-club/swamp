@@ -1286,6 +1286,34 @@ for (const slowPush of [false, true]) {
   });
 }
 
+Deno.test("datastoreSetupFilesystem: from an empty namespace of a bucket, nothing arrives, never what .swamp/ holds", async () => {
+  await withRepoOnBucket(async (m) => {
+    await writeFile(join(m.repoDir, ".swamp", "data", "stale"), "stale");
+    const datastorePath = join(m.dir, "shared");
+    const events = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        createDatastoreSetupDeps(
+          m.repoDir,
+          () => Promise.resolve(undefined),
+          (_repoDir, value) => Promise.resolve(value),
+        ),
+        {
+          datastorePath,
+          repoDir: m.repoDir,
+          skipMigration: false,
+          outgoingCachePath: m.cache,
+          outgoingNamespace: "empty",
+        },
+      ),
+    );
+    const completed = events.at(-1);
+    assert(completed?.kind === "completed", JSON.stringify(completed));
+    assertEquals(completed.data.filesCopied, 0);
+    assertEquals(await exists(join(datastorePath, "data", "stale")), false);
+  });
+});
+
 Deno.test("datastoreSetupFilesystem: from a bucket, a namespace's records and content the cache lacks arrive, or setup refuses", async () => {
   await withRepoOnBucket(async (m) => {
     await leaveOutOfCache(m, [RAW_KEY]);

@@ -33,7 +33,9 @@ async function withCache(
     await write(cache, "old");
     await fn(cache, dir);
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await Deno.remove(dir, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
   }
 }
 

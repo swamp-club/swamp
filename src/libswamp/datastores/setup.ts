@@ -2103,7 +2103,15 @@ export async function* datastoreSetupExtension(
           try {
             await deps.updateRepoConfig(input.repoDir, persistedConfig);
           } catch (error) {
-            await swap?.rollback();
+            try {
+              await swap?.rollback();
+            } catch (rollbackError) {
+              const msg = rollbackError instanceof Error
+                ? rollbackError.message
+                : String(rollbackError);
+              ctx.logger
+                .warn`The previous cache could not be put back; the next setup keeps it and names it: ${msg}`;
+            }
             throw error;
           }
           // the replaced cache holds the only local copy of kept config files
@@ -2449,6 +2457,8 @@ async function hydrateOutgoingBucket(
         ),
       };
     }
+    // an empty namespace has no directory, and a missing root reads as .swamp/
+    await deps.ensureDir(root);
     return { root };
   } catch (error) {
     return {
