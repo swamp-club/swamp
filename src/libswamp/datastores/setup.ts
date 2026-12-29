@@ -133,6 +133,16 @@ import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml
 import { isLocalEncryptionType } from "../../domain/vaults/local_encryption_key_source.ts";
 import { SyncTimeoutError } from "../../domain/datastore/datastore_sync_service.ts";
 import {
+  type DatastoreTarget,
+  isSameDatastoreTarget,
+} from "../../domain/datastore/datastore_target.ts";
+import {
+  type CacheSwap,
+  stageCache,
+  type StagedCache,
+} from "../../infrastructure/persistence/staged_cache.ts";
+import { pullWholeDatastore } from "../../infrastructure/persistence/whole_pull.ts";
+import {
   readNamespaceManifest,
   writeNamespaceManifest,
 } from "../../infrastructure/persistence/namespace_manifest.ts";
@@ -211,6 +221,12 @@ export type DatastoreSetupWarningData =
     code: "control_plane_left_behind";
     message: string;
     groups: { prefix: string; count: number }[];
+  }
+  | {
+    /** an interrupted move's old cache, or one that could not be deleted */
+    code: "previous_cache_kept";
+    message: string;
+    path: string;
   };
 
 /** tierPath is undefined when the named datastore cannot be resolved */
@@ -232,6 +248,8 @@ export interface DatastoreSetupFilesystemInput {
   directories?: string[];
   skipMigration: boolean;
   outgoingCachePath?: string;
+  /** resolved, as .swamp.yaml may hold an expression; that value when unset */
+  outgoingNamespace?: string;
   /**
    * migration reads from it instead of {repoDir}/.swamp, and setup stops when
    * it is missing
@@ -383,7 +401,21 @@ export interface DatastoreSetupDeps {
     repoDir: string,
     cachePath: string,
     signal: AbortSignal,
+    namespace?: string,
   ) => Promise<BucketControlPlane>;
+  /** the current extension datastore, its config expressions resolved */
+  outgoingDatastoreTarget: (repoDir: string) => Promise<DatastoreTarget>;
+  /**
+   * pulls all of the current extension datastore into its cache, content a lazy
+   * cache lacks included; resolves to the number of files pulled
+   */
+  hydrateOutgoingCache: (
+    repoDir: string,
+    cachePath: string,
+    namespace: string | undefined,
+    signal: AbortSignal,
+  ) => Promise<number>;
+  stageCache: (cachePath: string) => Promise<StagedCache>;
 }
 
 const MOVE_OFF_V3_REFUSAL: DatastoreSetupEvent = {
@@ -466,6 +498,24 @@ export async function* datastoreSetupFilesystem(
             return;
           }
         }
+        const unresolved = await unresolvedBucketRefusal(deps, input);
+        if (unresolved) {
+          yield unresolved;
+          return;
+        }
+        if (input.outgoingCachePath !== undefined && !input.skipMigration) {
+          const hydrated = await hydrateOutgoingBucket(
+            deps,
+            input,
+            input.outgoingCachePath,
+            setupSyncTimeoutMs(),
+          );
+          if ("refusal" in hydrated) {
+            yield hydrated.refusal;
+            return;
+          }
+        }
+
         if (input.format === undefined && input.defaultV3) {
           const chosen = await defaultFilesystemFormat(
             ctx,
@@ -543,6 +593,7 @@ export async function* datastoreSetupFilesystem(
             deps,
             input.repoDir,
             input.outgoingCachePath,
+            input.outgoingNamespace,
           );
           if ("refusal" in outgoing) {
             yield outgoing.refusal;
@@ -835,6 +886,7 @@ async function outgoingPlaneHeld(
     readonly repoDir: string;
     readonly skipMigration: boolean;
     readonly outgoingCachePath?: string;
+    readonly outgoingNamespace?: string;
     readonly outgoingDatastorePath?: string;
     readonly ownHeartbeatId?: string;
   },
@@ -845,6 +897,7 @@ async function outgoingPlaneHeld(
       deps,
       input.repoDir,
       input.outgoingCachePath,
+      input.outgoingNamespace,
       input.ownHeartbeatId,
     );
     return "refusal" in outgoing || outgoing.source.size > 0;
@@ -966,11 +1019,7 @@ async function defaultExtensionFormat(
       ? [input.outgoingDatastorePath]
       : []),
     ...(!input.skipMigration && input.outgoingCachePath
-      ? [
-        input.namespace
-          ? join(input.outgoingCachePath, input.namespace)
-          : input.outgoingCachePath,
-      ]
+      ? [await outgoingRecordRoot(deps, input, input.outgoingCachePath)]
       : []),
   ];
   return await anyHoldRecords(deps, dirs)
@@ -1176,11 +1225,7 @@ async function* setupV3Extension(
       ? [input.outgoingDatastorePath]
       : []),
     ...(!input.skipMigration && input.outgoingCachePath
-      ? [
-        input.namespace
-          ? join(input.outgoingCachePath, input.namespace)
-          : input.outgoingCachePath,
-      ]
+      ? [await outgoingRecordRoot(deps, input, input.outgoingCachePath)]
       : []),
   ];
   for (const dir of dirs) {
@@ -1283,10 +1328,12 @@ export interface DatastoreSetupExtensionInput {
   /** the serve asking, whose own fresh heartbeat does not refuse the move */
   ownHeartbeatId?: string;
   /**
-   * the current extension datastore's local cache, which a v3 setup checks for
-   * records, as it checks the checkout
+   * the current extension datastore's local cache: a v2 setup moves its records,
+   * a v3 setup refuses when it holds any
    */
   outgoingCachePath?: string;
+  /** resolved, as .swamp.yaml may hold an expression; that value when unset */
+  outgoingNamespace?: string;
   /**
    * format 3 needs a provider that can host it, a new and empty bucket prefix
    * and a repository with no records
@@ -1303,6 +1350,7 @@ export async function* datastoreSetupExtension(
 ): AsyncIterable<DatastoreSetupEvent> {
   // the empty v3 datastore setup moves off stays locked until it has switched
   const held: { release?: () => Promise<void> } = {};
+  const staging: { cache?: StagedCache } = {};
   // moving off an empty v3: its .swamp/_control is carried, never dropped
   let carryLocalPlane = false;
   try {
@@ -1479,26 +1527,7 @@ export async function* datastoreSetupExtension(
         let filesPulled = 0;
         let onlyTimeouts = true;
 
-        // Setup runs outside the flush coordinator, so it does not pick up
-        // per-config syncTimeoutMs. Resolution: CLI --timeout > env var > default.
-        const timeoutMs = (() => {
-          if (
-            input.syncTimeoutMsOverride != null &&
-            input.syncTimeoutMsOverride > 0
-          ) {
-            return input.syncTimeoutMsOverride;
-          }
-          const envValue = Deno.env.get(SYNC_TIMEOUT_ENV_VAR);
-          const parsedTimeout = envValue ? Number.parseInt(envValue, 10) : NaN;
-          return Number.isFinite(parsedTimeout) && parsedTimeout > 0
-            ? parsedTimeout
-            : DEFAULT_SYNC_TIMEOUT_MS;
-        })();
-
-        const syncService = provider.createSyncService?.(
-          input.repoDir,
-          cachePath,
-        );
+        const timeoutMs = setupSyncTimeoutMs(input.syncTimeoutMsOverride);
         const ns = input.namespace;
 
         // a v2 binding to a name reserved later still works unless it is a layout
@@ -1536,6 +1565,57 @@ export async function* datastoreSetupExtension(
           }
         }
 
+        const unresolved = await unresolvedBucketRefusal(deps, input);
+        if (unresolved) {
+          yield unresolved;
+          return;
+        }
+        // set only when the records move off a bucket to another datastore
+        let outgoingRoot: string | undefined;
+        if (input.outgoingCachePath !== undefined && !input.skipMigration) {
+          let current: DatastoreTarget;
+          try {
+            current = await deps.outgoingDatastoreTarget(input.repoDir);
+          } catch (error) {
+            yield recordsLeftBehind(
+              `The current datastore could not be opened (${
+                error instanceof Error ? error.message : String(error)
+              })`,
+            );
+            return;
+          }
+          const sameTarget = isSameDatastoreTarget({
+            ...current,
+            namespace: input.outgoingNamespace ??
+              (await deps.currentDatastore(input.repoDir)).namespace,
+          }, {
+            type: input.type,
+            datastorePath: provider.resolveDatastorePath(input.repoDir),
+            config,
+            namespace: ns,
+          });
+          if (!sameTarget) {
+            // before the pull, which would refill a cache this restores
+            if (await isSamePath(input.outgoingCachePath, cachePath)) {
+              staging.cache = await deps.stageCache(cachePath);
+              if (staging.cache.strandedPath) {
+                yield previousCacheKept(staging.cache.strandedPath);
+              }
+            }
+            const hydrated = await hydrateOutgoingBucket(
+              deps,
+              input,
+              input.outgoingCachePath,
+              timeoutMs,
+            );
+            if ("refusal" in hydrated) {
+              yield hydrated.refusal;
+              return;
+            }
+            outgoingRoot = hydrated.root;
+          }
+        }
+
         if (input.format === undefined && input.defaultV3) {
           const chosen = await defaultExtensionFormat(deps, input, provider);
           if (chosen.warning) {
@@ -1559,6 +1639,18 @@ export async function* datastoreSetupExtension(
           return;
         }
 
+        const syncCachePath = staging.cache?.path ?? cachePath;
+        const syncService = provider.createSyncService?.(
+          input.repoDir,
+          syncCachePath,
+        );
+        if (outgoingRoot !== undefined && !syncService) {
+          yield recordsLeftBehind(
+            `${input.type} offers no sync service to upload the current datastore with`,
+          );
+          return;
+        }
+
         let migrationResult:
           | {
             filesCopied: number;
@@ -1574,8 +1666,7 @@ export async function* datastoreSetupExtension(
         // them. A cache left by an earlier failed setup can hold every one,
         // so a copy of nothing still needs its push and cleanup.
         let skippedConfigFiles = 0;
-        // a filesystem datastore outside the repo is the source, not .swamp/
-        const sourceDir = input.outgoingDatastorePath ??
+        const sourceDir = input.outgoingDatastorePath ?? outgoingRoot ??
           swampPath(input.repoDir);
         // a namespace set before setup with no data yet has nothing to copy into
         // the cache; pull and namespace registration still run
@@ -1622,6 +1713,7 @@ export async function* datastoreSetupExtension(
               deps,
               input.repoDir,
               input.outgoingCachePath,
+              input.outgoingNamespace,
               input.ownHeartbeatId,
             );
             if ("refusal" in outgoing) {
@@ -1719,11 +1811,20 @@ export async function* datastoreSetupExtension(
           // under managedConfig, instance-local state in .swamp/config (pulled
           // extension sources, the lockfile) must never reach the cache: the push
           // would upload it over the remote config tier
-          const role = await sourceConfigRole(deps, input.repoDir, sourceDir);
+          const sourceRole = await sourceConfigRole(
+            deps,
+            input.repoDir,
+            sourceDir,
+          );
+          // a bucket's cached config is the shared one, never instance-local
+          const role = outgoingRoot !== undefined &&
+              sourceRole === "instance_local"
+            ? "tier"
+            : sourceRole;
           migrationSkips = inRepoConfigMigrationSkips(role);
           cleanupKeeps = migrationSkips;
 
-          const migrationDest = ns ? join(cachePath, ns) : cachePath;
+          const migrationDest = ns ? join(syncCachePath, ns) : syncCachePath;
 
           // An in-repo tier may be joining a remote holding the team's config
           // tier: pull it first so the push never overwrites it. Any failure
@@ -1893,7 +1994,7 @@ export async function* datastoreSetupExtension(
           // ensures the cache directory exists before pull: the skip-migration
           // path does not create it, and a sync service that does not ensureDir
           // would ENOENT on the first write
-          await deps.ensureDir(cachePath);
+          await deps.ensureDir(syncCachePath);
           yield { kind: "hydrating" };
           ctx.logger.debug`Hydrating cache from remote datastore...`;
           try {
@@ -1938,7 +2039,7 @@ export async function* datastoreSetupExtension(
           if (input.outgoingDatastorePath) {
             ctx.logger
               .info`Left the previous datastore's data in place at ${sourceDir}`;
-          } else {
+          } else if (outgoingRoot === undefined) {
             await deps.cleanupSourceDirs(
               sourceDir,
               migrationResult.directoriesMigrated,
@@ -1967,8 +2068,28 @@ export async function* datastoreSetupExtension(
             };
           }
         }
+        let swap: CacheSwap | undefined;
+        if (staging.cache && (errors.length === 0 || onlyTimeouts)) {
+          try {
+            swap = await staging.cache.swapIn();
+          } catch (error) {
+            onlyTimeouts = false;
+            errors.push(
+              `The new cache could not replace ${cachePath} (${
+                error instanceof Error ? error.message : String(error)
+              }); the repository stays on its current datastore.`,
+            );
+          }
+        }
+
         if (errors.length === 0 && keptConfigPaths.length > 0) {
-          const localConfigPath = join(sourceDir, "config");
+          const localConfigPath = staging.cache && outgoingRoot !== undefined
+            ? join(
+              staging.cache.outgoingPath,
+              relative(input.outgoingCachePath!, outgoingRoot),
+              "config",
+            )
+            : join(sourceDir, "config");
           yield {
             kind: "warning",
             data: {
@@ -2000,7 +2121,17 @@ export async function* datastoreSetupExtension(
           if (ns) {
             persistedConfig.namespace = ns;
           }
-          await deps.updateRepoConfig(input.repoDir, persistedConfig);
+          try {
+            await deps.updateRepoConfig(input.repoDir, persistedConfig);
+          } catch (error) {
+            await swap?.rollback();
+            throw error;
+          }
+          // the replaced cache holds the only local copy of kept config files
+          const undeleted = keptConfigPaths.length > 0
+            ? undefined
+            : await swap?.commit();
+          if (undeleted) yield previousCacheKept(undeleted);
           await deps.invalidateCatalog(input.repoDir);
           if (controlCarried) {
             // the local plane is frozen from here: a later setup must not bring
@@ -2015,8 +2146,11 @@ export async function* datastoreSetupExtension(
         // Only after a complete transfer: a timeout-only commit may leave the
         // tier partly hydrated, which proves nothing about the remote.
         if (errors.length === 0) {
+          const settled = staging.cache
+            ? provider.createSyncService?.(input.repoDir, cachePath)
+            : syncService;
           const hydrateFile = input.hydrationStrategy === "lazy"
-            ? syncService?.hydrateFile?.bind(syncService)
+            ? settled?.hydrateFile?.bind(settled)
             : undefined;
           const warning = await emptyConfigTierWarning(
             ctx,
@@ -2090,11 +2224,14 @@ export async function* datastoreSetupExtension(
                   "Re-run the same command to retry. Local data is preserved and the retry is safe.",
               }
               : {}),
-            ...(migratedDirs.length > 0
+            // a swapped cache has the path it had, so nothing was relocated
+            ...(migratedDirs.length > 0 && !staging.cache
               ? {
                 sourcePath: sourceDir,
                 destinationPath: cachePath,
-                ...(input.outgoingDatastorePath ? { sourceKept: true } : {}),
+                ...(input.outgoingDatastorePath || outgoingRoot !== undefined
+                  ? { sourceKept: true }
+                  : {}),
               }
               : {}),
           },
@@ -2103,7 +2240,21 @@ export async function* datastoreSetupExtension(
     );
   } finally {
     await held.release?.();
+    // the next setup removes a staged copy this cannot
+    await staging.cache?.discard().catch(() => {});
   }
+}
+
+function previousCacheKept(path: string): DatastoreSetupEvent {
+  return {
+    kind: "warning",
+    data: {
+      code: "previous_cache_kept",
+      message: `The previous datastore's local cache is still at ${path}. ` +
+        `Setup does not use it; delete it once nothing in it is needed.`,
+      path,
+    },
+  };
 }
 
 /**
@@ -2210,6 +2361,112 @@ async function holdsDatastoreSubdir(root: string): Promise<boolean> {
   return false;
 }
 
+interface OutgoingBucketInput {
+  readonly repoDir: string;
+  readonly skipMigration: boolean;
+  readonly outgoingCachePath?: string;
+  readonly outgoingNamespace?: string;
+  readonly outgoingDatastorePath?: string;
+  readonly format?: 2 | 3;
+}
+
+/** where the current bucket's records lie in its cache */
+async function outgoingRecordRoot(
+  deps: DatastoreSetupDeps,
+  input: Pick<OutgoingBucketInput, "repoDir" | "outgoingNamespace">,
+  cachePath: string,
+): Promise<string> {
+  const namespace = input.outgoingNamespace ??
+    (await deps.currentDatastore(input.repoDir)).namespace;
+  return namespace ? join(cachePath, namespace) : cachePath;
+}
+
+const LEAVE_RECORDS_HINT =
+  "To leave them there, run setup with --skip-migration";
+
+function recordsLeftBehind(reason: string): DatastoreSetupEvent {
+  return {
+    kind: "error",
+    error: {
+      code: "datastore_records_not_carried",
+      message: `${reason}, so its records would be left behind. Nothing was ` +
+        `changed. ${LEAVE_RECORDS_HINT}.`,
+    },
+  };
+}
+
+/** a bucket the caller could not resolve is refused, never read as .swamp/ */
+async function unresolvedBucketRefusal(
+  deps: DatastoreSetupDeps,
+  input: OutgoingBucketInput,
+): Promise<DatastoreSetupEvent | undefined> {
+  if (
+    input.skipMigration || input.outgoingCachePath !== undefined ||
+    input.outgoingDatastorePath !== undefined
+  ) return undefined;
+  const { type } = await deps.currentDatastore(input.repoDir);
+  return type === undefined || type === "filesystem"
+    ? undefined
+    : recordsLeftBehind(`The current ${type} datastore could not be resolved`);
+}
+
+/**
+ * a cache can lack records peers pushed and content lazy hydration left on the
+ * remote, so the bucket is pulled whole before anything is copied from it
+ */
+async function hydrateOutgoingBucket(
+  deps: DatastoreSetupDeps,
+  input: OutgoingBucketInput,
+  cachePath: string,
+  timeoutMs: number,
+): Promise<{ root: string } | { refusal: DatastoreSetupEvent }> {
+  const root = await outgoingRecordRoot(deps, input, cachePath);
+  // format 3 refuses any record, so one is enough to know
+  if (input.format === 3 && await anyHoldRecords(deps, [root])) return { root };
+  const current = await deps.currentDatastore(input.repoDir);
+  const type = current.type ?? "current";
+  try {
+    const pulled = await runBoundedSync(
+      type,
+      "pull",
+      timeoutMs,
+      (signal) =>
+        deps.hydrateOutgoingCache(
+          input.repoDir,
+          cachePath,
+          input.outgoingNamespace ?? current.namespace,
+          signal,
+        ),
+    );
+    if (pulled > 0 && await inaccessibleSourceError(root)) {
+      return {
+        refusal: recordsLeftBehind(
+          `The current datastore was downloaded, but ${root} is not there`,
+        ),
+      };
+    }
+    return { root };
+  } catch (error) {
+    return {
+      refusal: recordsLeftBehind(
+        `The current datastore could not be downloaded in full (${
+          summarizeSyncError("pull", type, error).summary
+        })`,
+      ),
+    };
+  }
+}
+
+/** setup runs outside the flush coordinator, so per-config timeouts do not apply */
+function setupSyncTimeoutMs(override?: number): number {
+  if (override != null && override > 0) return override;
+  const envValue = Deno.env.get(SYNC_TIMEOUT_ENV_VAR);
+  const parsed = envValue ? Number.parseInt(envValue, 10) : NaN;
+  return Number.isFinite(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_SYNC_TIMEOUT_MS;
+}
+
 /**
  * an external root that is missing or not a directory is an error, never a
  * fallback to .swamp/
@@ -2244,16 +2501,17 @@ async function resolveMigrationSource(
   // under .swamp/: use the cache path when provided and present on disk
   const swampDir = swampPath(input.repoDir);
   if (input.outgoingCachePath) {
+    const root = await outgoingRecordRoot(deps, input, input.outgoingCachePath);
     try {
-      const stat = await Deno.stat(input.outgoingCachePath);
+      const stat = await Deno.stat(root);
       if (stat.isDirectory) {
         ctx.logger
-          .debug`Migrating from outgoing datastore cache at ${input.outgoingCachePath}`;
-        return { sourceDir: input.outgoingCachePath, fromOutgoingCache: true };
+          .debug`Migrating from outgoing datastore cache at ${root}`;
+        return { sourceDir: root, fromOutgoingCache: true };
       }
     } catch {
       ctx.logger
-        .warn`Outgoing cache path ${input.outgoingCachePath} not found, falling back to ${swampDir}`;
+        .warn`Outgoing cache path ${root} not found, falling back to ${swampDir}`;
     }
   }
   return { sourceDir: swampDir, fromOutgoingCache: false };
@@ -2481,6 +2739,48 @@ export function createDatastoreSetupDeps(
     readonly swampVersion?: string;
   } = {},
 ): DatastoreSetupDeps {
+  const openOutgoing = async (repoDir: string) => {
+    const marker = await new RepoMarkerRepository().read(
+      RepoPath.create(repoDir),
+    );
+    const block = marker?.datastore as
+      | {
+        type?: string;
+        config?: Record<string, unknown>;
+        namespace?: string;
+      }
+      | undefined;
+    const type = block?.type;
+    if (type === undefined || type === "filesystem") {
+      throw new UserError(
+        "The current datastore is not an extension datastore, so it has no remote to read",
+      );
+    }
+    await datastoreTypeRegistry.ensureTypeLoaded(type);
+    const config = await resolveConfigExpressions(repoDir, block?.config ?? {});
+    const provider = datastoreTypeRegistry.get(type)?.createProvider?.(config);
+    if (provider === undefined) {
+      throw new UserError(
+        `Datastore type "${type}" is not registered or has no provider. ` +
+          `Install it with: swamp extension pull ${type}`,
+      );
+    }
+    return {
+      type,
+      config,
+      provider,
+      namespace: block?.namespace || undefined,
+      syncService: (cachePath: string) => {
+        const service = provider.createSyncService?.(repoDir, cachePath);
+        if (service === undefined) {
+          throw new UserError(
+            `The ${type} datastore offers no sync service, so it cannot be read; update the extension, then retry`,
+          );
+        }
+        return service;
+      },
+    };
+  };
   return {
     requireUpgradedRepo,
     resolveConfigExpressions,
@@ -2639,39 +2939,28 @@ export function createDatastoreSetupDeps(
     inspectV3Target,
     hasDatastoreRecords,
     currentDatastore,
-    readOutgoingControlPlane: async (repoDir, cachePath, signal) => {
-      const marker = await new RepoMarkerRepository().read(
-        RepoPath.create(repoDir),
-      );
-      const block = marker?.datastore as
-        | {
-          type?: string;
-          config?: Record<string, unknown>;
-          namespace?: string;
-        }
-        | undefined;
-      const type = block?.type;
-      if (type === undefined || type === "filesystem") {
-        throw new UserError(
-          "The current datastore is not an extension datastore, so it has no remote control plane to read",
-        );
-      }
-      await datastoreTypeRegistry.ensureTypeLoaded(type);
-      const provider = datastoreTypeRegistry.get(type)?.createProvider?.(
-        await resolveConfigExpressions(repoDir, block?.config ?? {}),
-      );
-      const service = provider?.createSyncService?.(repoDir, cachePath);
-      if (service === undefined) {
-        throw new UserError(
-          `The ${type} datastore offers no sync service, so its control plane cannot be read; update the extension, then retry`,
-        );
-      }
+    readOutgoingControlPlane: async (repoDir, cachePath, signal, namespace) => {
+      const outgoing = await openOutgoing(repoDir);
       return await readBucketControlPlane(
-        service,
-        block?.namespace || undefined,
+        outgoing.syncService(cachePath),
+        namespace ?? outgoing.namespace,
         signal,
       );
     },
+    outgoingDatastoreTarget: async (repoDir) => {
+      const { type, config, provider } = await openOutgoing(repoDir);
+      return {
+        type,
+        config,
+        datastorePath: provider.resolveDatastorePath(repoDir),
+      };
+    },
+    hydrateOutgoingCache: async (repoDir, cachePath, namespace, signal) => {
+      const service = (await openOutgoing(repoDir)).syncService(cachePath);
+      await ensureDir(cachePath);
+      return await pullWholeDatastore(service, namespace, signal);
+    },
+    stageCache,
     createV3Datastore: (path) =>
       initializeV3Datastore(path, options.swampVersion ?? "unknown"),
     assertV3BucketHost: (provider, type) => {
@@ -2919,6 +3208,7 @@ async function outgoingControlPlane(
   deps: DatastoreSetupDeps,
   repoDir: string,
   cachePath: string,
+  namespace: string | undefined,
   /** the serve asking, whose own heartbeat is no other serve's */
   ownHeartbeatId?: string,
 ): Promise<
@@ -2934,6 +3224,7 @@ async function outgoingControlPlane(
       repoDir,
       cachePath,
       AbortSignal.timeout(OUTGOING_PLANE_TIMEOUT_MS),
+      namespace,
     );
   } catch (error) {
     return refusal(

@@ -1990,7 +1990,10 @@ export function serveSetupExtensionInput(
       }
       : {}),
     ...(current !== undefined && isCustomDatastoreConfig(current)
-      ? { outgoingCachePath: current.cachePath }
+      ? {
+        outgoingCachePath: current.cachePath,
+        outgoingNamespace: current.namespace,
+      }
       : {}),
     ...(serve.instanceId !== undefined
       ? { ownHeartbeatId: serve.instanceId }

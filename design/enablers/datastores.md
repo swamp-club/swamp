@@ -517,6 +517,8 @@ timeout is recoverable. The datastore type is still written to `.swamp.yaml`,
 and the user resumes with `swamp datastore sync --push --timeout <big>`. Hard
 failures (auth, network, config) still block writing the type. Otherwise a slow
 first push would leave a repo with valid credentials and config un-migrated.
+A timeout while pulling the bucket a repository is leaving is not recoverable:
+setup refuses and changes nothing.
 
 The `SyncTimeoutError` message lists every fix: `--timeout`, the env var,
 updating the datastore extension, releasing a stuck lock. It says "the latest
@@ -13818,12 +13820,54 @@ When switching **from a remote/sync-based datastore to filesystem**, the CLI
 resolves the old datastore's local cache path (`~/.swamp/repos/{repoId}/`) and
 passes it to `datastoreSetupFilesystem` as `outgoingCachePath`. Content is
 copied from the cache, not from `{repoDir}/.swamp`, which is empty for remote
-datastores. If the cache path is missing or unresolvable (e.g. the old
-extension was uninstalled), setup falls back to `{repoDir}/.swamp` and logs a
-warning.
+datastores.
 
-Run `swamp datastore sync --pull` first so the cache is up to date before
-switching.
+**Leaving a bucket** (swamp-club#6570). The records are in the bucket's local
+cache, and the cache may be incomplete: a peer's records not pulled yet, or
+content lazy hydration left on the remote. So before either setup command copies
+anything, `hydrateOutgoingBucket` pulls the current datastore in full, within the
+setup sync timeout. The record root is the cache, or `{cache}/{namespace}` under
+the namespace the resolved config gives, never the raw `.swamp.yaml` value, which
+may be an expression. Setup refuses with `datastore_records_not_carried`, and
+changes nothing, when:
+
+- the current datastore cannot be opened or pulled in full;
+- the cache still reports itself lazy after the pull (`pullWholeDatastore`);
+- the caller could not resolve the current bucket at all, as serve may not. Setup
+  never reads `.swamp/` in its place.
+
+`--skip-migration` is the way off a bucket that cannot be read.
+
+**Bucket to bucket.** `isSameDatastoreTarget`
+(`src/domain/datastore/datastore_target.ts`) tells a move from a re-run by type,
+resolved path, resolved config and namespace. A re-run migrates nothing. Any
+config difference counts as a move, a tuning key included: that costs a redundant
+push, while the opposite mistake loses records.
+
+Both datastores normally resolve to one cache directory,
+`~/.swamp/repos/{repoId}/`, and its sync bookkeeping belongs to the old remote.
+Read against a new remote that already holds data, the old last-synced index makes
+every local record look like a peer's deletion, and the extension removes it. So
+the move never pushes from that cache. `stageCache`
+(`src/infrastructure/persistence/staged_cache.ts`) gives setup an empty sibling,
+`{cache}.incoming`. The records are copied there with `migrateDatastore`, and the
+push, control-plane carry and hydration run against it. The move needs disk space
+for a second copy of the cache. Then setup:
+
+1. renames the old cache to `{cache}.outgoing` and the staged one into its place;
+2. writes `.swamp.yaml`, and puts both caches back if that fails;
+3. deletes `{cache}.outgoing`, or keeps it when it holds config files that lost to
+   the new datastore's (`remote_config_tier_kept` names the path).
+
+The caches swap first because a push that timed out leaves the new bucket
+incomplete. A crash between steps 1 and 2 leaves the repository on the old bucket
+with a cache that holds all its records. The next setup drops a leftover
+`.incoming`, restores an `.outgoing` with no cache beside it, and otherwise
+renames it and reports it in a `previous_cache_kept` warning.
+
+The old bucket keeps its contents. Stop other writers first: a command that writes
+during the move reaches only the old bucket. Checkouts that share a `repoId` share
+the cache, so move them together.
 
 ### Setup under managedConfig
 
@@ -13954,6 +13998,9 @@ no answer is unreachable; no datastore extension is loaded (swamp-club#4281).
 | `src/domain/datastore_v3/identity_factories.ts` | Identity factories for runs, auto-definitions and outputs |
 | `src/domain/datastore_v3/commit_log_unit_of_work.ts` | v3 `CommitLogUnitOfWork`, `TypedChange` and `ContentSource` ports |
 | `src/domain/datastore/unit_of_work.ts` | `UnitOfWork`, `StagedChange` and the `UnitOfWorkBinding` port |
+| `src/domain/datastore/datastore_target.ts` | Whether two resolved datastore configs are the same datastore |
+| `src/infrastructure/persistence/staged_cache.ts` | The second cache a bucket-to-bucket move builds, and its swap |
+| `src/infrastructure/persistence/whole_pull.ts` | A full pull that also completes a lazy cache |
 | `src/infrastructure/persistence/namespace_manifest.ts` | `.namespace.json` read/write for filesystem datastores |
 | `src/infrastructure/persistence/sync_error_diagnostic.ts` | Turns sync failures into user-facing summaries |
 | `src/infrastructure/persistence/lockfile_repository.ts` | Extension lockfile persistence (local or managed-config tier) |
