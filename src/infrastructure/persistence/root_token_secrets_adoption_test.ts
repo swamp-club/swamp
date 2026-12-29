@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { serverTokenSecretFingerprint } from "../../domain/models/access/server_token_model.ts";
 import {
@@ -98,7 +98,10 @@ const serverToken = async (name: string, secret?: string) => ({
 });
 
 async function adopt(f: Fixture, own = new Map<string, Uint8Array>()) {
-  const root = await readBucketRootPlane(f.root);
+  const root = await readBucketRootPlane(
+    f.root,
+    new AbortController().signal,
+  );
   const { entries, leftAtRoot } = await adoptRootTokenSecrets(
     own,
     root,
@@ -179,4 +182,29 @@ Deno.test("mayAdoptRootTokens: not once serve imported the root or the namespace
   for (const key of [ROOT_IMPORT_SENTINEL, `${VALUES}server-token-x`]) {
     assertEquals(mayAdoptRootTokens(new Map([[key, bytes("")]])), false);
   }
+});
+
+Deno.test("readBucketRootPlane: stops at an abort between reads", async () => {
+  await withFixture(async (f) => {
+    await f.mint("server-token-a", "a");
+    await f.mint("server-token-b", "b");
+    const controller = new AbortController();
+    let reads = 0;
+    const root = {
+      list: (prefix: string) => f.root.list(prefix),
+      get: (key: string) => {
+        reads++;
+        controller.abort(new Error("too slow"));
+        return f.root.get(key);
+      },
+      put: () => Promise.reject(new Error("read only")),
+      delete: () => Promise.reject(new Error("read only")),
+    };
+    await assertRejects(
+      () => readBucketRootPlane(root, controller.signal),
+      Error,
+      "too slow",
+    );
+    assertEquals(reads, 1);
+  });
 });

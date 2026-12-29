@@ -57,14 +57,17 @@ export interface AdoptedRootPlane {
 
 export async function readBucketRootPlane(
   root: ControlPlaneStore,
+  signal: AbortSignal,
 ): Promise<BucketRootPlane> {
+  signal.throwIfAborted();
   const keys = await root.list("");
   const tokenSecrets = new Map<string, Uint8Array>();
   for (const key of keys) {
     if (key !== TOKEN_SECRETS_KEY && !key.startsWith(TOKEN_VALUES_PREFIX)) {
       continue;
     }
-    const bytes = await root.get(key);
+    signal.throwIfAborted();
+    const bytes = await root.get(key, { signal });
     if (bytes !== null) tokenSecrets.set(key, new Uint8Array(bytes));
   }
   return { keys, tokenSecrets };
@@ -135,7 +138,7 @@ async function claimedSecrets(
       continue;
     }
     try {
-      // a record from before fingerprints passes on its name alone
+      // a record with no fingerprint passes on its name alone
       await verifyServerTokenSecret(
         token.data,
         await vault.get(token.data.secretKey),

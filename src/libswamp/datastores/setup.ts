@@ -426,6 +426,7 @@ export interface DatastoreSetupDeps {
   readOutgoingRootPlane: (
     repoDir: string,
     cachePath: string,
+    signal: AbortSignal,
   ) => Promise<BucketRootPlane | undefined>;
   /** the current extension datastore, its config expressions resolved */
   outgoingDatastoreTarget: (repoDir: string) => Promise<DatastoreTarget>;
@@ -2557,7 +2558,7 @@ async function outgoingRecordRoot(
 const LEAVE_RECORDS_HINT =
   "To leave them there, run setup with --skip-migration";
 
-/** the root is only read for a warning, so a slow bucket is not waited on */
+/** a root that cannot be read in time costs a warning, never the move */
 const ROOT_CHECK_TIMEOUT_MS = 30_000;
 
 function recordsLeftBehind(reason: string): DatastoreSetupEvent {
@@ -3209,11 +3210,11 @@ export function createDatastoreSetupDeps(
         signal,
       );
     },
-    readOutgoingRootPlane: async (repoDir, cachePath) => {
+    readOutgoingRootPlane: async (repoDir, cachePath, signal) => {
       // a service of its own, as reading a namespace binds one to it
       const root = (await openOutgoing(repoDir)).syncService(cachePath)
         .controlPlaneStore?.();
-      return root && await readBucketRootPlane(root);
+      return root && await readBucketRootPlane(root, signal);
     },
     outgoingDatastoreTarget: async (repoDir) => {
       const { type, config, provider } = await openOutgoing(repoDir);
@@ -3586,7 +3587,7 @@ async function withOwnRootTokens(
       "current",
       "pull",
       ROOT_CHECK_TIMEOUT_MS,
-      () => deps.readOutgoingRootPlane(repoDir, cachePath),
+      (signal) => deps.readOutgoingRootPlane(repoDir, cachePath, signal),
     );
     if (root === undefined) return { entries: own };
     const recordRoot = await outgoingRecordRoot(
@@ -3619,7 +3620,8 @@ async function withOwnRootTokens(
           `${namespace} could not be read (${
             error instanceof Error ? error.message : String(error)
           }). Secrets of tokens minted before the namespace was set may be ` +
-          `left there.`,
+          `left there: rotate any token that 'swamp access token reveal' ` +
+          `cannot read afterwards.`,
         [],
       ),
     };

@@ -787,7 +787,7 @@ Deno.test("namespace migrate: a re-run puts back run logs an earlier version mov
   }, async (base, migrate) => {
     const before = await filesUnder(base);
     const preview = (await migrate({ confirm: false }))[0];
-    assertEquals(preview.kind === "preview" && preview.data.runLogsReturned, 2);
+    assertEquals(preview.kind === "preview" && preview.data.runLogsReturned, 1);
     assertEquals(await filesUnder(base), before);
 
     const last = (await migrate({})).at(-1);

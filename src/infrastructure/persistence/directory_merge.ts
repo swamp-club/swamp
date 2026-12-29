@@ -79,7 +79,7 @@ export async function mergeDirInto(
   leave: LeaveFile = leaveNothing,
 ): Promise<MergeDirResult> {
   const skippedPaths: string[] = [];
-  // a directory with none is renamed whole, as it always was
+  // a directory with no left files is renamed whole
   const holdsLeft = async (dir: string) =>
     leave !== leaveNothing && await dirHasFiles(dir, (name) => !leave(name));
   const mergeRecursive = async (
