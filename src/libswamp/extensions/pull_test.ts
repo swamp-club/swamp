@@ -410,7 +410,8 @@ async function pullWithLocked(
     /** written by the install itself */
     installs?: string[];
     result?: (result: InstallResult) => InstallResult;
-    localLockfilePath?: string;
+    /** a team checkout: what its own lockfile lists beside the shared one */
+    local?: Record<string, string[]>;
     deps?: Partial<ExtensionPullDeps>;
   } = {},
 ): Promise<ExtensionPullEvent | undefined> {
@@ -423,15 +424,23 @@ async function pullWithLocked(
   };
   try {
     const lockfilePath = join(repoDir, "upstream_extensions.json");
-    await Deno.writeTextFile(
-      lockfilePath,
-      JSON.stringify(Object.fromEntries(
-        Object.entries(locked).map(([name, files]) => [
-          name,
-          { version: "2026.01.01.1", pulledAt: "2026-01-01T00:00:00Z", files },
-        ]),
-      )),
-    );
+    const lock = (path: string, entries: Record<string, string[]>) =>
+      Deno.writeTextFile(
+        path,
+        JSON.stringify(Object.fromEntries(
+          Object.entries(entries).map(([name, files]) => [
+            name,
+            {
+              version: "2026.01.01.1",
+              pulledAt: "2026-01-01T00:00:00Z",
+              files,
+            },
+          ]),
+        )),
+      );
+    await lock(lockfilePath, locked);
+    const localLockfilePath = options.local && join(repoDir, "local.json");
+    if (localLockfilePath) await lock(localLockfilePath, options.local!);
     await write(options.present);
     const ref: ExtensionRef = { name: "@stub/ext", version: "1.0.0" };
     const deps = await createExtensionPullDeps(
@@ -439,7 +448,7 @@ async function pullWithLocked(
       lockfilePath,
       [],
       repoDir,
-      { localLockfilePath: options.localLockfilePath },
+      { localLockfilePath },
     );
     const events = await collectEvents(extensionPull(
       createLibSwampContext(),
@@ -517,7 +526,16 @@ Deno.test("extensionPull: names nothing when the dependency is there after the p
 Deno.test("extensionPull: names nothing that waits for the auto-resolver in a team's checkout", async () => {
   const event = await pullWithLocked(
     { "@stub/dep": [DEP_MANIFEST] },
-    { localLockfilePath: "/nonexistent/upstream_extensions.json" },
+    { local: {} },
+  );
+  assertEquals(missingNamed(event), undefined);
+});
+
+Deno.test("extensionPull: names no auto-resolved dependency, though some of its files are missing", async () => {
+  const model = ".swamp/pulled-extensions/@stub/dep/models/dep.ts";
+  const event = await pullWithLocked(
+    {},
+    { local: { "@stub/dep": [DEP_MANIFEST, model] }, present: [DEP_MANIFEST] },
   );
   assertEquals(missingNamed(event), undefined);
 });

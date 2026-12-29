@@ -3450,6 +3450,20 @@ async function scanForExtensionGrafts(
   return results;
 }
 
+/** reads the lockfiles when called, so it sees what a pull has just written */
+export function createMissingLookup(
+  repoDir: string,
+  lockfilePath: string,
+  localLockfilePath: string | undefined,
+): () => Promise<MissingPulledExtension[]> {
+  return async () =>
+    await findMissingPulledExtensions(
+      repoDir,
+      await readInstalledEntries(lockfilePath, localLockfilePath),
+      localLockfilePath,
+    );
+}
+
 /**
  * captures a fresh lockfile snapshot, so use the returned deps for one install
  * only. denoRuntime and repository together activate InstallExtensionService
@@ -3496,12 +3510,11 @@ export async function createExtensionPullDeps(
     denoRuntime: args?.denoRuntime,
     repository: args?.repository,
     archiveCache: args?.archiveCache,
-    findMissing: async () =>
-      await findMissingPulledExtensions(
-        repoDir,
-        await readInstalledEntries(lockfilePath, args?.localLockfilePath),
-        args?.localLockfilePath,
-      ),
+    findMissing: createMissingLookup(
+      repoDir,
+      lockfilePath,
+      args?.localLockfilePath,
+    ),
   };
 }
 

@@ -1496,6 +1496,7 @@ export {
   ConflictError,
   createExtensionPullDeps,
   createInstallContext,
+  createMissingLookup,
   detectConflicts,
   extensionPull,
   type ExtensionPullDeps,

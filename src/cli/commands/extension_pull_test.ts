@@ -36,6 +36,7 @@ import {
 import "../../domain/models/models.ts";
 import type { UpstreamExtensionEntry } from "../../infrastructure/persistence/upstream_extensions.ts";
 import { UserError } from "../../domain/errors.ts";
+import { createMissingLookup } from "../../libswamp/extensions/pull.ts";
 import { join } from "@std/path";
 
 await initializeLogging({});
@@ -235,6 +236,7 @@ async function pullWithConflict(answer: boolean): Promise<{
       force: false,
       outputMode: "log",
       installPolicy: null,
+      findMissing: undefined,
       alreadyPulled: new Set(),
       depth: 0,
       confirm: (question, details) => {
@@ -329,6 +331,7 @@ Deno.test("pullExtension: a dependency's conflict states each replacement once a
       force: false,
       outputMode: "log",
       installPolicy: null,
+      findMissing: undefined,
       alreadyPulled: new Set(),
       depth: 0,
       confirm: () => Promise.resolve(true),
@@ -384,6 +387,7 @@ Deno.test("pullExtension: the forced retry after a dependency's conflict starts 
       force: false,
       outputMode: "log",
       installPolicy: null,
+      findMissing: undefined,
       alreadyPulled: new Set(["@test/before"]),
       depth: 0,
       confirm: () => Promise.resolve(true),
@@ -407,4 +411,47 @@ Deno.test("pullExtension: the forced retry after a dependency's conflict starts 
     }
   }
   assertEquals(retrySeen, [["@test/before"]]);
+});
+
+Deno.test("pullExtension: names a locked dependency that is not on disk", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp_pull_missing_" });
+  const lockfilePath = join(dir, "upstream_extensions.json");
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (...args: unknown[]) => lines.push(args.map(String).join(" "));
+  try {
+    await Deno.writeTextFile(
+      lockfilePath,
+      JSON.stringify({
+        "@test/dep": {
+          version: "2026.01.01.1",
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [".swamp/pulled-extensions/@test/dep/manifest.yaml"],
+        },
+      }),
+    );
+    await pullExtension({ name: "@test/ext", version: null }, {
+      getExtension: () => Promise.resolve(null),
+      downloadArchive: () => Promise.reject(new Error("unused")),
+      getChecksum: () => Promise.resolve(null),
+      logger: getSwampLogger(["extension", "pull"]),
+      lockfileRepository: await LockfileRepository.create(lockfilePath),
+      skillsDirs: [],
+      repoDir: dir,
+      force: false,
+      outputMode: "json",
+      installPolicy: null,
+      findMissing: createMissingLookup(dir, lockfilePath, undefined),
+      alreadyPulled: new Set(),
+      depth: 0,
+      installExtensionFn: () =>
+        Promise.resolve({ ...stubResult(), dependencies: ["@test/dep"] }),
+    });
+  } finally {
+    console.log = original;
+    await Deno.remove(dir, { recursive: true });
+  }
+  assertEquals(JSON.parse(lines.at(-1)!).missingDependencies, [
+    { name: "@test/dep", version: "2026.01.01.1", state: "absent" },
+  ]);
 });

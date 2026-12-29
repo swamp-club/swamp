@@ -251,6 +251,7 @@ for (const { what, entry, printed } of CASES) {
             force: false,
             outputMode,
             installPolicy: null,
+            findMissing: undefined,
             alreadyPulled: new Set(),
             depth: 0,
           });

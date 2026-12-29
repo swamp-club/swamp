@@ -48,7 +48,10 @@ import {
   type ExtensionSearchDeps,
 } from "../../libswamp/extensions/search.ts";
 import { warnLegacyExtensionLayout } from "../../libswamp/extensions/layout.ts";
-import { versionDependencies } from "../../libswamp/extensions/pull.ts";
+import {
+  createMissingLookup,
+  versionDependencies,
+} from "../../libswamp/extensions/pull.ts";
 import { resolveExtensionInstallPolicy } from "../../libswamp/extensions/trust.ts";
 import { withManagedLockfileTransaction } from "../../libswamp/extensions/managed_lockfile_transaction.ts";
 import {
@@ -77,6 +80,7 @@ import {
 } from "../remote_run.ts";
 import type { ExtensionSearchResponse } from "../../serve/protocol.ts";
 import { createDefaultExtensionArchiveCache } from "../../infrastructure/persistence/extension_archive_cache.ts";
+import { transitionalLocalLockfilePath } from "../../infrastructure/persistence/installed_entries.ts";
 
 function resolveServerUrl(): string {
   return Deno.env.get("SWAMP_CLUB_URL") ?? DEFAULT_SWAMP_CLUB_URL;
@@ -343,6 +347,11 @@ export const extensionSearchCommand = withRemoteOptions(
       installPolicy: await resolveExtensionInstallPolicy(repoDir),
       getVersionDependencies: versionDependencies(client, apiKey),
       archiveCache: createDefaultExtensionArchiveCache(),
+      findMissing: createMissingLookup(
+        repoDir,
+        lockfilePath,
+        transitionalLocalLockfilePath(repoDir, marker, lockfilePath),
+      ),
     };
 
     renderLocalEditsOverwriteWarning(

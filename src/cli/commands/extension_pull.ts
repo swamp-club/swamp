@@ -140,7 +140,8 @@ export interface PullContext {
   confirm?: (question: string, details: string[]) => Promise<boolean>;
   installExtensionFn?: ExtensionPullDeps["installExtensionFn"];
   archiveCache?: ExtensionPullDeps["archiveCache"];
-  findMissing?: ExtensionPullDeps["findMissing"];
+  /** required so every caller decides; undefined names no missing dependency */
+  findMissing: ExtensionPullDeps["findMissing"] | undefined;
 }
 
 /** undefined when the user cancelled the overwrite */

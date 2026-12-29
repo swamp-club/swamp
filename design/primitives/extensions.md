@@ -2313,11 +2313,14 @@ pulled automatically.
 - Each is checked against `upstream_extensions.json` and pulled recursively if
   not listed there.
 - A listed one is not installed again, even when its files are missing, as in a
-  git clone: the lockfile is committed and `.swamp/` is not. `extension pull`
-  then ends by naming it, in `--json` as `missingDependencies`, and
-  `swamp extension install` restores it at the locked version. The check is
-  `findMissingPulledExtensions`, as for `extension list`, so a dependency with
-  only some of its files is named too. One the auto-resolver installs is not.
+  git clone: the lockfile is committed and `.swamp/` is not. A pull (`extension
+  pull`, or one from `extension search`) then ends by naming it, in `--json` as
+  `missingDependencies`, and `swamp extension install` restores it at the locked
+  version. The check is `findMissingPulledExtensions`, as for `extension list`,
+  so a dependency with only some of its files is named too. One the
+  auto-resolver installs is not. Neither is a missing dependency of a dependency
+  that was already there, since the pull reads only the manifests it installs;
+  `extension list` shows it.
 - With a shared (managed) lockfile, a listed dependency with missing files is
   installed at the version it pins, since another checkout may have listed it.
 - Recursion stops at depth 10 to prevent circular dependency loops.
