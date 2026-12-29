@@ -33,6 +33,7 @@ import {
   canonicalLockfilePath,
   lockfileRelative,
   readPublishedChannel,
+  readRecordedDependencies,
   readUpstreamExtensions,
 } from "./upstream_extensions.ts";
 
@@ -249,4 +250,28 @@ Deno.test("canonicalLockfilePath: turns a Windows relative() result into the loc
   );
   assertEquals(rel, ".swamp\\bundles\\2f6574ec");
   assertEquals(canonicalLockfilePath(rel), ".swamp/bundles/2f6574ec");
+});
+
+Deno.test("readRecordedDependencies: answers the recorded list, an empty one included", () => {
+  assertEquals(
+    readRecordedDependencies({ dependencies: ["@ns/a@2026.01.01.1"] }),
+    ["@ns/a@2026.01.01.1"],
+  );
+  assertEquals(readRecordedDependencies({ dependencies: [] }), []);
+});
+
+Deno.test("readRecordedDependencies: an absent or hand-edited value reads as null", () => {
+  assertEquals(readRecordedDependencies({}), null);
+  assertEquals(
+    readRecordedDependencies(
+      { dependencies: "@ns/a" } as unknown as { dependencies: string[] },
+    ),
+    null,
+  );
+  assertEquals(
+    readRecordedDependencies(
+      { dependencies: [1] } as unknown as { dependencies: string[] },
+    ),
+    null,
+  );
 });

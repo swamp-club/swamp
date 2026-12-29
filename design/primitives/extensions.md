@@ -923,8 +923,9 @@ check rejects, since it refuses any tar entry containing `..` or starting with
 - `labels`: categorization labels (e.g., `["aws", "kubernetes"]`), at most
   `MAX_LABELS = 20` (`src/domain/extensions/extension_manifest.ts`).
 - `dependencies`: extension names (`@collective/name`) this extension needs.
-  They are pulled automatically. They grant nothing at runtime:
-  `context.runModel()` may call any installed behavior.
+  Missing ones are pulled automatically, and pulling or updating the extension
+  by name upgrades installed ones (see Dependency Upgrades). They grant
+  nothing at runtime: `context.runModel()` may call any installed behavior.
 
 A pulled manifest is another author's, so `parseExtensionManifest` bounds it
 before it parses anything (swamp-club#3862). The file may be at most
@@ -2305,7 +2306,7 @@ rule-wide or file-wide acceptance of a site-scoped rule is not expressible.
 ## Dependencies
 
 Extensions can depend on other extensions. On pull, missing dependencies are
-pulled automatically.
+pulled automatically, and installed ones are upgraded to latest.
 
 ### Dependency Resolution
 
@@ -2313,10 +2314,12 @@ pulled automatically.
 - Each is checked against `upstream_extensions.json` and pulled recursively if
   not listed there.
 - A listed one is not installed again, even when its files are missing, as in a
-  git clone: the lockfile is committed and `.swamp/` is not. A local pull, also
+  git clone: the lockfile is committed and `.swamp/` is not. A dependency upgrade
+  (below) puts one back when a newer version exists. A local pull, also
   one from `extension search`, then ends by naming it, in `--json` as
   `missingDependencies`, and `swamp extension install` restores it at the locked
-  version. The check is `findMissingPulledExtensions`, as for `extension list`,
+  version. It looks after the dependency upgrades, so one they put back is not
+  named. The check is `findMissingPulledExtensions`, as for `extension list`,
   so a dependency with only some of its files is named too. One the
   auto-resolver installs is not. Neither is a missing dependency of a dependency
   that was already there, since the pull reads only the manifests it installs;
@@ -2326,6 +2329,115 @@ pulled automatically.
 - Recursion stops at depth 10 to prevent circular dependency loops.
 - An `alreadyPulled` set tracks extensions visited in one pull session to avoid
   repeat work.
+
+### Dependency Upgrades
+
+`swamp extension pull <name>` and `swamp extension update <name>` also bring
+every installed extension in the named one's dependency closure to the latest
+version on its own lockfile channel, as a fresh pull resolves a missing
+dependency at latest. A pull of an explicit version (`pull <name>@<version>`)
+is a pin and upgrades no dependencies, and `--no-upgrade-dependencies` (serve
+payload `upgradeDependencies: false`) turns the upgrade off for either command.
+The lockfile does not record a version a user chose on purpose, so a dependency
+kept back with `pull <dep>@<version>` is upgraded by the next pull or update of
+an extension that depends on it unless the flag is passed. The walk is
+`walkDependencyClosure` in `src/libswamp/extensions/update.ts`:
+
+- An installed extension's dependencies come from its lockfile entry's
+  `dependencies`, and only for an entry without that field from its
+  `manifest.yaml` on disk (`readDependencies`). A node just upgraded contributes
+  the dependencies of its new manifest. Once entries record the field, what
+  decides is the lockfile and the registry, never which files a checkout has,
+  so every checkout of a shared lockfile gets the same result. A dependency the
+  pull itself installed is
+  checked like any other; one restored at an older version is then upgraded, a
+  second install.
+- Only names with a lockfile entry are followed. Names that are not scoped
+  extension names are dropped before any lookup or path is built, since
+  manifests and the lockfile are untrusted.
+- Pins are exact-version references (`@collective/name@<version>`) declared by
+  any installed extension, in the closure or not. They are collected before
+  anything is upgraded (`collectPins` into the domain `PinIndex`,
+  `src/domain/extensions/dependency_pins.ts`), and an upgraded extension's new
+  manifest replaces the pins its previous version declared; a dependency the
+  upgrade installs alongside adds its own. A range reference
+  is not a pin. For each pinned extension:
+  - a single pinned version newer than installed moves it to that version, not
+    to latest;
+  - installed at the pin holds it;
+  - installed newer than the pin, or two different pinned versions, holds it;
+    it is never downgraded.
+
+  A held extension is reported `held`, with who pins what and why, whenever
+  something newer exists or the pins disagree with what is installed. One the
+  registry deprecates, or cannot answer for, is reported as that instead. Check
+  mode never moves anything, but reports the same holds; `swamp extension
+  outdated` lists a held extension and counts one with a newer version as
+  outdated (exit 1), since a pin does not make it any less out of date.
+- When an installed extension's dependencies cannot be read (an entry without
+  `dependencies` and no files in this checkout, the case on a fresh clone of a
+  lockfile written before the field), it is treated as declaring no pins, so
+  such a lockfile behaves as it did before pins were respected. When an
+  extension the user did not name moves, or would in check mode, update emits
+  `pins_unknown` and pull reports `pinsUnknown`, naming those extensions; the
+  warning points at `swamp extension install`, which restores their files so
+  their manifests can be read. An extension drops off the list once an upgrade
+  in the same run records its dependencies.
+- `update <name>` upgrades the named extension even when something pins it, and
+  emits `pin_overridden` naming each pin it breaks. A pull reports the pins its
+  new version breaks as `pinOverrides`. Plain `update` (no name) applies the
+  same pin rules to every installed extension, deciding each against the pins
+  installed before the run.
+- Each upgrade is its own install through `createUpgradeInstaller` (catalog
+  tombstoning), committed after the parent, as `update` with no name upgrades
+  each extension. A failed upgrade leaves the parent upgraded and is reported;
+  an installed version that is not a CalVer is reported as failed.
+- An extension the user named is installed with `installExtension`: `update`
+  replaces it in place, as it does with no name. A dependency goes through
+  `installDependency`, which never forces unless pull's `--force` or `--yes`
+  was passed. An upgrade that would overwrite only the dependency's own files,
+  unmodified (its extension root matches the entry's `filesChecksum`, the check
+  auto-update uses, and no skill directory it does not own is touched), goes
+  ahead without asking, so the upgrade works unattended. That retry forces the
+  dependency alone: an extension its new version adds still asks before
+  overwriting files, and since the dependency's entry has landed by then (the
+  parent roll-forward), the prompt says so and a decline reports it `failed`,
+  upgraded but missing what it now needs. Anything else (local
+  edits, an entry without `filesChecksum`, or a skill directory it does not
+  own) asks as a direct pull of that dependency would
+  (`dependencyConflictConfirmer`), with N keeping the dependency as installed.
+  A yes, or pull's `--force`, also covers a skill directory it does not own
+  (`overwriteSkillDirs`); `update` without a prompt never writes into one.
+  The checksum covers the extension root, not the skill directories the
+  dependency owns, so an edit there is overwritten as plain `update` would. The
+  parent's confirmed retry does not count as an answer for its dependencies.
+  JSON mode, serve and a stdin that is not a terminal cannot ask, so such a
+  dependency stays. A declined or unasked dependency is reported
+  `update_available` with a `reason` pointing at `swamp extension pull <dep>`,
+  and is not counted as failed.
+- Under serve's narrow update grant (`access:swamp/extension-update`), a
+  dependency whose new version adds an extension is refused like the named one
+  and reported `failed` at its old version.
+- A cancelled request (serve) stops the walk before the next extension; what
+  already installed stays recorded.
+- `update <name>` reports the closure as ordinary update statuses, and
+  `update <name> --check` lists it without installing. Pull reports changed,
+  held and failed dependencies as `dependencyUpdates` on its result, absent when
+  there are none, with each upgraded dependency's install result in
+  `dependencyUpgrades`, so its skill, safety and checksum warnings render as a
+  pulled dependency's do; the CLI passes its replacement and pre-release hooks
+  to `createUpgradeInstaller` (`createDependencyUpgrader`).
+- Pull emits `installed` with the pulled extension's install result as soon as
+  its install succeeds, before any dependency upgrade or prompt, so its summary
+  shows first and survives an interrupted upgrade; `completed` still carries
+  the whole result.
+
+`swamp extension install` restores lockfile versions, auto-resolve and doctor
+repair install only missing dependencies, and a pull through
+`swamp extension search` installs what it picks the older way; none of them
+upgrade. When a pull or update writes to the in-repo fallback lockfile under
+the datastore-extension exemption (the managed config base is unresolved, so
+nothing is published), only the named extension changes.
 
 ### Workflow Dependency Resolution
 
@@ -3222,6 +3334,14 @@ Optional fields (`src/infrastructure/persistence/upstream_extensions.ts`):
   local edits before overwriting.
 - `serverUrl`: a non-default registry.
 - `channel`: present only for non-stable installs.
+- `dependencies`: the installed manifest's dependency list, written when a
+  pull or update installs a new version, even when empty. Pins are read from it
+  (see Dependency Upgrades), so a checkout without the extension's files
+  decides the same as one with them. A reinstall of the recorded version
+  (`swamp extension install` restoring files) leaves it as it was, so a restore
+  never rewrites a committed lockfile. It is absent on entries older than the
+  field, and an older swamp drops it from any entry it rewrites; such an entry
+  declares no pins unless the extension's files are on disk.
 
 Every entry records the archive's SHA-256 at install time (`checksum`). The
 lockfile-restore pass (`swamp extension install`, which `swamp repo upgrade`
@@ -3545,7 +3665,8 @@ with force for the extension's own files but still refuses a skill dir
 conflict for the upgraded extension: `UpgradeExtensionService` sets
 `refuseSkillConflicts`, and the update reports that extension as not updated,
 naming the dir and the `extension pull` of that version, which asks first.
-A dependency the upgrade installs still merges, as it does on pull. Through
+A missing dependency the upgrade installs still merges, as it does on pull; an
+installed one it upgrades asks first (see Dependency Upgrades). Through
 serve, `extension.update` also accepts `admin` on
 `access:swamp/extension-update`; under that grant alone the install context
 sets `refuseUnlockedInstalls`, and `applyInstall` refuses, before the swap, a

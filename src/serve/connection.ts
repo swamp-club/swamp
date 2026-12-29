@@ -1493,6 +1493,7 @@ const ExtensionPullRequestSchema = z.object({
     extensionName: z.string(),
     force: z.boolean().optional(),
     channel: z.string().optional(),
+    upgradeDependencies: z.boolean().optional(),
   }),
 });
 
@@ -1515,6 +1516,7 @@ const ExtensionUpdateRequestSchema = z.object({
   payload: z.object({
     extensionName: z.string().optional(),
     checkOnly: z.boolean().optional(),
+    upgradeDependencies: z.boolean().optional(),
   }).optional(),
 });
 

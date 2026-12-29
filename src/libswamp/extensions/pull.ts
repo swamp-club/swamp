@@ -26,6 +26,9 @@ import {
   SEPARATOR,
 } from "@std/path";
 import { join as posixJoin } from "@std/path/posix";
+import type { ExtensionUpdateStatus } from "../../domain/extensions/extension_update_service.ts";
+import type { DependencyUpgradeOutcome } from "./update.ts";
+import type { Pin } from "../../domain/extensions/dependency_pins.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { checkSwampSupports } from "../../domain/extensions/minimum_swamp_version.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
@@ -57,6 +60,7 @@ import {
   canonicalLockfilePath,
   lockfileRelative,
   readPublishedChannel,
+  readRecordedDependencies,
   type UpstreamExtensionEntry,
 } from "../../infrastructure/persistence/upstream_extensions.ts";
 import type { ExtensionRepository } from "../../infrastructure/persistence/extension_repository.ts";
@@ -163,7 +167,7 @@ import {
 import { resolveExtensionInstallPolicy } from "./trust.ts";
 
 const SCOPED_NAME_PATTERN = /^@[a-z0-9_-]+\/[a-z0-9_-]+(\/[a-z0-9_-]+)*$/;
-const MAX_DEPENDENCY_DEPTH = 10;
+export const MAX_DEPENDENCY_DEPTH = 10;
 const VERSION_CONSTRAINT_PREFIX = /^[><=^~!]/;
 
 export interface ExtensionRef {
@@ -271,6 +275,8 @@ export interface InstallContext {
   force: boolean;
   /** under force, a skill dir this extension does not own still conflicts */
   refuseSkillConflicts?: boolean;
+  /** force covers this extension only; the dependencies it installs still raise conflicts */
+  forceSelfOnly?: boolean;
   alreadyPulled: Set<string>;
   depth: number;
   /**
@@ -498,12 +504,25 @@ export type ExtensionPullEvent =
     version: string;
     paths: string[];
   }
+  /** the pull itself succeeded; dependency upgrades, and their prompts, follow */
+  | { kind: "installed"; data: InstallResult }
   | {
     kind: "completed";
-    data: InstallResult;
+    data: PullResult;
     missingDependencies?: MissingDependency[];
   }
   | { kind: "error"; error: SwampError };
+
+export type PullResult = InstallResult & {
+  /** the dependencies the pull upgraded or failed to; absent when there are none */
+  dependencyUpdates?: ExtensionUpdateStatus[];
+  /** the install result of each upgraded dependency, so its warnings are shown */
+  dependencyUpgrades?: InstallResult[];
+  /** pins other installed extensions hold on this extension that the pulled version breaks */
+  pinOverrides?: Pin[];
+  /** installed extensions whose pins could not be read, when a dependency moved */
+  pinsUnknown?: string[];
+};
 
 export interface ExtensionPullInput {
   ref: ExtensionRef;
@@ -545,6 +564,10 @@ export interface ExtensionPullDeps {
   archiveCache?: ExtensionArchiveCache;
   /** the lockfile's extensions with files missing here; unset reports none */
   findMissing?: () => Promise<MissingPulledExtension[]>;
+  /** brings the pulled extension's installed dependencies to latest; unset leaves them as they are */
+  upgradeDependencies?: (
+    pulled: InstallResult,
+  ) => Promise<DependencyUpgradeOutcome>;
   /**
    * when both are set, pull routes through InstallExtensionService (catalog
    * save, rollback on DuplicateTypeError); otherwise the catalog is populated
@@ -2836,6 +2859,10 @@ export async function applyInstall(
           pulledAt: oldEntry?.version === version
             ? oldEntry.pulledAt
             : undefined,
+          // a reinstall of the recorded version keeps the field, so a restore never rewrites a committed lockfile
+          dependencies: oldEntry?.version === version
+            ? readRecordedDependencies(oldEntry) ?? undefined
+            : manifest.dependencies,
         },
       );
     }
@@ -2911,6 +2938,8 @@ export async function applyInstall(
             { name: depRef.name, version: choice.version },
             {
               ...ctx,
+              force: ctx.force && !ctx.forceSelfOnly,
+              forceSelfOnly: false,
               skillsDirs: ctx.dependencySkillsDirs ?? ctx.skillsDirs,
               depth: ctx.depth + 1,
               channel: choice.channel,
@@ -2930,6 +2959,8 @@ export async function applyInstall(
             { name: depRef.name, version: choice.version },
             {
               ...ctx,
+              force: ctx.force && !ctx.forceSelfOnly,
+              forceSelfOnly: false,
               skillsDirs: ctx.dependencySkillsDirs ?? ctx.skillsDirs,
               depth: ctx.depth + 1,
               channel: choice.channel,
@@ -3371,16 +3402,38 @@ export async function* extensionPull(
             paths: result.pruned,
           };
         }
+        yield { kind: "installed" as const, data: result };
+        // an explicit version is a pin, so its dependencies are left too
+        const upgraded = deps.upgradeDependencies && input.ref.version === null
+          ? await deps.upgradeDependencies(result)
+          : undefined;
+        const data: PullResult = {
+          ...result,
+          ...(upgraded && upgraded.updates.length > 0
+            ? { dependencyUpdates: upgraded.updates }
+            : {}),
+          ...(upgraded && upgraded.results.length > 0
+            ? { dependencyUpgrades: upgraded.results }
+            : {}),
+          ...(upgraded?.pinOverrides
+            ? { pinOverrides: upgraded.pinOverrides }
+            : {}),
+          ...(upgraded?.pinsUnknown
+            ? { pinsUnknown: upgraded.pinsUnknown }
+            : {}),
+        };
+        // after the upgrades, which put back a dependency they replace
         const missingDependencies = await findMissingDependencies(
-          result,
+          [result, ...(upgraded?.results ?? [])],
           deps,
           ctx.logger,
         );
         yield {
           kind: "completed" as const,
-          data: result,
+          data,
           ...(missingDependencies.length > 0 && { missingDependencies }),
         };
+        if (upgraded?.unpublished) throw upgraded.unpublished;
       }
     })(),
   );
@@ -3388,12 +3441,12 @@ export async function* extensionPull(
 
 /** an extension the auto-resolver installs is left out: its remedy differs */
 async function findMissingDependencies(
-  result: InstallResult,
+  installed: InstallResult[],
   deps: ExtensionPullDeps,
   logger: Logger,
 ): Promise<MissingDependency[]> {
   const needed = new Set(
-    flattenInstallResults(result).flatMap((r) =>
+    installed.flatMap(flattenInstallResults).flatMap((r) =>
       r.dependencies.map(extensionDependencyName)
     ),
   );

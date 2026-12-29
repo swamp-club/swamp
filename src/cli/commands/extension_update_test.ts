@@ -101,8 +101,16 @@ Deno.test("extension update: command wires UpgradeExtensionService (plan v4 step
   const source = await Deno.readTextFile(
     fromFileUrl(new URL("./extension_update.ts", import.meta.url)),
   );
-  assertStringIncludes(source, "UpgradeExtensionService");
-  assertStringIncludes(source, "new UpgradeExtensionService(");
+  assertStringIncludes(source, "installExtension: createUpgradeInstaller(");
+  const installer = await Deno.readTextFile(
+    fromFileUrl(
+      new URL(
+        "../../libswamp/extensions/upgrade_extension_service.ts",
+        import.meta.url,
+      ),
+    ),
+  );
+  assertStringIncludes(installer, "new UpgradeExtensionService(");
 });
 
 Deno.test("extension update: buildUpdateResult aggregates mixed statuses including failed", () => {

@@ -75,7 +75,6 @@ import {
 } from "../../libswamp/extensions/list.ts";
 import {
   createExtensionPullDeps,
-  createInstallContext,
   extensionPull,
   resolveServerUrl,
   validateExtensionName,
@@ -85,6 +84,7 @@ import {
   extensionRm,
 } from "../../libswamp/extensions/rm.ts";
 import {
+  createDependencyUpgrader,
   createExtensionUpdateDeps,
   extensionUpdate,
 } from "../../libswamp/extensions/update.ts";
@@ -180,7 +180,7 @@ import {
   type ReconcileTransition,
 } from "../../libswamp/extensions/reconcile_from_disk_service.ts";
 import type { TriggerOverride } from "../../libswamp/workflows/scheduled_execution.ts";
-import { UpgradeExtensionService } from "../../libswamp/extensions/upgrade_extension_service.ts";
+import { createUpgradeInstaller } from "../../libswamp/extensions/upgrade_extension_service.ts";
 import {
   workerPrune,
   type WorkerPruneDeps,
@@ -1452,18 +1452,44 @@ export async function handleExtensionPull(
       repoDir,
       { identity, archiveCache: createDefaultExtensionArchiveCache() },
     );
+    // an unreadable .swamp-sources.yaml fails the request rather than
+    // counting as no mounts, which would prune the mounted rows; hot-reload
+    // falls back instead because it has no caller to report to
+    const mountedSourceDirs = await resolveMountedSourceDirs(repoDir);
     const repository = new ExtensionRepository({
       catalog,
       lockfileRepository: deps.lockfileRepository,
       repoRoot: repoDir,
       localManifestIdentity: readLocalManifestIdentity(repoDir),
-      // an unreadable .swamp-sources.yaml fails the request rather than
-      // counting as no mounts, which would prune the mounted rows; hot-reload
-      // falls back instead because it has no caller to report to
-      mountedSourceDirs: await resolveMountedSourceDirs(repoDir),
+      mountedSourceDirs,
     });
 
     const libCtx = handlerLibSwampContext(ctx, { signal: controller.signal });
+    const upgradeDependencies = payload.upgradeDependencies === false
+      ? undefined
+      : createDependencyUpgrader(
+        libCtx,
+        await createExtensionUpdateDeps({
+          lockfilePath,
+          repoDir,
+          serverUrl,
+          identity,
+          installExtension: createUpgradeInstaller({
+            serverUrl,
+            identity,
+            logger: libCtx.logger,
+            lockfilePath,
+            skillsDirs,
+            repoDir,
+            catalog,
+            mountedSourceDirs,
+            denoRuntime,
+            // no one to ask: a dependency that would overwrite files stays
+            force: payload.force ?? false,
+            overwriteSkillDirs: payload.force ?? false,
+          }),
+        }),
+      );
     const pullDeps = {
       getExtension: deps.getExtension,
       getLatestVersion: deps.getLatestVersion,
@@ -1479,6 +1505,7 @@ export async function handleExtensionPull(
       getVersionDependencies: deps.getVersionDependencies,
       denoRuntime,
       repository,
+      upgradeDependencies,
     };
 
     let result: Record<string, unknown> | undefined;
@@ -1497,6 +1524,7 @@ export async function handleExtensionPull(
             },
             deprecated_warning: () => {},
             "orphans-pruned": () => {},
+            installed: () => {},
             completed: (e) => {
               result = e.data as unknown as Record<string, unknown>;
             },
@@ -1628,6 +1656,7 @@ export async function handleExtensionOutdated(
     const identity = await loadIdentity();
     const deps = await createExtensionUpdateDeps({
       lockfilePath,
+      repoDir,
       serverUrl: resolveServerUrl(),
       identity,
       installExtension: () => {
@@ -1645,6 +1674,8 @@ export async function handleExtensionOutdated(
         updating: () => {},
         "orphans-pruned": () => {},
         "shadowed-by-local": () => {},
+        pin_overridden: () => {},
+        pins_unknown: () => {},
         completed: (e) => {
           result = e.data as unknown as Record<string, unknown>;
         },
@@ -1728,39 +1759,29 @@ export async function handleExtensionUpdate(
 
     const serverUrl = resolveServerUrl();
     const identity = await loadIdentity();
-    const deps = await createExtensionUpdateDeps({
-      lockfilePath,
+    const installerArgs = {
       serverUrl,
       identity,
-      installExtension: async (
-        name: string,
-        version: string,
-        channel?: string,
-      ) => {
-        const installCtx = await createInstallContext(serverUrl, {
-          logger,
-          lockfilePath,
-          skillsDirs,
-          repoDir,
-          force: true,
-          channel,
-          identity,
-          archiveCache: createDefaultExtensionArchiveCache(),
-        });
-        const repository = new ExtensionRepository({
-          catalog: catalog!,
-          lockfileRepository: installCtx.lockfileRepository,
-          repoRoot: repoDir,
-          mountedSourceDirs,
-        });
-        return await new UpgradeExtensionService({
-          denoRuntime,
-          repository,
-        }).execute(name, version, {
-          ...installCtx,
-          refuseUnlockedInstalls: !modelAdmin,
-        });
-      },
+      logger,
+      lockfilePath,
+      skillsDirs,
+      repoDir,
+      catalog,
+      mountedSourceDirs,
+      denoRuntime,
+      refuseUnlockedInstalls: !modelAdmin,
+    };
+    const deps = await createExtensionUpdateDeps({
+      lockfilePath,
+      repoDir,
+      serverUrl,
+      identity,
+      installExtension: createUpgradeInstaller(installerArgs),
+      // no one to ask: a dependency that would overwrite files stays
+      installDependency: createUpgradeInstaller({
+        ...installerArgs,
+        force: false,
+      }),
     });
 
     let result: Record<string, unknown> | undefined;
@@ -1773,6 +1794,7 @@ export async function handleExtensionUpdate(
           extensionUpdate(libCtx, deps, {
             extensionName: payload?.extensionName,
             checkOnly: payload?.checkOnly ?? false,
+            upgradeDependencies: payload?.upgradeDependencies,
           }),
           {
             no_extensions: () => {},
@@ -1781,6 +1803,8 @@ export async function handleExtensionUpdate(
             updating: () => {},
             "orphans-pruned": () => {},
             "shadowed-by-local": () => {},
+            pin_overridden: () => {},
+            pins_unknown: () => {},
             completed: (e) => {
               result = e.data as unknown as Record<string, unknown>;
             },

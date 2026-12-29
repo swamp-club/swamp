@@ -58,7 +58,16 @@ class LogExtensionOutdatedRenderer implements Renderer<ExtensionOutdatedEvent> {
             case "update_available":
               logger.info("{line}", {
                 line:
-                  `${paddedName}  ${ext.installedVersion} -> ${ext.latestVersion}  (update available)`,
+                  `${paddedName}  ${ext.installedVersion} -> ${ext.latestVersion}  (update available${
+                    ext.reason ? `: ${ext.reason}` : ""
+                  })`,
+              });
+              break;
+            case "held":
+              logger.warn("{line}", {
+                line: ext.latestVersion
+                  ? `${paddedName}  ${ext.installedVersion} -> ${ext.latestVersion}  (update available, held: ${ext.reason})`
+                  : `${paddedName}  ${ext.installedVersion}  (held: ${ext.reason})`,
               });
               break;
             case "not_found":
@@ -88,7 +97,9 @@ class LogExtensionOutdatedRenderer implements Renderer<ExtensionOutdatedEvent> {
         }
 
         const available = exts.filter(
-          (x) => x.status === "update_available",
+          (x) =>
+            x.status === "update_available" ||
+            (x.status === "held" && x.latestVersion !== null),
         ).length;
         if (available > 0) {
           logger.info(

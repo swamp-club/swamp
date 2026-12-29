@@ -21,7 +21,10 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { createExtensionPullRenderer } from "./extension_pull.ts";
 import { ExtensionReplacement } from "../../domain/extensions/extension_replacement.ts";
-import type { InstallResult } from "../../libswamp/extensions/pull.ts";
+import type {
+  InstallResult,
+  PullResult,
+} from "../../libswamp/extensions/pull.ts";
 
 await initializeLogging({});
 
@@ -205,7 +208,7 @@ async function firstJsonDocument(result: InstallResult): Promise<unknown> {
   const original = console.log;
   console.log = (msg: string) => docs.push(msg);
   try {
-    await renderer.handlers().completed({ kind: "completed", data: result });
+    await renderer.handlers().installed({ kind: "installed", data: result });
   } finally {
     console.log = original;
   }
@@ -325,4 +328,227 @@ Deno.test("createExtensionPullRenderer: json mode adds one document for missing 
     status: "missing_dependencies",
     missingDependencies: MISSING,
   });
+});
+
+const DEPENDENCY_UPDATES: PullResult["dependencyUpdates"] = [
+  {
+    status: "updated",
+    name: "@test/dep",
+    previousVersion: "2026.09.01.1",
+    newVersion: "2026.10.01.1",
+  },
+  {
+    status: "failed",
+    name: "@test/other",
+    installedVersion: "2026.09.01.1",
+    error: "Update failed: integrity check failed",
+  },
+];
+
+Deno.test("createExtensionPullRenderer: log mode states each dependency upgrade and failure", async () => {
+  const renderer = createExtensionPullRenderer("log");
+  let completed: Promise<void> | void = undefined;
+  const out = captureConsole(() => {
+    completed = renderer.handlers().completed({
+      kind: "completed",
+      data: { ...installResult({}), dependencyUpdates: DEPENDENCY_UPDATES },
+    });
+  });
+  await completed;
+  assertStringIncludes(out, "Updated dependency");
+  assertStringIncludes(out, "@test/dep");
+  assertStringIncludes(out, "2026.10.01.1");
+  assertStringIncludes(out, "@test/other");
+  assertStringIncludes(out, "integrity check failed");
+});
+
+Deno.test("createExtensionPullRenderer: log mode says why an available dependency upgrade was not applied", async () => {
+  const renderer = createExtensionPullRenderer("log");
+  let completed: Promise<void> | void = undefined;
+  const out = captureConsole(() => {
+    completed = renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        ...installResult({}),
+        dependencyUpdates: [{
+          status: "update_available",
+          name: "@test/dep",
+          installedVersion: "2026.09.01.1",
+          latestVersion: "2026.10.01.1",
+          reason: "its upgrade would overwrite existing files",
+        }],
+      },
+    });
+  });
+  await completed;
+  assertStringIncludes(out, "@test/dep");
+  assertStringIncludes(out, "2026.10.01.1");
+  assertStringIncludes(out, "not applied");
+  assertStringIncludes(out, "its upgrade would overwrite existing files");
+});
+
+Deno.test("createExtensionPullRenderer: log mode states a held dependency and each pin the pull broke", async () => {
+  const renderer = createExtensionPullRenderer("log");
+  let completed: Promise<void> | void = undefined;
+  const out = captureConsole(() => {
+    completed = renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        ...installResult({}),
+        dependencyUpdates: [{
+          status: "held",
+          name: "@test/shared",
+          installedVersion: "2026.09.01.1",
+          latestVersion: "2026.10.01.1",
+          pinnedBy: [{ by: "@test/u2", version: "2026.09.01.1" }],
+          reason: "pinned: @test/u2 pins 2026.09.01.1",
+        }],
+        pinOverrides: [{ by: "@test/u3", version: "2026.09.01.1" }],
+      },
+    });
+  });
+  await completed;
+  assertStringIncludes(out, "held at");
+  assertStringIncludes(out, "pinned: @test/u2 pins 2026.09.01.1");
+  assertStringIncludes(out, "is pinned to");
+  assertStringIncludes(out, "@test/u3");
+});
+
+Deno.test("createExtensionPullRenderer: json mode emits a pin_overridden document for pins the pull broke", async () => {
+  const renderer = createExtensionPullRenderer("json");
+  const docs: string[] = [];
+  const original = console.log;
+  console.log = (msg: string) => docs.push(msg);
+  try {
+    await renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        ...installResult({}),
+        pinOverrides: [{ by: "@test/u3", version: "2026.09.01.1" }],
+      },
+    });
+  } finally {
+    console.log = original;
+  }
+  assertEquals(docs.map((d) => JSON.parse(d)), [{
+    status: "pin_overridden",
+    name: "@test/ext",
+    version: "2026.10.01.1",
+    pinnedBy: [{ by: "@test/u3", version: "2026.09.01.1" }],
+  }]);
+});
+
+Deno.test("createExtensionPullRenderer: unread pins are a warning in log mode and a document in JSON mode", async () => {
+  const data: PullResult = {
+    ...installResult({}),
+    pinsUnknown: ["@test/legacy"],
+  };
+  let completed: Promise<void> | void = undefined;
+  const log = captureConsole(() => {
+    completed = createExtensionPullRenderer("log").handlers().completed({
+      kind: "completed",
+      data,
+    });
+  });
+  await completed;
+  assertStringIncludes(log, "pins not read for @test/legacy");
+  const docs: string[] = [];
+  const original = console.log;
+  console.log = (msg: string) => docs.push(msg);
+  try {
+    await createExtensionPullRenderer("json").handlers().completed({
+      kind: "completed",
+      data,
+    });
+  } finally {
+    console.log = original;
+  }
+  assertEquals(docs.map((d) => JSON.parse(d)), [{
+    status: "pins_unknown",
+    names: ["@test/legacy"],
+  }]);
+});
+
+Deno.test("createExtensionPullRenderer: json mode emits dependencyUpdates only when the pull upgraded dependencies", async () => {
+  const render = async (data: PullResult) => {
+    const renderer = createExtensionPullRenderer("json");
+    const docs: string[] = [];
+    const original = console.log;
+    console.log = (msg: string) => docs.push(msg);
+    try {
+      await renderer.handlers().completed({ kind: "completed", data });
+    } finally {
+      console.log = original;
+    }
+    return docs.map((d) => JSON.parse(d));
+  };
+
+  const withUpdates = await render({
+    ...installResult({}),
+    dependencyUpdates: DEPENDENCY_UPDATES,
+  });
+  assertEquals(withUpdates.at(-1), { dependencyUpdates: DEPENDENCY_UPDATES });
+
+  const without = await render(installResult({}));
+  assert(without.every((d) => !("dependencyUpdates" in d)));
+
+  const empty = await render({ ...installResult({}), dependencyUpdates: [] });
+  assert(empty.every((d) => !("dependencyUpdates" in d)));
+});
+
+Deno.test("createExtensionPullRenderer: log mode shows an upgraded dependency's skill warning", async () => {
+  const renderer = createExtensionPullRenderer("log");
+  let completed: Promise<void> | void = undefined;
+  const out = captureConsole(() => {
+    completed = renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        ...installResult({}),
+        dependencyUpdates: [DEPENDENCY_UPDATES![0]],
+        dependencyUpgrades: [installResult({
+          name: "@test/dep",
+          hasSkills: true,
+          skillFiles: [".claude/skills/dep/SKILL.md"],
+        })],
+      },
+    });
+  });
+  await completed;
+  assertStringIncludes(out, "Updated dependency");
+  assertStringIncludes(out, "includes AI agent skills");
+  assertStringIncludes(out, ".claude/skills/dep/SKILL.md");
+});
+
+Deno.test("createExtensionPullRenderer: json mode emits an upgraded dependency's result with its skill warning", async () => {
+  const renderer = createExtensionPullRenderer("json");
+  const docs: string[] = [];
+  const original = console.log;
+  console.log = (msg: string) => docs.push(msg);
+  try {
+    await renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        ...installResult({}),
+        dependencyUpdates: [DEPENDENCY_UPDATES![0]],
+        dependencyUpgrades: [installResult({
+          name: "@test/dep",
+          hasSkills: true,
+          skillFiles: [".claude/skills/dep/SKILL.md"],
+        })],
+      },
+    });
+  } finally {
+    console.log = original;
+  }
+  const parsed = docs.map((d) => JSON.parse(d));
+  assert(
+    parsed.some((d) =>
+      d.status === "updated_dependency" && d.name === "@test/dep"
+    ),
+  );
+  assert(
+    parsed.some((d) =>
+      d.skillWarning?.skillFiles?.includes(".claude/skills/dep/SKILL.md")
+    ),
+  );
 });

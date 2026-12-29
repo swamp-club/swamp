@@ -1072,6 +1072,8 @@ export interface ExtensionPullPayload {
   extensionName: string;
   force?: boolean;
   channel?: string;
+  /** false leaves installed dependencies at their current versions */
+  upgradeDependencies?: boolean;
 }
 
 export interface ExtensionRmPayload {
@@ -1083,6 +1085,8 @@ export type ExtensionOutdatedPayload = Record<string, never>;
 export interface ExtensionUpdatePayload {
   extensionName?: string;
   checkOnly?: boolean;
+  /** false updates only the named extension, leaving its dependencies */
+  upgradeDependencies?: boolean;
 }
 
 export interface DatastoreClaimPayload {

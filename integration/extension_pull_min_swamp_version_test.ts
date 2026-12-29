@@ -290,7 +290,9 @@ Deno.test("extension pull: a dependency needing a newer swamp is refused and is 
       (await pulledTree(repoDir)).filter((p) => p.includes(child)),
       [],
     );
-    assertEquals((await lockfileText(repoDir)).includes(child), false);
+    // the parent's entry names it as a dependency; it has no entry of its own
+    const locked = JSON.parse(await lockfileText(repoDir));
+    assertEquals(Object.hasOwn(locked, child), false);
   });
 });
 

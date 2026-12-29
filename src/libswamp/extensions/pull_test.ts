@@ -22,6 +22,7 @@ import { ExtensionCatalogStore } from "../../infrastructure/persistence/extensio
 import { ExtensionRepository } from "../../infrastructure/persistence/extension_repository.ts";
 import { RemoveExtensionService } from "./remove_extension_service.ts";
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { ManagedLockfileUnpublishedError } from "./managed_lockfile_transaction.ts";
 import type { Logger } from "@logtape/logtape";
 import { assertStringIncludes } from "@std/assert/string-includes";
 import { ensureDir, walk } from "@std/fs";
@@ -354,15 +355,17 @@ Deno.test(
       extensionPull(createLibSwampContext(), deps, { ref, force: false }),
     );
 
-    assertEquals(events.length, 2);
-    assertEquals(events[0].kind, "installing");
-    assertEquals(events[1].kind, "completed");
+    assertEquals(events.map((e) => e.kind), [
+      "installing",
+      "installed",
+      "completed",
+    ]);
 
-    if (events[1].kind === "completed") {
-      assertEquals(events[1].data.name, "@stub/ext");
-      assertEquals(events[1].data.version, "1.0.0");
-      assertEquals(events[1].data.integrityStatus, "verified");
-      assertEquals(events[1].data.pruned, []);
+    if (events[2].kind === "completed") {
+      assertEquals(events[2].data.name, "@stub/ext");
+      assertEquals(events[2].data.version, "1.0.0");
+      assertEquals(events[2].data.integrityStatus, "verified");
+      assertEquals(events[2].data.pruned, []);
     }
 
     await Deno.remove(deps.repoDir, { recursive: true });
@@ -384,10 +387,12 @@ Deno.test(
       extensionPull(createLibSwampContext(), deps, { ref, force: false }),
     );
 
-    assertEquals(events.length, 3);
-    assertEquals(events[0].kind, "installing");
-    assertEquals(events[1].kind, "orphans-pruned");
-    assertEquals(events[2].kind, "completed");
+    assertEquals(events.map((e) => e.kind), [
+      "installing",
+      "orphans-pruned",
+      "installed",
+      "completed",
+    ]);
 
     if (events[1].kind === "orphans-pruned") {
       assertEquals(events[1].name, "@stub/ext");
@@ -596,10 +601,12 @@ Deno.test(
       extensionPull(createLibSwampContext(), deps, { ref, force: false }),
     );
 
-    assertEquals(events.length, 3);
-    assertEquals(events[0].kind, "installing");
-    assertEquals(events[1].kind, "deprecated_warning");
-    assertEquals(events[2].kind, "completed");
+    assertEquals(events.map((e) => e.kind), [
+      "installing",
+      "deprecated_warning",
+      "installed",
+      "completed",
+    ]);
 
     if (events[1].kind === "deprecated_warning") {
       assertEquals(events[1].name, "@stub/ext");
@@ -5716,5 +5723,246 @@ Deno.test(
       );
       assertEquals(downloads, []);
     });
+  },
+);
+
+Deno.test(
+  "extensionPull: upgradeDependencies receives the pulled result and its updates reach the completed data",
+  async () => {
+    const ref: ExtensionRef = { name: "@stub/ext", version: null };
+    const deps = await makeStubDeps(() =>
+      Promise.resolve({
+        ...makeStubInstallResult(ref),
+        dependencies: ["@stub/dep"],
+      })
+    );
+    try {
+      const received: InstallResult[] = [];
+      deps.upgradeDependencies = (pulled) => {
+        received.push(pulled);
+        return Promise.resolve({
+          updates: [{
+            status: "updated",
+            name: "@stub/dep",
+            previousVersion: "2026.01.01.1",
+            newVersion: "2026.02.01.1",
+          }],
+          results: [],
+        });
+      };
+
+      const events = await collectEvents(
+        extensionPull(createLibSwampContext(), deps, { ref, force: false }),
+      );
+
+      assertEquals(received.map((r) => r.name), ["@stub/ext"]);
+      const completed = events.at(-1);
+      if (completed?.kind !== "completed") throw new Error("not completed");
+      assertEquals(completed.data.dependencyUpdates?.map((u) => u.name), [
+        "@stub/dep",
+      ]);
+    } finally {
+      await Deno.remove(deps.repoDir, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "extensionPull: without upgradeDependencies the completed data has no dependencyUpdates",
+  async () => {
+    const ref: ExtensionRef = { name: "@stub/ext", version: "1.0.0" };
+    const deps = await makeStubDeps(() =>
+      Promise.resolve(makeStubInstallResult(ref))
+    );
+    try {
+      const events = await collectEvents(
+        extensionPull(createLibSwampContext(), deps, { ref, force: false }),
+      );
+      const completed = events.at(-1);
+      if (completed?.kind !== "completed") throw new Error("not completed");
+      assertEquals("dependencyUpdates" in completed.data, false);
+    } finally {
+      await Deno.remove(deps.repoDir, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "extensionPull: an install that short-circuits does not upgrade dependencies",
+  async () => {
+    const ref: ExtensionRef = { name: "@stub/ext", version: null };
+    const deps = await makeStubDeps(() => Promise.resolve(undefined));
+    try {
+      let calls = 0;
+      deps.upgradeDependencies = () => {
+        calls++;
+        return Promise.resolve({ updates: [], results: [] });
+      };
+      await collectEvents(
+        extensionPull(createLibSwampContext(), deps, { ref, force: false }),
+      );
+      assertEquals(calls, 0);
+    } finally {
+      await Deno.remove(deps.repoDir, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "extensionPull: a dependency upgrade whose lockfile publish failed rejects after the completed event",
+  async () => {
+    const ref: ExtensionRef = { name: "@stub/ext", version: null };
+    const deps = await makeStubDeps(() =>
+      Promise.resolve(makeStubInstallResult(ref))
+    );
+    try {
+      const unpublished = new ManagedLockfileUnpublishedError(
+        new Error("push refused"),
+      );
+      deps.upgradeDependencies = () =>
+        Promise.resolve({ updates: [], results: [], unpublished });
+      const events: ExtensionPullEvent[] = [];
+      const error = await assertRejects(async () => {
+        for await (
+          const event of extensionPull(createLibSwampContext(), deps, {
+            ref,
+            force: false,
+          })
+        ) {
+          events.push(event);
+        }
+      });
+      assertEquals(error, unpublished);
+      assertEquals(events.at(-1)?.kind, "completed");
+    } finally {
+      await Deno.remove(deps.repoDir, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "extensionPull: a pull of an explicit version does not upgrade dependencies",
+  async () => {
+    const ref: ExtensionRef = { name: "@stub/ext", version: "1.0.0" };
+    const deps = await makeStubDeps(() =>
+      Promise.resolve(makeStubInstallResult(ref))
+    );
+    try {
+      let calls = 0;
+      deps.upgradeDependencies = () => {
+        calls++;
+        return Promise.resolve({ updates: [], results: [] });
+      };
+      await collectEvents(
+        extensionPull(createLibSwampContext(), deps, { ref, force: false }),
+      );
+      assertEquals(calls, 0);
+    } finally {
+      await Deno.remove(deps.repoDir, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "extensionPull: an upgrade that changed nothing leaves dependencyUpdates off the result",
+  async () => {
+    const ref: ExtensionRef = { name: "@stub/ext", version: null };
+    const deps = await makeStubDeps(() =>
+      Promise.resolve(makeStubInstallResult({ ...ref, version: "1.0.0" }))
+    );
+    try {
+      deps.upgradeDependencies = () =>
+        Promise.resolve({ updates: [], results: [] });
+      const events = await collectEvents(
+        extensionPull(createLibSwampContext(), deps, { ref, force: false }),
+      );
+      const completed = events.at(-1);
+      if (completed?.kind !== "completed") throw new Error("not completed");
+      assertEquals("dependencyUpdates" in completed.data, false);
+      assertEquals("dependencyUpgrades" in completed.data, false);
+    } finally {
+      await Deno.remove(deps.repoDir, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "extensionPull: the installed event reaches the caller before dependency upgrades start",
+  async () => {
+    const ref: ExtensionRef = { name: "@stub/ext", version: null };
+    const deps = await makeStubDeps(() =>
+      Promise.resolve(makeStubInstallResult(ref))
+    );
+    try {
+      const order: string[] = [];
+      deps.upgradeDependencies = () => {
+        order.push("upgrade");
+        return Promise.resolve({ updates: [], results: [] });
+      };
+
+      for await (
+        const event of extensionPull(createLibSwampContext(), deps, {
+          ref,
+          force: false,
+        })
+      ) {
+        order.push(event.kind);
+      }
+
+      assertEquals(order, ["installing", "installed", "upgrade", "completed"]);
+    } finally {
+      await Deno.remove(deps.repoDir, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "extensionPull: missing dependencies are looked up after the upgrades, over what they installed too",
+  async () => {
+    const ref: ExtensionRef = { name: "@stub/ext", version: null };
+    const deps = await makeStubDeps(() =>
+      Promise.resolve({
+        ...makeStubInstallResult(ref),
+        dependencies: ["@stub/dep"],
+      })
+    );
+    try {
+      const order: string[] = [];
+      deps.upgradeDependencies = () => {
+        order.push("upgrade");
+        return Promise.resolve({
+          updates: [],
+          results: [{
+            ...makeStubInstallResult({ name: "@stub/dep", version: "2.0.0" }),
+            dependencies: ["@stub/leaf"],
+          }],
+        });
+      };
+      deps.findMissing = () => {
+        order.push("findMissing");
+        return Promise.resolve([{
+          name: "@stub/leaf",
+          state: "absent",
+          expectedPath: ".swamp/pulled-extensions/@stub/leaf",
+          missingFiles: [],
+          missingFileCount: 0,
+          autoResolved: false,
+          installsOnNextUse: false,
+        }]);
+      };
+
+      const events = await collectEvents(
+        extensionPull(createLibSwampContext(), deps, { ref, force: false }),
+      );
+
+      assertEquals(order, ["upgrade", "findMissing"]);
+      const completed = events.at(-1);
+      if (completed?.kind !== "completed") throw new Error("not completed");
+      assertEquals(completed.missingDependencies?.map((m) => m.name), [
+        "@stub/leaf",
+      ]);
+    } finally {
+      await Deno.remove(deps.repoDir, { recursive: true });
+    }
   },
 );

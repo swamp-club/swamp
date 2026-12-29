@@ -21,6 +21,8 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { createExtensionOutdatedRenderer } from "./extension_outdated.ts";
 
+await initializeLogging({});
+
 Deno.test("JsonExtensionOutdatedRenderer - emits extensions and hasUpdateAvailable", async () => {
   const logs: string[] = [];
   const originalLog = console.log;
@@ -141,4 +143,39 @@ Deno.test("LogExtensionOutdatedRenderer - prints the installed and latest versio
   );
   assertStringIncludes(out, "@ns/gone   2026.03.01.1  (not found in registry)");
   assertStringIncludes(out, "@ns/flaky  2026.04.01.1  (check failed: timeout)");
+});
+
+Deno.test("LogExtensionOutdatedRenderer - a held extension with a newer version shows the update and why it is held", async () => {
+  const lines: string[] = [];
+  const methods = ["log", "info", "warn"] as const;
+  const originals = methods.map((m) => [m, console[m]] as const);
+  for (const m of methods) {
+    console[m] = (...args: unknown[]) => lines.push(args.map(String).join(" "));
+  }
+  try {
+    await createExtensionOutdatedRenderer("log").handlers().completed({
+      kind: "completed",
+      data: {
+        extensions: [{
+          status: "held",
+          name: "@ns/shared",
+          installedVersion: "2026.01.01.1",
+          latestVersion: "2026.02.01.1",
+          pinnedBy: [{ by: "@ns/u2", version: "2026.01.01.1" }],
+          reason: "pinned: @ns/u2 pins 2026.01.01.1",
+        }],
+        hasUpdateAvailable: true,
+        hasDeprecated: false,
+      },
+    });
+  } finally {
+    for (const [m, original] of originals) console[m] = original;
+  }
+  // deno-lint-ignore no-control-regex
+  const out = lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+  assertStringIncludes(
+    out,
+    "2026.01.01.1 -> 2026.02.01.1  (update available, held: pinned: @ns/u2 pins 2026.01.01.1)",
+  );
+  assertStringIncludes(out, "1 update(s) available");
 });

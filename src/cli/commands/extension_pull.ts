@@ -51,16 +51,26 @@ import {
   type ExtensionPullDeps,
   type ExtensionRegistryInfo,
   type InstallResult,
+  type PullResult,
   resolveServerUrl,
   validateExtensionName,
 } from "../../libswamp/extensions/pull.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
+import {
+  createDependencyUpgrader,
+  createExtensionUpdateDeps,
+} from "../../libswamp/extensions/update.ts";
+import {
+  type ConfirmUpgradeConflict,
+  createUpgradeInstaller,
+} from "../../libswamp/extensions/upgrade_extension_service.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import type { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { warnLegacyExtensionLayout } from "../../libswamp/extensions/layout.ts";
 import { withManagedLockfileTransaction } from "../../libswamp/extensions/managed_lockfile_transaction.ts";
 import {
   createExtensionPullRenderer,
+  type ExtensionPullRenderer,
   renderClearedLocalEntries,
   renderExtensionPullCancelled,
   renderLocalEditsOverwriteWarning,
@@ -94,7 +104,7 @@ export {
 } from "../../libswamp/extensions/pull.ts";
 export { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 
-import { promptConfirmation } from "../prompt_helpers.ts";
+import { promptConfirmation, stdinIsInteractive } from "../prompt_helpers.ts";
 import { overwritePrompt } from "../../presentation/renderers/extension_pull_prompts.ts";
 import { createDefaultExtensionArchiveCache } from "../../infrastructure/persistence/extension_archive_cache.ts";
 
@@ -142,6 +152,48 @@ export interface PullContext {
   archiveCache?: ExtensionPullDeps["archiveCache"];
   /** required so every caller decides; undefined names no missing dependency */
   findMissing: ExtensionPullDeps["findMissing"] | undefined;
+  /** given the pull's own hooks, so an upgraded dependency reports the same way */
+  buildDependencyUpgrader?: (hooks: {
+    onReplacing: NonNullable<ExtensionPullDeps["onReplacing"]>;
+    onUnoptedPrerelease: NonNullable<ExtensionPullDeps["onUnoptedPrerelease"]>;
+    force: boolean;
+    confirmConflict: ConfirmUpgradeConflict;
+  }) => Promise<NonNullable<ExtensionPullDeps["upgradeDependencies"]>>;
+}
+
+/** asks as a direct pull of the dependency would; with no one to ask, it stays */
+export function dependencyConflictConfirmer(args: {
+  outputMode: "log" | "json";
+  renderer: Pick<ExtensionPullRenderer, "renderConflicts">;
+  confirm?: (question: string, details: string[]) => Promise<boolean>;
+  replacementsShown?: Set<string>;
+  isInteractive?: () => boolean;
+}): ConfirmUpgradeConflict {
+  return async (conflict, upgraded) => {
+    if (args.outputMode === "json") return false;
+    if (!args.confirm && !(args.isInteractive ?? stdinIsInteractive)()) {
+      return false;
+    }
+    if (conflict.replacement) {
+      args.replacementsShown?.add(conflict.replacement.name);
+    }
+    args.renderer.renderConflicts(
+      conflict.conflicts,
+      conflict.skillDirs,
+      conflict.replacement,
+    );
+    const prompt = overwritePrompt(
+      conflict.replacement,
+      conflict.skillDirs.length > 0,
+      upgraded
+        ? `leave these files; ${upgraded.name} stays at ${upgraded.version} without an extension it now needs`
+        : "keep this dependency as it is installed",
+    );
+    return await (args.confirm ?? promptConfirmation)(
+      prompt.question,
+      prompt.details,
+    );
+  };
 }
 
 /** undefined when the user cancelled the overwrite */
@@ -186,6 +238,21 @@ export async function pullExtension(
     noticesShown.add(key);
     renderer.renderUnoptedPrerelease(n);
   };
+  if (ctx.buildDependencyUpgrader) {
+    deps.upgradeDependencies = await ctx.buildDependencyUpgrader({
+      onReplacing: deps.onReplacing,
+      onUnoptedPrerelease: deps.onUnoptedPrerelease,
+      // only --force or --yes, not the parent's confirmed retry: that answer
+      // covered the parent's files
+      force: ctx.force,
+      confirmConflict: dependencyConflictConfirmer({
+        outputMode,
+        renderer,
+        confirm: ctx.confirm,
+        replacementsShown,
+      }),
+    });
+  }
   const pulledBefore = new Set(deps.alreadyPulled);
   let installed: InstallResult | undefined;
   const handlers = () => {
@@ -260,6 +327,10 @@ export const extensionPullCommand = withRemoteOptions(
     .description("Pull an extension from the swamp registry")
     .example("Pull an extension", "swamp extension pull @stack72/aws-ec2")
     .example("Force re-pull", "swamp extension pull @stack72/aws-ec2 --force")
+    .example(
+      "Leave its installed dependencies as they are",
+      "swamp extension pull @stack72/aws-ec2 --no-upgrade-dependencies",
+    )
     .arguments("<extension:string>")
     .option(
       "--repo-dir <dir:string>",
@@ -273,6 +344,10 @@ export const extensionPullCommand = withRemoteOptions(
     .option(
       "--channel <channel:string>",
       "Release channel: 'beta', 'rc', or 'stable' (default: stable)",
+    )
+    .option(
+      "--no-upgrade-dependencies",
+      "Leave installed dependencies at their current versions (by default they are upgraded too)",
     ),
 ).action(async function (options: AnyOptions, extension: string) {
   let channel: string | undefined = options.channel;
@@ -308,6 +383,9 @@ export const extensionPullCommand = withRemoteOptions(
             : `${ref.name}@${ref.version}`,
           force: options.yes ?? options.force ?? false,
           channel,
+          ...(options.upgradeDependencies === false
+            ? { upgradeDependencies: false }
+            : {}),
         },
       },
       ExtensionPullReplySchema,
@@ -315,10 +393,9 @@ export const extensionPullCommand = withRemoteOptions(
     const renderer = createExtensionPullRenderer(ctx.outputMode);
     await consumeStream(
       (async function* () {
-        yield {
-          kind: "completed" as const,
-          data: response.data as unknown as InstallResult,
-        };
+        const data = response.data as unknown as PullResult;
+        yield { kind: "installed" as const, data };
+        yield { kind: "completed" as const, data };
       })(),
       renderer.handlers(),
     );
@@ -382,13 +459,41 @@ export const extensionPullCommand = withRemoteOptions(
         ),
       },
     );
+    const mountedSourceDirs = await resolveMountedSourceDirs(repoDir);
     const repository = new ExtensionRepository({
       catalog,
       lockfileRepository: deps.lockfileRepository,
       repoRoot: repoDir,
       localManifestIdentity: readLocalManifestIdentity(repoDir),
-      mountedSourceDirs: await resolveMountedSourceDirs(repoDir),
+      mountedSourceDirs,
     });
+    const libCtx = createLibSwampContext({ logger: ctx.logger });
+    const buildDependencyUpgrader: PullContext["buildDependencyUpgrader"] =
+      async (
+        hooks,
+      ) =>
+        createDependencyUpgrader(
+          libCtx,
+          await createExtensionUpdateDeps({
+            lockfilePath,
+            repoDir,
+            serverUrl,
+            identity,
+            installExtension: createUpgradeInstaller({
+              serverUrl,
+              identity,
+              logger: ctx.logger,
+              lockfilePath,
+              skillsDirs,
+              repoDir,
+              catalog,
+              mountedSourceDirs,
+              denoRuntime,
+              ...hooks,
+              overwriteSkillDirs: hooks.force,
+            }),
+          }),
+        );
 
     renderLocalEditsOverwriteWarning(
       await findLocalEditsBeforePull({
@@ -426,6 +531,11 @@ export const extensionPullCommand = withRemoteOptions(
           getVersionChannels: deps.getVersionChannels,
           archiveCache: deps.archiveCache,
           findMissing: deps.findMissing,
+          // the exemption covers the named datastore extension, not its dependencies
+          buildDependencyUpgrader:
+            options.upgradeDependencies === false || !lockfileWrite.publish
+              ? undefined
+              : buildDependencyUpgrader,
         }),
     );
     // a failed clear leaves duplicates the shared entry wins on read

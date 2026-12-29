@@ -63,6 +63,8 @@ export interface WriteEntryOptions {
   channel?: string;
   publishedChannel?: string;
   pulledAt?: string;
+  /** written even when empty, so a known-empty list differs from an older entry */
+  dependencies?: string[];
 }
 
 /**
@@ -128,6 +130,9 @@ export class LockfileRepository {
         ...(options?.channel ? { channel: options.channel } : {}),
         ...(options?.publishedChannel
           ? { publishedChannel: options.publishedChannel }
+          : {}),
+        ...(options?.dependencies
+          ? { dependencies: [...options.dependencies] }
           : {}),
       };
       await atomicWriteTextFile(

@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { CalVer } from "../models/calver.ts";
+import type { Pin } from "./dependency_pins.ts";
 
 export interface UpToDateStatus {
   status: "up_to_date";
@@ -33,6 +34,10 @@ export interface UpdateAvailableStatus {
   installedVersion: string;
   latestVersion: string;
   channel?: string;
+  /** set when an update run left it: why it was not applied */
+  reason?: string;
+  /** set when latestVersion is the pinned version rather than the registry's latest */
+  pinnedBy?: Pin[];
 }
 
 export interface UpdatedStatus {
@@ -73,6 +78,18 @@ export interface FailedStatus {
   channel?: string;
 }
 
+/** an installed extension's pins keep it where it is */
+export interface HeldStatus {
+  status: "held";
+  name: string;
+  installedVersion: string;
+  /** null when the registry has nothing newer, or was not asked */
+  latestVersion: string | null;
+  pinnedBy: Pin[];
+  reason: string;
+  channel?: string;
+}
+
 export interface DeprecatedStatus {
   status: "deprecated";
   name: string;
@@ -89,6 +106,7 @@ export type ExtensionUpdateStatus =
   | NotFoundStatus
   | FailedStatus
   | KeptWithCollisionStatus
+  | HeldStatus
   | DeprecatedStatus;
 
 export interface UpdateSummary {
@@ -97,6 +115,7 @@ export interface UpdateSummary {
   updated: number;
   failed: number;
   keptWithCollision: number;
+  held: number;
 }
 
 export interface ExtensionUpdateResult {
@@ -169,6 +188,7 @@ export function buildUpdateResult(
   let updated = 0;
   let failed = 0;
   let keptWithCollision = 0;
+  let held = 0;
 
   for (const s of statuses) {
     switch (s.status) {
@@ -188,6 +208,9 @@ export function buildUpdateResult(
       case "kept_with_collision":
         keptWithCollision++;
         break;
+      case "held":
+        held++;
+        break;
       case "deprecated":
         break;
     }
@@ -201,6 +224,7 @@ export function buildUpdateResult(
       updated,
       failed,
       keptWithCollision,
+      held,
     },
   };
 }

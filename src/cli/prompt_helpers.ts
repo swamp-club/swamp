@@ -33,6 +33,14 @@ import {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export function stdinIsInteractive(): boolean {
+  try {
+    return Deno.stdin.isTerminal();
+  } catch {
+    return false;
+  }
+}
+
 function assertInteractiveStdin(): void {
   try {
     if (!Deno.stdin.isTerminal()) {
