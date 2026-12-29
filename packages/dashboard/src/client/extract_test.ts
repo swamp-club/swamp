@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { extractSearchWindow, extractTotal } from "./extract.ts";
+import {
+  extractProjectedRows,
+  extractSearchWindow,
+  extractTotal,
+  queriedContent,
+} from "./extract.ts";
 
 Deno.test("extractTotal: reads total beside data in a paged response", () => {
   assertEquals(extractTotal({ data: { results: [] }, total: 42 }), 42);
@@ -49,4 +54,27 @@ Deno.test("extractSearchWindow: an older serve's response has no window", () => 
   assertEquals(extractSearchWindow({ data: { results: [] }, total: 3 }), {});
   assertEquals(extractSearchWindow({ since: 5, oldestStartedAt: null }), {});
   assertEquals(extractSearchWindow(null), {});
+});
+
+Deno.test("extractProjectedRows: reads a select's projected rows, skipping non-objects", () => {
+  assertEquals(
+    extractProjectedRows({
+      data: { projected: { rows: [{ a: 1 }, null, "x", [1], { b: 2 }] } },
+    }),
+    [{ a: 1 }, { b: 2 }],
+  );
+  assertEquals(
+    extractProjectedRows({ data: { results: [{ a: 1 }], total: 1 } }),
+    [],
+  );
+  assertEquals(extractProjectedRows(null), []);
+});
+
+Deno.test("queriedContent: text as is, parsed JSON pretty-printed, null as unavailable", () => {
+  assertEquals(queriedContent("hello"), "hello");
+  assertEquals(queriedContent(""), "");
+  assertEquals(queriedContent({ ok: true }), '{\n  "ok": true\n}');
+  assertEquals(queriedContent([1]), "[\n  1\n]");
+  assertEquals(queriedContent(null), null);
+  assertEquals(queriedContent(undefined), null);
 });

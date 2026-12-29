@@ -22,9 +22,10 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useRequest } from "../client/useRequest.ts";
 import { extractObject } from "../client/extract.ts";
-import { buildPath, isPlainLeftClick } from "../routes.ts";
+import { buildPath, isPlainLeftClick, viewForDetail } from "../routes.ts";
 import type { DataItem } from "../views/data_target.ts";
 import type { DrawerItem } from "../views/run_item_param.ts";
+import { type RunContext, stepArtifactLink } from "../views/artifact_links.ts";
 import { Skeleton, SkeletonRegion } from "./Skeleton.tsx";
 import {
   logFromOutputs,
@@ -43,10 +44,11 @@ import type { ArtifactRefLike } from "./run_graph_model.ts";
  * reason usually is. Falls back to captured stdout/stderr outputs.
  */
 export function StepLog(
-  { artifacts, outputs, failed, onOpenItem }: {
+  { artifacts, outputs, failed, run, onOpenItem }: {
     artifacts?: ArtifactRefLike[];
     outputs?: Record<string, unknown>;
     failed: boolean;
+    run: RunContext | null;
     onOpenItem: (item: DrawerItem) => void;
   },
 ) {
@@ -91,14 +93,14 @@ export function StepLog(
     if (el) el.scrollTop = el.scrollHeight;
   }, [parsed]);
 
-  const target: DrawerItem | null = ref && modelName
-    ? { kind: "data", modelName, dataName: ref.name, version: ref.version }
-    : null;
+  const linked = ref ? stepArtifactLink(ref, run)?.to?.detail : null;
+  const target: DrawerItem | null =
+    linked?.kind === "runData" || linked?.kind === "data" ? linked : null;
   const open = target
     ? (
       <a
         className="sl-open"
-        href={buildPath({ view: "models", detail: target })}
+        href={buildPath({ view: viewForDetail(target), detail: target })}
         onClick={(e) => {
           if (!isPlainLeftClick(e)) return;
           e.preventDefault();

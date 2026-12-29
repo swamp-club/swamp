@@ -20,44 +20,15 @@
 import type { RequestErrorInfo } from "../client/stream.ts";
 import { reportDataName } from "./report_name.ts";
 import { brandName } from "../theme/custom_theme.ts";
+import type { ArtifactRef, DataItem, VersionInfo } from "./data_item.ts";
 
-/** A data artifact reference as recorded on a workflow run. */
-export interface ArtifactRef {
-  dataId: string;
-  name: string;
-  version: number;
-  tags?: Record<string, string>;
-}
+export type { ArtifactRef, DataItem, VersionInfo };
 
 /** The parts of a `workflow.history.get` run this page reads. */
 export interface RunView {
   id: string;
   workflowName: string;
   workflowDataArtifacts?: ArtifactRef[];
-}
-
-/** The parts of a `data.get` result this page reads. */
-export interface DataItem {
-  id: string;
-  name: string;
-  modelName: string;
-  modelType: string;
-  version: number;
-  contentType: string;
-  lifetime?: string;
-  garbageCollection?: number;
-  tags: Record<string, string>;
-  createdAt: string;
-  size?: number;
-  checksum?: string;
-  content?: string;
-  contentEncoding?: "utf-8" | "base64";
-}
-
-export interface VersionInfo {
-  version: number;
-  createdAt: string;
-  isLatest: boolean;
 }
 
 export type RunReportRefs =

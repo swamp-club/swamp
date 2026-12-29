@@ -31,7 +31,7 @@ export const ITEM_PARAM = "item";
 /** The kinds of item the drawer shows: a data item or a report. */
 export type DrawerItem = Extract<
   NonNullable<DetailView>,
-  { kind: "data" | "report" | "runReport" }
+  { kind: "data" | "report" | "runReport" | "runData" }
 >;
 
 const PREFIX = "/dashboard/";
@@ -48,7 +48,7 @@ export function parseItemParam(raw: string | null): DrawerItem | null {
   const { detail } = parseRoute(`${PREFIX}${raw.replace(/^\/+/, "")}`);
   if (
     detail?.kind === "data" || detail?.kind === "report" ||
-    detail?.kind === "runReport"
+    detail?.kind === "runReport" || detail?.kind === "runData"
   ) {
     return detail;
   }
@@ -63,9 +63,23 @@ export function withItemParam(href: string, item: DrawerItem | null): string {
   return url.toString();
 }
 
+/** What the drawer calls the item, above its heading. */
+export function drawerKind(item: DrawerItem): "Data" | "Report" {
+  switch (item.kind) {
+    case "data":
+    case "runData":
+      return "Data";
+    case "report":
+    case "runReport":
+      return "Report";
+  }
+}
+
 /** A short name for the drawer's heading. */
 export function drawerTitle(item: DrawerItem): string {
   switch (item.kind) {
+    case "runData":
+      return `${displayDataName(item.dataName)} · v${item.version}`;
     case "data":
       return item.version !== undefined
         ? `${displayDataName(item.dataName)} · v${item.version}`

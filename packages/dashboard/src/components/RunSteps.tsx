@@ -28,7 +28,7 @@ import {
 } from "../routes.ts";
 import { formatAbsoluteTime, formatDuration } from "../lib/format.ts";
 import { clientSuffix, principalLabel } from "../views/actor_label.ts";
-import { stepArtifactLink } from "../views/artifact_links.ts";
+import { type RunContext, stepArtifactLink } from "../views/artifact_links.ts";
 import { navigateToHref } from "../views/run_links.ts";
 import { type DefinitionIndex, stepFacts } from "./step_definition.ts";
 import type { DrawerItem } from "../views/run_item_param.ts";
@@ -78,6 +78,8 @@ export interface JobRun {
 /** Shared by every step row: how links open and what time it is. */
 export interface StepContext {
   runStatus: string;
+  /** The loaded run, which step artifact links are pinned to. */
+  run: RunContext | null;
   now: number;
   /** Opens a report or data item in the page's drawer. */
   onOpenItem: (item: DrawerItem) => void;
@@ -93,7 +95,7 @@ export interface StepContext {
 
 function isDrawerItem(detail: DetailView): detail is DrawerItem {
   return detail?.kind === "data" || detail?.kind === "report" ||
-    detail?.kind === "runReport";
+    detail?.kind === "runReport" || detail?.kind === "runData";
 }
 
 /**
@@ -241,7 +243,7 @@ export function StepRow(
   const badge = taskType ? TASK_BADGES[taskType] : undefined;
   const skip = status === "skipped" ? skipReasonText(step.skipReason) : null;
   const artifacts = (step.dataArtifacts ?? []).flatMap((ref) => {
-    const link = stepArtifactLink(ref);
+    const link = stepArtifactLink(ref, ctx.run);
     return link ? [{ ref, link }] : [];
   });
   const saved = artifacts.filter((a) => a.ref.tags?.type !== "report");
@@ -344,6 +346,7 @@ export function StepRow(
               artifacts={step.dataArtifacts}
               outputs={step.outputs}
               failed={isFailure}
+              run={ctx.run}
               onOpenItem={ctx.onOpenItem}
             />
           </div>

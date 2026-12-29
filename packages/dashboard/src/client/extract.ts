@@ -83,3 +83,27 @@ export function extractObject<T>(payload: unknown): T | null {
   }
   return obj as unknown as T;
 }
+
+/** The rows of a `data.query` reply with a select, which answers in `projected.rows`, not `results`. */
+export function extractProjectedRows(
+  payload: unknown,
+): Record<string, unknown>[] {
+  const data = (payload as { data?: { projected?: { rows?: unknown } } } | null)
+    ?.data;
+  const rows = data?.projected?.rows;
+  return Array.isArray(rows)
+    ? rows.filter((row): row is Record<string, unknown> =>
+      !!row && typeof row === "object" && !Array.isArray(row)
+    )
+    : [];
+}
+
+/**
+ * A queried item's content as text: a JSON item's content arrives parsed, and
+ * null means the item is stored but its content is not on this host.
+ */
+export function queriedContent(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (value == null) return null;
+  return JSON.stringify(value, null, 2);
+}

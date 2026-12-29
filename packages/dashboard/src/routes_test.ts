@@ -455,6 +455,17 @@ Deno.test("round-trip: every deep-link kind", () => {
         reportName: "@a/r",
       },
     },
+    {
+      view: "workflows",
+      detail: {
+        kind: "runData",
+        workflowName: "@a/w",
+        runId: "r",
+        dataName: "d x",
+        version: 3,
+        dataId: "id/1",
+      },
+    },
   ];
   for (const state of states) {
     assertEquals(parseRoute(buildPath(state)), state);
@@ -506,6 +517,46 @@ Deno.test("parentOf: deep links return to their model or run", () => {
     }),
     { kind: "run", workflowName: "w", runId: "r" },
   );
+});
+
+Deno.test("runData: builds and parses the run-scoped data path", () => {
+  const detail = {
+    kind: "runData" as const,
+    workflowName: "@ops/investigate",
+    runId: "r1",
+    dataName: "log",
+    version: 2,
+    dataId: "9172a063",
+  };
+  const path =
+    "/dashboard/workflows/@ops%2Finvestigate/runs/r1/data/log/versions/2/id/9172a063";
+  assertEquals(buildPath({ view: "workflows", detail }), path);
+  assertEquals(parseRoute(path), { view: "workflows", detail });
+  assertEquals(viewForDetail(detail), "workflows");
+  assertEquals(parentOf(detail), {
+    kind: "run",
+    workflowName: "@ops/investigate",
+    runId: "r1",
+  });
+});
+
+Deno.test("runData: a truncated or malformed link lands on the run", () => {
+  const run: RouteState = {
+    view: "workflows",
+    detail: { kind: "run", workflowName: "w", runId: "r1" },
+  };
+  for (
+    const path of [
+      "/dashboard/workflows/w/runs/r1/data/log",
+      "/dashboard/workflows/w/runs/r1/data/log/versions/2",
+      "/dashboard/workflows/w/runs/r1/data/log/versions/2/id",
+      "/dashboard/workflows/w/runs/r1/data/log/versions/0/id/x",
+      "/dashboard/workflows/w/runs/r1/data/log/versions/two/id/x",
+      "/dashboard/workflows/w/runs/r1/data/log/versions/2/id/%E0%A4%A",
+    ]
+  ) {
+    assertEquals(parseRoute(path), run, path);
+  }
 });
 
 Deno.test("parentOf: existing details have no parent", () => {
@@ -821,6 +872,14 @@ const detailArb: fc.Arbitrary<NonNullable<DetailView>> = fc.oneof(
     workflowName: name,
     runId: name,
     reportName: name,
+  }),
+  fc.record({
+    kind: fc.constant("runData" as const),
+    workflowName: name,
+    runId: name,
+    dataName: name,
+    version: fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }),
+    dataId: name,
   }),
   fc.record({ kind: fc.constant("schedule" as const), workflowName: name }),
   fc.record({ kind: fc.constant("webhook" as const), route: name }),

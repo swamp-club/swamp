@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import {
   type DrawerItem,
+  drawerKind,
   drawerTitle,
   itemParamFor,
   parseItemParam,
@@ -41,6 +42,14 @@ const items: DrawerItem[] = [
     runId: "0d6a1f6e-1111-4222-8333-444455556666",
     reportName: "@swamp/workflow-summary",
   },
+  {
+    kind: "runData",
+    workflowName: "deploy",
+    runId: "0d6a1f6e-1111-4222-8333-444455556666",
+    dataName: "log",
+    version: 1,
+    dataId: "9172a063-0ea6-4b86-b6ca-b9eb808cf8e1",
+  },
 ];
 
 Deno.test("itemParamFor: round-trips every drawer item", () => {
@@ -57,6 +66,10 @@ Deno.test("itemParamFor: is the full page's path without the prefix", () => {
   assertEquals(
     itemParamFor(items[3]),
     "workflows/deploy/runs/0d6a1f6e-1111-4222-8333-444455556666/reports/@swamp%2Fworkflow-summary",
+  );
+  assertEquals(
+    itemParamFor(items[4]),
+    "workflows/deploy/runs/0d6a1f6e-1111-4222-8333-444455556666/data/log/versions/1/id/9172a063-0ea6-4b86-b6ca-b9eb808cf8e1",
   );
 });
 
@@ -98,5 +111,16 @@ Deno.test("drawerTitle: names the item", () => {
     "log",
     "@swamp/summary · eu",
     "@swamp/workflow-summary",
+    "log · v1",
+  ]);
+});
+
+Deno.test("drawerKind: a data item is data however it is linked", () => {
+  assertEquals(items.map(drawerKind), [
+    "Data",
+    "Data",
+    "Report",
+    "Report",
+    "Data",
   ]);
 });

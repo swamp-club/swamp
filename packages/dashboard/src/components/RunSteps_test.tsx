@@ -40,6 +40,7 @@ const DECIDED_AT = "2026-11-12T15:00:00.000Z";
 
 const ctx: StepContext = {
   runStatus: "succeeded",
+  run: { workflowName: "nightly", runId: "run-1" },
   now: Date.parse(DECIDED_AT),
   onOpenItem: () => {},
   onNavigate: () => {},
@@ -247,6 +248,30 @@ Deno.test("StepList: what a step produced is labelled output, saved and report",
   assertStringIncludes(html, ">Step report</span>");
   assertStringIncludes(html, ">@swamp/method-summary</a>");
   assert(!html.includes(">Outputs<"), "the old label is gone");
+});
+
+Deno.test("StepList: a saved item links to the version the run recorded, not to its behavior's name", () => {
+  const html = renderToStaticMarkup(
+    <StepList
+      steps={[{
+        name: "s",
+        status: "succeeded",
+        dataArtifacts: [{
+          dataId: "d-1",
+          name: "result",
+          version: 2,
+          tags: { type: "resource", modelName: "shared" },
+        }],
+      }]}
+      jobName="review"
+      ctx={ctx}
+    />,
+  );
+  assertStringIncludes(
+    html,
+    "/workflows/nightly/runs/run-1/data/result/versions/2/id/d-1",
+  );
+  assert(!html.includes("behaviors/shared/data"));
 });
 
 Deno.test("outputPreview: lists up to four keys", () => {

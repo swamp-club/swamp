@@ -377,6 +377,7 @@ function RunPage({ workflowName, runId, health, onBack }: RunDetailProps) {
 
   const ctx: StepContext = {
     runStatus: run ? shownRunStatus(run) : "pending",
+    run: run ? { workflowName: run.workflowName, runId: run.id } : null,
     now,
     onOpenItem: openItem,
     onNavigate: navigateTo,
