@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { refusedDefinitionsOf } from "./refused_definitions.ts";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { dirname } from "@std/path";
 import { ensureDirSync } from "@std/fs";
@@ -202,6 +203,23 @@ export interface CatalogStoreOptions {
   writeTracker?: SharedDatastoreWriteTracker;
   /** WAL growth past the last drain that makes new snapshots wait for one */
   walDrainBytes?: number;
+  /**
+   * the checkout it indexes: a read that answers a user leaves out the data of
+   * creates refused there for good; reads that keep the catalog right do not
+   */
+  repoDir?: string;
+}
+
+type HiddenOwners = () => ReadonlySet<string> | undefined;
+
+function* visibleRows<T>(
+  rows: Iterable<T>,
+  hidden: HiddenOwners,
+  ownerOf: (row: T) => string,
+): IterableIterator<T> {
+  for (const row of rows) {
+    if (hidden()?.has(ownerOf(row)) !== true) yield row;
+  }
 }
 
 function rowKey(row: {
@@ -806,24 +824,27 @@ export interface CatalogRowSource {
 export class CatalogReadSnapshot implements CatalogRowSource, Disposable {
   #db: DatabaseSync | undefined;
   readonly #release: (db: DatabaseSync, snapshot: CatalogReadSnapshot) => void;
+  readonly #hidden: HiddenOwners;
 
   constructor(
     db: DatabaseSync,
     release: (db: DatabaseSync, snapshot: CatalogReadSnapshot) => void,
+    hidden: HiddenOwners = () => undefined,
   ) {
     this.#db = db;
     this.#release = release;
+    this.#hidden = hidden;
   }
 
   iterate(): IterableIterator<CatalogRow> {
-    return this.#guarded(iterateRowsOf(this.#open()));
+    return this.#visible(iterateRowsOf(this.#open()));
   }
 
   iterateFiltered(
     whereClause: string,
     params: readonly (string | number)[],
   ): IterableIterator<CatalogRow> {
-    return this.#guarded(
+    return this.#visible(
       iterateFilteredRowsOf(this.#open(), whereClause, params),
     );
   }
@@ -833,8 +854,20 @@ export class CatalogReadSnapshot implements CatalogRowSource, Disposable {
     params: readonly (string | number)[],
     order: CatalogSortOrder,
   ): IterableIterator<SortedCatalogRow> {
-    return this.#guarded(
-      iterateSortedRowsOf(this.#open(), whereClause, params, order),
+    return visibleRows(
+      this.#guarded(
+        iterateSortedRowsOf(this.#open(), whereClause, params, order),
+      ),
+      this.#hidden,
+      ({ row }) => row.model_id,
+    );
+  }
+
+  #visible(rows: Iterator<CatalogRow>): IterableIterator<CatalogRow> {
+    return visibleRows(
+      this.#guarded(rows),
+      this.#hidden,
+      (row) => row.model_id,
     );
   }
 
@@ -876,6 +909,7 @@ export class CatalogStore {
   private readonly dbPath: string;
   private readonly writeTracker?: SharedDatastoreWriteTracker;
   private closed = false;
+  readonly #hidden: HiddenOwners;
   // statements of the current connection only: one prepared on a closed
   // connection throws when run
   #statements = new Map<string, StatementSync>();
@@ -890,6 +924,10 @@ export class CatalogStore {
   constructor(dbPath: string, options: CatalogStoreOptions = {}) {
     this.dbPath = dbPath;
     this.writeTracker = options.writeTracker;
+    const { repoDir } = options;
+    this.#hidden = repoDir === undefined
+      ? () => undefined
+      : () => refusedDefinitionsOf(repoDir)?.withoutData;
     this.#walDrainBytes = options.walDrainBytes ?? WAL_DRAIN_BYTES;
     this.db = this.openConnection(dbPath);
     this.initializeWithRetry();
@@ -938,6 +976,7 @@ export class CatalogStore {
     const snapshot = new CatalogReadSnapshot(
       db,
       (released, owner) => this.#releaseSnapshot(released, owner),
+      this.#hidden,
     );
     this.#openSnapshots.add(snapshot);
     return snapshot;
@@ -2169,14 +2208,31 @@ export class CatalogStore {
   }
 
   iterate(): IterableIterator<CatalogRow> {
-    return iterateRowsOf(this.db);
+    return this.#visible(iterateRowsOf(this.db));
+  }
+
+  #visible<T extends { readonly model_id: string }>(
+    rows: Iterable<T>,
+  ): IterableIterator<T> {
+    return visibleRows(rows, this.#hidden, (row) => row.model_id);
+  }
+
+  /** added to a WHERE that cannot be filtered after it, as with a LIMIT */
+  #visibleSql(): { readonly clause: string; readonly params: string[] } {
+    const hidden = this.#hidden();
+    return hidden === undefined || hidden.size === 0
+      ? { clause: "", params: [] }
+      : {
+        clause: " AND model_id NOT IN (SELECT value FROM json_each(?))",
+        params: [JSON.stringify([...hidden])],
+      };
   }
 
   iterateFiltered(
     whereClause: string,
     params: readonly (string | number)[],
   ): IterableIterator<CatalogRow> {
-    return iterateFilteredRowsOf(this.db, whereClause, params);
+    return this.#visible(iterateFilteredRowsOf(this.db, whereClause, params));
   }
 
   iterateSorted(
@@ -2184,7 +2240,11 @@ export class CatalogStore {
     params: readonly (string | number)[],
     order: CatalogSortOrder,
   ): IterableIterator<SortedCatalogRow> {
-    return iterateSortedRowsOf(this.db, whereClause, params, order);
+    return visibleRows(
+      iterateSortedRowsOf(this.db, whereClause, params, order),
+      this.#hidden,
+      ({ row }) => row.model_id,
+    );
   }
 
   iterateNamespace(namespace: string): IterableIterator<CatalogRow> {
@@ -2211,12 +2271,14 @@ export class CatalogStore {
       );
       for (const type of excludeModelTypes) params.push(type);
     }
+    const visible = this.#visibleSql();
     const stmt = this.db.prepare(
       `SELECT * FROM catalog WHERE ${
         clauses.join(" AND ")
-      } ORDER BY rowid DESC LIMIT 1`,
+      }${visible.clause} ORDER BY rowid DESC LIMIT 1`,
     );
-    return (stmt.get(...params) as unknown as CatalogRow) ?? null;
+    return (stmt.get(...params, ...visible.params) as unknown as CatalogRow) ??
+      null;
   }
 
   /**
@@ -2249,9 +2311,11 @@ export class CatalogStore {
        GROUP BY type_normalized, model_id
        ORDER BY type_normalized, model_id`,
     );
-    return (stmt.all(...params) as unknown as CatalogRecordedOwner[]).map((
-      row,
-    ) => ({
+    return [
+      ...this.#visible(
+        stmt.all(...params) as unknown as CatalogRecordedOwner[],
+      ),
+    ].map((row) => ({
       type_normalized: row.type_normalized,
       model_id: row.model_id,
       model_name: row.model_name,
@@ -2265,9 +2329,13 @@ export class CatalogStore {
     namespace: string,
   ): Array<{ type_normalized: string; model_id: string }> {
     const stmt = this.db.prepare(OWNERS_BY_MODEL_NAME_SQL);
-    return stmt.all(modelName, dataName, namespace) as Array<
-      { type_normalized: string; model_id: string }
-    >;
+    return [
+      ...this.#visible(
+        stmt.all(modelName, dataName, namespace) as Array<
+          { type_normalized: string; model_id: string }
+        >,
+      ),
+    ];
   }
 
   latestOwnerVersions(
@@ -2351,17 +2419,21 @@ export class CatalogStore {
         `SELECT * FROM catalog
          WHERE model_name = ? AND spec_name = ? AND is_latest = 1 AND namespace = ?`,
       );
-      return stmt.all(
-        modelName,
-        specName,
-        namespace,
-      ) as unknown as CatalogRow[];
+      return [
+        ...this.#visible(
+          stmt.all(modelName, specName, namespace) as unknown as CatalogRow[],
+        ),
+      ];
     }
     const stmt = this.db.prepare(
       `SELECT * FROM catalog
        WHERE model_name = ? AND spec_name = ? AND is_latest = 1`,
     );
-    return stmt.all(modelName, specName) as unknown as CatalogRow[];
+    return [
+      ...this.#visible(
+        stmt.all(modelName, specName) as unknown as CatalogRow[],
+      ),
+    ];
   }
 
   count(): number {
@@ -3075,12 +3147,13 @@ export class CatalogStore {
       "source",
     ]);
     if (!ALLOWED.has(column)) return [];
+    const visible = this.#visibleSql();
     const stmt = this.db.prepare(
-      `SELECT DISTINCT ${column} FROM catalog WHERE ${column} != '' ORDER BY ${column}`,
+      `SELECT DISTINCT ${column} FROM catalog WHERE ${column} != ''${visible.clause} ORDER BY ${column}`,
     );
-    return (stmt.all() as Record<string, unknown>[]).map((row) =>
-      String(row[column])
-    );
+    return (stmt.all(...visible.params) as Record<string, unknown>[]).map((
+      row,
+    ) => String(row[column]));
   }
 
   distinctTagKeys(): string[] {

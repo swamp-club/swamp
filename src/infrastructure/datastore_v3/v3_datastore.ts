@@ -1369,7 +1369,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   const catalogStore = withSyncSpan(
     "swamp.datastore.v3.open.catalog",
     {},
-    () => new CatalogStore(v3CatalogPath(repoDir)),
+    () => new CatalogStore(v3CatalogPath(repoDir), { repoDir }),
   );
   const readModel = withSyncSpan(
     "swamp.datastore.v3.open.read_model",

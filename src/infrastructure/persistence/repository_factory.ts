@@ -129,6 +129,7 @@ export function createCatalogStore(
   datastoreResolver?: DatastorePathResolver,
 ): CatalogStore {
   const store = new CatalogStore(catalogDbPath(repoDir, datastoreResolver), {
+    repoDir,
     writeTracker: sharedDatastoreWriteTracker(datastoreResolver),
   });
   if (
