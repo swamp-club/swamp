@@ -28,6 +28,7 @@ import { PolicySnapshot } from "../../domain/access/policy_snapshot.ts";
 import { createConditionEvaluator } from "../../domain/access/policy_snapshot_loader.ts";
 import { EVENT_SOURCE_PRINCIPAL } from "../../domain/access/service_principal.ts";
 import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
+import { parseExtensionConfig } from "../../domain/extensions/extension_config.ts";
 import { evaluateExtensionTypeTrust } from "../../domain/extensions/extension_type_trust.ts";
 import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
@@ -35,7 +36,6 @@ import type { Workflow } from "../../domain/workflows/workflow.ts";
 import { findWorkflowByIdOrName } from "../../domain/workflows/workflow_lookup.ts";
 import {
   messageOf,
-  parseExtensionConfig,
   readConfigReferences,
   readsVault,
 } from "../extension_config.ts";

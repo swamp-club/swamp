@@ -20,9 +20,10 @@
 import { UserError } from "../../domain/errors.ts";
 import type { EventSource } from "../../domain/event_sources/event_source.ts";
 import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
+import { within } from "../../domain/extensions/extension_config.ts";
 import { evaluateExtensionTypeTrust } from "../../domain/extensions/extension_type_trust.ts";
 import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
-import { messageOf, readExtensionConfig, within } from "../extension_config.ts";
+import { messageOf, readExtensionConfig } from "../extension_config.ts";
 import {
   type VaultSecretResolver,
   WebhookEnvironmentError,

@@ -32,7 +32,8 @@ import { UserError } from "../../domain/errors.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { AuditSinkConfigEntry } from "../serve_config.ts";
 import type { VaultSecretResolver } from "../webhook.ts";
-import { messageOf, readExtensionConfig, within } from "../extension_config.ts";
+import { within } from "../../domain/extensions/extension_config.ts";
+import { messageOf, readExtensionConfig } from "../extension_config.ts";
 
 const logger = getSwampLogger(["serve", "audit", "extension-sink"]);
 
