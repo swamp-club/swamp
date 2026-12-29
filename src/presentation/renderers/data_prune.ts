@@ -131,12 +131,15 @@ export function renderDataPrunePreview(
       .info`Prune preview: ${preview.items.length} orphaned behavior(s) with no live definition`;
     for (const item of preview.items) {
       const name = item.modelName ? `${item.modelName} ` : "";
-      logger
-        .info`  ${name}(${item.type}/${item.modelId}): ${item.dataNames.length} data entries, ${item.versionCount} versions, ${item.bytesReclaimed} bytes${
-        item.recordedBy === undefined
-          ? ""
-          : `, recorded by ${item.recordedBy.join(", ")}`
-      }`;
+      if (item.recordedBy === undefined) {
+        logger
+          .info`  ${name}(${item.type}/${item.modelId}): ${item.dataNames.length} data entries, ${item.versionCount} versions, ${item.bytesReclaimed} bytes`;
+      } else {
+        logger
+          .info`  ${name}(${item.type}/${item.modelId}): ${item.dataNames.length} data entries, ${item.versionCount} versions, ${item.bytesReclaimed} bytes, recorded by ${
+          item.recordedBy.join(", ")
+        }`;
+      }
     }
     renderDataPruneLeftOut(preview.leftOut);
   }
@@ -160,12 +163,17 @@ export function renderDataPruneLeftOut(
   logger
     .warn`Left out ${leftOut.length} orphaned behavior(s) with data in the datastore that others recorded, or whose behavior this checkout had refused. Ask whoever recorded it before you reclaim it with --include-others:`;
   for (const item of leftOut) {
-    const name = item.modelName ? `${item.modelName} ` : "";
-    const why = item.reason === "refused_create"
-      ? "its behavior was refused from this checkout, and running its name here may bring it back"
-      : `recorded by ${item.recordedBy.join(", ")}`;
-    logger
-      .warn`  ${name}(${item.type}/${item.modelId}): ${item.versionCount} versions, ${why}`;
+    const at = `${item.type}/${item.modelId}`;
+    const which = item.modelName ? `${item.modelName} (${at})` : at;
+    if (item.reason === "refused_create") {
+      logger
+        .warn`  ${which}: ${item.versionCount} versions. Its behavior was refused from this checkout, and running its name here may bring it back`;
+    } else {
+      logger
+        .warn`  ${which}: ${item.versionCount} versions, recorded by ${
+        item.recordedBy.join(", ")
+      }`;
+    }
   }
 }
 

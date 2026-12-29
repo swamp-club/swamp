@@ -23,8 +23,10 @@
  * operations
  */
 
-import type { RecordersOf } from "../../domain/data/data_lifecycle_service.ts";
-import type { RecordersCaller } from "../datastore_v3/data_recorders.ts";
+import type {
+  RecordersCaller,
+  RecordersOf,
+} from "../../domain/data/data_lifecycle_service.ts";
 import type { RefusedCreateRecovery } from "../../domain/definitions/refused_create_recovery.ts";
 import type { AutoDefinitionRecovery } from "../../domain/models/model_lookup.ts";
 import type { RetentionWatermarkRepository } from "../../domain/retention/retention_watermark.ts";

@@ -20,7 +20,8 @@
 import { assertEquals } from "@std/assert";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { setRefusedDefinitions } from "../persistence/refused_definitions.ts";
-import { dataRecordersOf, type RecordersCaller } from "./data_recorders.ts";
+import type { RecordersCaller } from "../../domain/data/data_lifecycle_service.ts";
+import { dataRecordersOf } from "./data_recorders.ts";
 
 type Handle = Parameters<typeof dataRecordersOf>[0];
 

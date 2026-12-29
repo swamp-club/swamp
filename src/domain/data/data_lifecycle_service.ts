@@ -225,6 +225,13 @@ export type RecordersOf = (
   modelId: string,
 ) => Promise<OrphanRecorders | undefined>;
 
+export interface RecordersCaller {
+  /** the member asking; undefined for a command on serve's own host */
+  readonly principal?: string;
+  /** set when serve answers a member, whoever claimed the datastore */
+  readonly throughServe?: boolean;
+}
+
 export interface DataLifecycleService {
   findExpiredData(): Promise<ExpiredDataInfo[]>;
 

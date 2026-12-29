@@ -19,6 +19,7 @@
 
 import type {
   OrphanRecorders,
+  RecordersCaller,
   RecordersOf,
 } from "../../domain/data/data_lifecycle_service.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
@@ -31,13 +32,6 @@ const logger = getSwampLogger(["datastore", "v3", "recorders"]);
 const UNKNOWN = "unknown";
 /** what the commit log calls a commit no member forwarded */
 const SERVE = "";
-
-export interface RecordersCaller {
-  /** the member asking; undefined for a command on serve's own host */
-  readonly principal?: string;
-  /** set when serve answers a member, whoever claimed the datastore */
-  readonly throughServe?: boolean;
-}
 
 export function dataRecordersOf(
   handle: Pick<
