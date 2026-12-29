@@ -57,6 +57,8 @@ import { resetServeLeasesForTesting } from "../src/infrastructure/datastore_v3/s
 import { resetServeOfflineForTesting } from "../src/infrastructure/datastore_v3/serve_offline.ts";
 import { resetLeaseRenewalsForTesting } from "../src/infrastructure/datastore_v3/serve_upstream_binding.ts";
 import { v3DatastoreFor } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { DatabaseSync } from "node:sqlite";
+import { v3OutboxPath } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import { requestServerResponse } from "../src/cli/remote_run.ts";
 import type { DataPruneData } from "../src/libswamp/data/prune.ts";
 import type { DataPruneResponse } from "../src/serve/protocol.ts";
@@ -75,6 +77,7 @@ import {
   type Serve,
   serveEnv,
   type ServeRefusal,
+  startProxy,
   withClientEnv,
   withScratch,
   writeInOpenCommand,
@@ -718,5 +721,54 @@ team(
       await v3.catchUp();
       assertEquals(withoutData(), false);
     });
+  },
+);
+
+team(
+  "a run asks serve for nothing more because creates were refused here, be it none or 1,000 (swamp-club#6615)",
+  async ({ alice, serve }) => {
+    const proxy = startProxy(serve.origin);
+    try {
+      const member = new Member(
+        alice.scratch,
+        { ...serve, origin: proxy.origin },
+        alice.client,
+        alice.token,
+      );
+      const cost = async () => {
+        const before = proxy.requests.length;
+        await member.run("job", "same");
+        return proxy.requests.slice(before).map(({ method, path }) =>
+          `${method} ${path.replaceAll(/[0-9a-f-]{36}/g, "<id>")}`
+        ).sort();
+      };
+      await member.run("job", "same");
+      const none = await cost();
+      const path = await member.command(async (ctx) =>
+        v3OutboxPath(
+          v3DatastoreFor(
+            ctx.repoDir,
+            await v3LocationOf(await resolveDatastoreForRepo(ctx.repoDir)),
+          ).commitsDbPath,
+        )
+      );
+      const db = new DatabaseSync(path);
+      try {
+        const insert = db.prepare(
+          "INSERT INTO outbox_refused_creates (namespace, id, kind, type, name) VALUES ('', ?, 'refused', ?, ?)",
+        );
+        db.exec("BEGIN");
+        for (let n = 0; n < 1_000; n++) {
+          insert.run(crypto.randomUUID(), TYPE.normalized, `gone-${n}`);
+        }
+        db.exec("COMMIT");
+      } finally {
+        db.close();
+      }
+      assertEquals((await member.refused()).length, 1_000);
+      assertEquals(await cost(), none);
+    } finally {
+      await proxy.close();
+    }
   },
 );
