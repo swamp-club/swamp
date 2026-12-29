@@ -34,14 +34,17 @@ export const MAX_CREATE_ATTEMPTS = 3;
 
 /**
  * another checkout committed a definition of this name first; the caller looks
- * the name up again and uses that one
+ * the name up again and uses that one, so its message is for a holder no
+ * lookup finds
  */
 export class DefinitionNameTakenError extends UserError {
   constructor(readonly definitionName: string) {
     super(
       wordedText((w) =>
-        `Another checkout created the ${w.noun} ${definitionName} at the same ` +
-        `time. Nothing was run; run the command again`
+        `Nothing was run: another ${w.noun} already has the name ` +
+        `${definitionName}, and this checkout cannot find it. You may not ` +
+        `have read access to it, or its file was renamed by hand. Ask for ` +
+        `access, or use another name`
       ).text,
       DEFINITION_NAME_TAKEN_CODE,
     );

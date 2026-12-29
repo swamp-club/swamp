@@ -19,7 +19,6 @@
 
 import { assertEquals } from "@std/assert";
 import type { Commit } from "../../domain/datastore_v3/commit.ts";
-import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
 import { createIntent } from "../../domain/datastore_v3/intent.ts";
 import { type Op, putOp, tombstoneOp } from "../../domain/datastore_v3/op.ts";
 import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
@@ -49,7 +48,7 @@ function remove(id: string, file: string): Op {
 }
 
 /** a log other checkouts append to, and this checkout's copy of it */
-function fixture(compacted: ReadonlySet<string> = new Set()) {
+function fixture(compacted: ReadonlyMap<string, number> = new Map()) {
   const log = new Map<string, Commit[]>();
   const applied = new Map<string, number>();
   const files = new Map<string, { owner: string; bytes: Uint8Array }>();
@@ -63,19 +62,22 @@ function fixture(compacted: ReadonlySet<string> = new Set()) {
         partition,
         seq: commits.length,
       })),
-    readPartition: (_namespace, partition, from) => {
-      const key = partition.toString();
-      reads.push(key);
-      if (compacted.has(key)) {
-        return Promise.reject(new CommitsCompactedError(0, "compacted", 1));
-      }
-      return Promise.resolve(
-        log.get(key)!.slice(from - 1).map((commit, i) => ({
-          cursor: from + i,
-          commit,
-        })),
-      );
-    },
+    definitionOpsAfter: (_namespace, after) =>
+      after.flatMap(({ partition, seq }) => {
+        reads.push(partition);
+        const from = Math.max(seq, compacted.get(partition) ?? 0);
+        return log.get(partition)!.slice(from).flatMap((commit) =>
+          commit.ops.map((op) => ({
+            partition,
+            seq: commit.seq,
+            kind: op.kind,
+            key: "key" in op ? op.key.toString() : null,
+            inline: op.kind === "put" && "inline" in op.content
+              ? op.content.inline
+              : null,
+          }))
+        );
+      }),
   }, {
     appliedDefinitionSeqs: () => Promise.resolve(applied),
     catchUpPartition: (_namespace, partition) => {
@@ -158,9 +160,19 @@ Deno.test("definitionNamesOf: a definition stored under its id holds the name it
 Deno.test("definitionNamesOf: a definition whose commits were compacted away is applied, never taken as free", async () => {
   const id = crypto.randomUUID();
   const f = fixture(
-    new Set([partitionOf({ kind: "definition", id }).toString()]),
+    new Map([[partitionOf({ kind: "definition", id }).toString(), 1]]),
   );
   await f.land(id, save(id, "old"));
+  assertEquals(await f.taken("old"), true);
+});
+
+Deno.test("definitionNamesOf: a definition with only its older commits compacted away is applied, never judged from the rest", async () => {
+  const id = crypto.randomUUID();
+  const f = fixture(
+    new Map([[partitionOf({ kind: "definition", id }).toString(), 1]]),
+  );
+  await f.land(id, save(id, "old"));
+  await f.land(id, save(id, "newer"));
   assertEquals(await f.taken("old"), true);
 });
 

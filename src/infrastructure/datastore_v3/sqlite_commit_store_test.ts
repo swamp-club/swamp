@@ -3579,3 +3579,62 @@ Deno.test({
     });
   },
 });
+
+Deno.test("SqliteCommitStore.definitionOpsAfter: gives each op past the seq asked for, with content only for a file named by an id", async () => {
+  await withStore(async (store, path) => {
+    const [named, byId, other] = [1, 2, 3].map((n) =>
+      `00000000-0000-4000-8000-00000000000${n}`
+    );
+    const partition = (id: string) => partitionOf({ kind: "definition", id });
+    const intent = (kind: string, id: string) =>
+      createIntent({ kind, autoDefinition: { id } });
+    const file = (name: string) =>
+      RecordKey.create(`auto-definitions/test/${name}.yaml`);
+    const save = async (seq: number, id: string, name: string) =>
+      await store.append(modelCommit(seq, [
+        await putOp({
+          intent: intent("auto-definition.save", id),
+          key: file(name),
+          inline: btoa(`name: ${name}`),
+        }),
+      ], { partition: partition(id), txnId: `${id}-${seq}` }));
+    await save(1, named, "a");
+    await save(2, named, "b");
+    await store.append(modelCommit(3, [
+      tombstoneOp({
+        intent: intent("auto-definition.delete", named),
+        key: file("b"),
+      }),
+    ], { partition: partition(named), txnId: "gone" }));
+    await save(1, byId, byId);
+    await save(1, other, "not-asked-for");
+    const read = () =>
+      store.definitionOpsAfter("", [
+        { partition: partition(named).toString(), seq: 1 },
+        { partition: partition(byId).toString(), seq: 0 },
+      ]).map((row) => ({ ...row }));
+    const saved = {
+      partition: partition(byId).toString(),
+      seq: 1,
+      kind: "put",
+      key: file(byId).toString(),
+      inline: btoa(`name: ${byId}`),
+    };
+    const at = { partition: partition(named).toString(), inline: null };
+    const key = file("b").toString();
+    assertEquals(read(), [
+      { ...at, seq: 2, kind: "put", key },
+      { ...at, seq: 3, kind: "tombstone", key },
+      saved,
+    ]);
+
+    const db = new DatabaseSync(path);
+    db.prepare("UPDATE commits SET body = 'damaged' WHERE seq = 2").run();
+    db.close();
+    assertEquals(read(), [
+      { ...at, seq: 2, kind: null, key: null },
+      { ...at, seq: 3, kind: "tombstone", key },
+      saved,
+    ]);
+  });
+});

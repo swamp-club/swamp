@@ -192,13 +192,23 @@ for (const taken of [true, false]) {
       const asked: string[] = [];
       const report = await recover(2, undefined, {
         catchUp: () => Promise.resolve(),
-        exclusively: (_name, fn) => fn(),
+        exclusively: async (name, fn) => {
+          asked.push(`hold ${name}`);
+          const result = await fn();
+          const landed = (await commitsOf(store, partition)).length;
+          asked.push(`release with ${landed} landed`);
+          return result;
+        },
         isTaken: (name) => {
-          asked.push(name);
+          asked.push(`ask ${name}`);
           return Promise.resolve(taken);
         },
       });
-      assertEquals(asked, ["shared"]);
+      assertEquals(asked, [
+        "hold shared",
+        "ask shared",
+        `release with ${taken ? 0 : 1} landed`,
+      ]);
       assertEquals(report.landed, taken ? 0 : 1);
       assertEquals(report.drops.map((d) => d.reason), taken ? ["refused"] : []);
       assertEquals((await commitsOf(store, partition)).length, taken ? 0 : 1);

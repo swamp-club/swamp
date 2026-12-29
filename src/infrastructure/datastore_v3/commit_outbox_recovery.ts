@@ -293,7 +293,7 @@ export async function recoverCommitOutbox(
     const { commit } = entry;
     const outcome = deferredPartitions.has(commit.partition.toString())
       ? { kind: "deferred" as const }
-      : await recoverEntry(target, entry, options, clock, signal);
+      : await recoverNamed(target, entry, options, clock, signal);
     if (outcome.kind === "rejected") {
       // kept with its code, and its partition waits with it, as a deferred
       // entry's does
@@ -416,6 +416,17 @@ type EntryOutcome =
     readonly reason: OutboxDropReason;
     readonly detail?: string;
   };
+
+/** a create's name check and its landing hold the name, as a new create's do */
+async function recoverNamed(
+  ...args: Parameters<typeof recoverEntry>
+): Promise<EntryOutcome> {
+  const [{ definitionNames }, { base, commit }] = args;
+  const creates = base.seq === 0 ? autoDefinitionNameIn(commit) : undefined;
+  return creates === undefined || definitionNames === undefined
+    ? await recoverEntry(...args)
+    : await definitionNames.exclusively(creates, () => recoverEntry(...args));
+}
 
 async function recoverEntry(
   target: OutboxRecoveryTarget,

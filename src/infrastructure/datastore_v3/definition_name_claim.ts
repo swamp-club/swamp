@@ -18,12 +18,15 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { parse as parseYaml } from "@std/yaml";
-import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
 import type { Commit } from "../../domain/datastore_v3/commit.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { SWAMP_SUBDIRS } from "../persistence/paths.ts";
 import { definitionNameLockKey, PartitionLocks } from "./partition_locks.ts";
-import type { SqliteCommitStore } from "./sqlite_commit_store.ts";
+import { processRuntimeSlot } from "../runtime/process_runtime.ts";
+import type {
+  DefinitionOpRow,
+  SqliteCommitStore,
+} from "./sqlite_commit_store.ts";
 import type { SqliteReadModel } from "./sqlite_read_model.ts";
 
 const UUID_FILE =
@@ -55,13 +58,15 @@ interface Scanned {
   readonly names: ReadonlySet<string> | "any";
 }
 
-const nameLocks = new PartitionLocks();
-const SCAN_PAGE = 100;
+const nameLocks = processRuntimeSlot(() => new PartitionLocks());
 
 export function definitionNamesOf(
   datastorePath: string,
   namespace: string,
-  commitStore: Pick<SqliteCommitStore, "definitionHeads" | "readPartition">,
+  commitStore: Pick<
+    SqliteCommitStore,
+    "definitionHeads" | "definitionOpsAfter"
+  >,
   readModel: Pick<
     SqliteReadModel,
     | "appliedDefinitionSeqs"
@@ -72,60 +77,44 @@ export function definitionNamesOf(
 ): DefinitionNames {
   const scanned = new Map<string, Scanned>();
 
-  const scan = async (
-    partition: string,
-    applied: number,
-    head: number,
-  ): Promise<Scanned> => {
-    const before = scanned.get(partition);
-    const known = before !== undefined && before.from <= applied
-      ? before
-      : { from: applied, seq: applied, names: new Set<string>() };
-    if (known.seq >= head || known.names === "any") return known;
-    const names = new Set(known.names);
-    let seq = known.seq;
-    try {
-      while (seq < head) {
-        const page = await commitStore.readPartition(
-          namespace,
-          PartitionKey.parse(partition),
-          seq + 1,
-          SCAN_PAGE,
-        );
-        // a head with no commit to read is not one to judge from the log
-        if (page.length === 0) {
-          return { from: known.from, seq: head, names: "any" };
-        }
-        for (const { commit } of page) {
-          seq = commit.seq;
-          const named = namesIn(commit, applied);
-          if (named === "any") {
-            return { from: known.from, seq: head, names: "any" };
-          }
-          for (const name of named) names.add(name);
-        }
-      }
-    } catch (error) {
-      if (!(error instanceof CommitsCompactedError)) throw error;
-      return { from: known.from, seq: head, names: "any" };
-    }
-    return { from: known.from, seq, names };
-  };
-
   // the others are left for the next command's catch-up: each one applied costs
   // a write, and this process may have other work in flight
   const catchUp = async (name: string, signal: AbortSignal) => {
     const applied = await readModel.appliedDefinitionSeqs(namespace);
+    const behind = new Map<string, Scanned>();
+    const unread = new Map<string, Scanned>();
     for (const { partition, seq } of commitStore.definitionHeads(namespace)) {
       const have = applied.get(partition) ?? 0;
+      const before = scanned.get(partition);
       if (have >= seq) {
         scanned.delete(partition);
         continue;
       }
+      const known = before !== undefined && before.from <= have
+        ? before
+        : { from: have, seq: have, names: new Set<string>() };
+      behind.set(partition, known);
+      if (known.seq < seq) unread.set(partition, known);
+    }
+    if (unread.size > 0) {
+      const read = namesByPartition(
+        commitStore.definitionOpsAfter(
+          namespace,
+          [...unread].map(([partition, { seq }]) => ({ partition, seq })),
+        ),
+        unread,
+      );
+      for (const [partition, known] of unread) {
+        // no commit to read where the head says there is one: not judged here
+        const found = read.get(partition) ??
+          { from: known.from, seq: known.seq, names: "any" as const };
+        behind.set(partition, found);
+        scanned.set(partition, found);
+      }
+    }
+    for (const [partition, { names }] of behind) {
+      if (names !== "any" && !names.has(name)) continue;
       signal.throwIfAborted();
-      const found = await scan(partition, have, seq);
-      scanned.set(partition, found);
-      if (found.names !== "any" && !found.names.has(name)) continue;
       await readModel.catchUpPartition(
         namespace,
         PartitionKey.parse(partition),
@@ -138,7 +127,7 @@ export function definitionNamesOf(
   return {
     catchUp,
     exclusively: (name, fn) =>
-      nameLocks.hold(
+      nameLocks().hold(
         [`${datastorePath}\u0000${definitionNameLockKey(namespace, name)}`],
         fn,
       ),
@@ -174,28 +163,53 @@ function fileOf(key: string): string {
   return key.slice(key.lastIndexOf("/") + 1);
 }
 
-/** a file stored under its id names its definition only in its content */
-function namesIn(
-  commit: Pick<Commit, "ops">,
-  applied: number,
-): readonly string[] | "any" {
-  const names: string[] = [];
-  for (const op of commit.ops) {
-    if (op.kind !== "put" && op.kind !== "tombstone") continue;
-    const file = fileOf(op.key.toString());
-    if (!UUID_FILE.test(file)) {
-      names.push(file.replace(/\.yaml$/, ""));
-      continue;
+/** the names each partition's commits past what is known of it declare */
+function namesByPartition(
+  ops: readonly DefinitionOpRow[],
+  known: ReadonlyMap<string, Scanned>,
+): ReadonlyMap<string, Scanned> {
+  const found = new Map<
+    string,
+    { from: number; seq: number; names: Set<string> | "any" }
+  >();
+  for (const op of ops) {
+    let at = found.get(op.partition);
+    if (at === undefined) {
+      const before = known.get(op.partition)!;
+      at = {
+        from: before.from,
+        seq: before.seq,
+        names: before.names === "any" ? "any" : new Set(before.names),
+      };
+      found.set(op.partition, at);
     }
-    // what the copy holds of it may be the name asked for, so it is applied
-    if (op.kind === "tombstone" || applied > 0) return "any";
-    const name = "inline" in op.content
-      ? declaredName(bytesOf(op.content.inline))
-      : undefined;
-    if (name === undefined) return "any";
-    names.push(name);
+    // a gap is history compacted away
+    if (op.seq > at.seq + 1) at.names = "any";
+    at.seq = op.seq;
+    if (at.names === "any") continue;
+    const name = nameOf(op, at.from);
+    if (name === "any") at.names = "any";
+    else if (name !== undefined) at.names.add(name);
   }
-  return names;
+  return found;
+}
+
+/** a file stored under its id names its definition only in its content */
+function nameOf(
+  op: DefinitionOpRow,
+  applied: number,
+): string | "any" | undefined {
+  // a body that does not read as a commit's
+  if (op.kind === null) return "any";
+  if (op.kind !== "put" && op.kind !== "tombstone") return undefined;
+  if (op.key === null) return "any";
+  const file = fileOf(op.key);
+  if (!UUID_FILE.test(file)) return file.replace(/\.yaml$/, "");
+  // what the copy holds of it may be the name asked for, so it is applied
+  if (op.kind === "tombstone" || applied > 0 || op.inline === null) {
+    return "any";
+  }
+  return declaredName(bytesOf(op.inline)) ?? "any";
 }
 
 function bytesOf(inline: string): Uint8Array {

@@ -775,6 +775,30 @@ export const COMMIT_STORE_SCHEMA_NEWER_CODE = "datastore_v3_schema_newer";
 /** The schema version this store writes. */
 export const COMMIT_STORE_SCHEMA_VERSION = MIGRATIONS.length;
 
+export interface DefinitionOpRow {
+  readonly partition: string;
+  readonly seq: number;
+  readonly kind: string | null;
+  readonly key: string | null;
+  /** base64 content, for a file named by an id only */
+  readonly inline: string | null;
+}
+
+const UUID_FILE_GLOB = `*/${
+  [8, 4, 4, 4, 12].map((n) => "?".repeat(n)).join("-")
+}.yaml`;
+
+const DEFINITION_OPS_SQL = "SELECT c.partition AS partition, c.seq AS seq, " +
+  "json_extract(op.value, '$.kind') AS kind, " +
+  "json_extract(op.value, '$.key') AS key, " +
+  `CASE WHEN json_extract(op.value, '$.key') GLOB '${UUID_FILE_GLOB}' ` +
+  "THEN json_extract(op.value, '$.inline') END AS inline " +
+  "FROM json_each(?) AS w CROSS JOIN commits AS c ON c.namespace = ? " +
+  "AND c.partition = json_extract(w.value, '$[0]') " +
+  "AND c.seq > json_extract(w.value, '$[1]') " +
+  "LEFT JOIN json_each(CASE WHEN json_valid(c.body) THEN c.body ELSE '{}' END, " +
+  "'$.ops') AS op ON op.type = 'object' ORDER BY c.partition, c.seq, op.key";
+
 /** by partition_heads_by_tail, so a lookup reads only the run's own rows */
 export const RUN_PARTITIONS_SQL =
   "SELECT partition FROM partition_heads WHERE namespace = ? " +
@@ -3386,6 +3410,22 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       DEFINITION_PARTITION_RANGE.from,
       DEFINITION_PARTITION_RANGE.to,
     ) as { partition: string; seq: number }[];
+  }
+
+  /**
+   * the ops of every commit past each given seq, by partition and seq, without
+   * building the commits: a create reads those of every definition it has not
+   * applied. A body that is no commit gives one row with no kind
+   */
+  definitionOpsAfter(
+    namespace: string,
+    after: readonly { readonly partition: string; readonly seq: number }[],
+  ): readonly DefinitionOpRow[] {
+    this.#assertOpen();
+    return this.#db.prepare(DEFINITION_OPS_SQL).all(
+      JSON.stringify(after.map(({ partition, seq }) => [partition, seq])),
+      namespace,
+    ) as unknown as DefinitionOpRow[];
   }
 
   /** a run's partition names its workflow too, which a lock on the run lacks */

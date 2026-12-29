@@ -280,3 +280,46 @@ for (
     assertEquals(batches, []);
   });
 }
+
+function newDefinition(): TypedChange {
+  return new AutoDefinitionChanges(crypto.randomUUID()).write(
+    recordKeyOf(["auto-definitions", "test", "a.yaml"]),
+    new Uint8Array([1]),
+  );
+}
+
+for (const outcome of ["no-unit", "unsupported", undefined] as const) {
+  Deno.test(`commitCreated: a create ${outcome === undefined ? "the engine takes no direct append for" : `that comes back ${outcome}`} throws and is never staged`, async () => {
+    const { markDirty, uow, batches } = typedRecordingUnitOfWork();
+    bindCommitLogEngine(markDirty, {
+      ...fakeEngine(),
+      ...(outcome === undefined
+        ? {}
+        : { appendToOpenUnit: () => Promise.resolve(outcome) }),
+    });
+    await assertRejects(
+      () =>
+        runInUnitOfWork(
+          uow,
+          () => commitCreated(markDirty, "a", [newDefinition()]),
+        ),
+      Error,
+      "could not be committed on its own",
+    );
+    assertEquals(batches, []);
+  });
+}
+
+Deno.test("commitCreated: with no hook inside an open unit it throws and is never staged", async () => {
+  const { uow, batches } = typedRecordingUnitOfWork();
+  await assertRejects(
+    () =>
+      runInUnitOfWork(
+        uow,
+        () => commitCreated(undefined, "a", [newDefinition()]),
+      ),
+    Error,
+    "could not be committed on its own",
+  );
+  assertEquals(batches, []);
+});

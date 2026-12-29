@@ -3094,11 +3094,17 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
                 serveCatchUp !== undefined
               ) {
                 // the caller looks up what holds the name at serve
-                await catchUpFromServe(lifetime.signal, "write");
-                await definitionNames.catchUp(
-                  appendOptions.claimsName,
-                  lifetime.signal,
-                );
+                try {
+                  await catchUpFromServe(lifetime.signal, "write");
+                  await definitionNames.catchUp(
+                    appendOptions.claimsName,
+                    lifetime.signal,
+                  );
+                } catch (catchUpError) {
+                  // the refusal is what the user needs to see
+                  logger
+                    .debug`Catching up after a refused create failed: ${catchUpError}`;
+                }
               }
               throw new AppendUnrecordedError(error, refused);
             }

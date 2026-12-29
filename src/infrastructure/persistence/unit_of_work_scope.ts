@@ -230,7 +230,9 @@ export async function commitCreated(
     }
     throw cause;
   }
-  await stageTyped(markDirty, () => changes);
+  throw new Error(
+    `The new definition ${name} could not be committed on its own, so nothing was run`,
+  );
 }
 
 /**

@@ -19,6 +19,7 @@
 import "../src/domain/models/models.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { z } from "zod";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import {
@@ -38,6 +39,8 @@ import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_co
 import { modelMethodRun } from "../src/libswamp/models/run.ts";
 import { createDirectTypeResolver } from "../src/cli/direct_type_resolver.ts";
 import { DefinitionNameTakenError } from "../src/domain/definitions/definition_name_taken.ts";
+import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
+import { startProcessHost } from "./process_host.ts";
 import { createWorkerModelRunDeps } from "../src/libswamp/worker/run_deps.ts";
 
 await initializeLogging({});
@@ -373,5 +376,116 @@ Deno.test("workflow step by type: a create that died after its commit, before it
       id,
     );
     assertEquals(await idsNamed(again, f.childName), [id]);
+  });
+});
+
+/** a clone's command in a process of its own, open before any of them creates */
+function startClone(repoDir: string, type: ModelType) {
+  const messages: { opened?: true; ids?: string[]; failed?: string }[] = [];
+  const next = async (what: string) => {
+    await waitFor(() => messages.length > 0, what, { timeoutMs: 60_000 });
+    const message = messages.shift()!;
+    assertEquals(message.failed, undefined, what);
+    return message;
+  };
+  const host = startProcessHost<
+    readonly string[] | "open" | "close",
+    typeof messages[number]
+  >(
+    "clone",
+    (post) => {
+      let ctx: Ctx;
+      const handle = async (request: readonly string[] | "open" | "close") => {
+        if (request === "open") {
+          ctx = await open(repoDir);
+          return post({ opened: true });
+        }
+        if (request === "close") {
+          await closeV3Datastores();
+          return post({});
+        }
+        const ids: string[] = [];
+        for (const name of request) {
+          ids.push(await resolveFrom(ctx, repoDir, type, name));
+        }
+        post({ ids });
+      };
+      return (request) => {
+        handle(request).catch((error) => post({ failed: String(error) }));
+      };
+    },
+    (message) => void messages.push(message),
+  );
+  return {
+    async open() {
+      host.postMessage("open");
+      await next("the clone opens");
+    },
+    async create(names: readonly string[]) {
+      host.postMessage(names);
+      return (await next("the clone creates")).ids!;
+    },
+    async close() {
+      host.postMessage("close");
+      await next("the clone closes");
+      host.terminate();
+    },
+  };
+}
+
+Deno.test("workflow step by type: two processes that create ten names at the same moment agree on one behavior for each", async () => {
+  await withClones(async (f) => {
+    const clones = [f.repoA, f.repoB].map((r) => startClone(r, f.childType));
+    const names = Array.from({ length: 10 }, (_, i) => `${f.childName}-${i}`);
+    try {
+      for (const clone of clones) await clone.open();
+      const [first, second] = await Promise.all(
+        clones.map((clone) => clone.create(names)),
+      );
+      assertEquals(first, second);
+      assertEquals(new Set(first).size, names.length);
+    } finally {
+      for (const clone of clones) await clone.close();
+    }
+  });
+});
+
+Deno.test("workflow step by type: a run that loses the name to a behavior created by name keeps its own, and the next run uses the named one", async () => {
+  await withClones(async (f) => {
+    const a = await open(f.repoA);
+    const b = await open(f.repoB);
+    const name = f.childName;
+    const named = Definition.create({ name, globalArguments: {} });
+    const { saveCreated } = YamlDefinitionRepository.prototype;
+    let raced = false;
+    YamlDefinitionRepository.prototype.saveCreated = async function (
+      type,
+      definition,
+    ) {
+      if (!raced) {
+        raced = true;
+        await runInRootUnitOfWork(
+          a.repoContext,
+          { flush: undefined },
+          () => a.repoContext.definitionRepo.save(type, named),
+        );
+      }
+      return await saveCreated.call(this, type, definition);
+    };
+    let first: string;
+    try {
+      first = await resolveFrom(b, f.repoB, f.childType, name);
+    } finally {
+      YamlDefinitionRepository.prototype.saveCreated = saveCreated;
+    }
+    assert(raced, "the run reached its create");
+    assert(first !== named.id, "the run found the named behavior");
+    await closeV3Datastores();
+    // clone A's checkout has the named behavior's file
+    const again = await open(f.repoA);
+    assertEquals(
+      await resolveFrom(again, f.repoA, f.childType, name),
+      named.id,
+    );
   });
 });
