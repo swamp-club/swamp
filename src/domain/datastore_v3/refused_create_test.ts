@@ -26,6 +26,9 @@ import {
 const HELD =
   "Op 0's key auto-definitions/aws/ec2/job.yaml belongs to another aggregate";
 
+const NAME_TAKEN =
+  "auto-definition.save of auto-definitions/@demo/probe/job.yaml: another behavior already has its name";
+
 Deno.test("refusedCreateKind: a taken name, by code or in what an older swamp kept, and an admin's discard are refused; the rest is stopped (swamp-club#6615)", () => {
   const kind = (reason: string, code?: string) =>
     refusedCreateKind({ state: "rejected", reason, code });
@@ -34,6 +37,7 @@ Deno.test("refusedCreateKind: a taken name, by code or in what an older swamp ke
       nameTaken: kind("another", "name-taken"),
       keyHeld: kind(HELD, "key-owned-elsewhere"),
       keyHeldNoCode: kind(HELD),
+      nameTakenNoCode: kind(NAME_TAKEN),
       discarded: kind(DISCARDED_AT_SERVE_REASON),
       sentenceWithOtherCode: kind(HELD, "content-refused"),
       otherSentence: kind(
@@ -46,6 +50,7 @@ Deno.test("refusedCreateKind: a taken name, by code or in what an older swamp ke
       nameTaken: "refused",
       keyHeld: "refused",
       keyHeldNoCode: "refused",
+      nameTakenNoCode: "refused",
       discarded: "refused",
       sentenceWithOtherCode: "stopped",
       otherSentence: "stopped",

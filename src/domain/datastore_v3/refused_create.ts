@@ -27,8 +27,12 @@ export const DISCARDED_AT_SERVE_REASON = "discarded at serve by an admin";
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
-/** serve's own sentence, from a swamp that kept no code with it */
-const NAME_HELD_REASON = /^Op \d+'s key \S.* belongs to another aggregate$/;
+/**
+ * serve's own sentences, from a swamp that kept no code with them: by the key,
+ * and by the name inside the content
+ */
+const NAME_HELD_REASON =
+  /^(?:Op \d+'s key \S.* belongs to another aggregate|auto-definition\.save of \S.*: another behavior already has its name)$/;
 
 /** a partition that moved on holds the definition, whoever moved it */
 const LANDED_CODES: ReadonlySet<string> = new Set(["seq-gap"]);
