@@ -427,7 +427,9 @@ export async function flushOfflineEntries(
       index++;
       continue;
     }
-    const block = batching && !aloneNext ? blockFrom(entries, index) : [];
+    const block = batching && !aloneNext
+      ? blockFrom(entries, index, creates)
+      : [];
     aloneNext = false;
     if (block.length > 1) {
       const sent = await flushBlock(
@@ -617,6 +619,7 @@ function behindRefused(reason: string | undefined): EntryOutcome {
 function blockFrom(
   entries: readonly OutboxEntry[],
   start: number,
+  creates: UnlandedCreates,
 ): OutboxEntry[] {
   const first = entries[start];
   const block: OutboxEntry[] = [];
@@ -629,7 +632,8 @@ function blockFrom(
     if (
       entry.sentMaybeAt !== undefined ||
       !entry.commit.partition.equals(first.commit.partition) ||
-      entry.lease?.leaseId !== first.lease?.leaseId
+      entry.lease?.leaseId !== first.lease?.leaseId ||
+      creates.behind(entry) !== undefined
     ) {
       break;
     }
@@ -1107,10 +1111,8 @@ async function landingOf(
 }
 
 /**
- * whether the copy holds the commit the entry was queued on and every one since.
- * The base may be a head serve only named in a refusal, and serve withholds a
- * commit though it shows later ones: landing past either would replace work
- * this checkout never saw
+ * landing past a base serve only named in a refusal, or past a commit it
+ * withholds, would replace work this checkout never saw
  */
 async function vouchesFor(
   port: OfflineFlushPort,

@@ -217,7 +217,7 @@ Deno.test({
   },
 });
 
-/** leaves the copy under the name, as a swamp before swamp-club#6580 wrote it */
+/** leaves the copy under the name, as an older swamp wrote it */
 async function saveAsOlderSwamp(
   scratch: Scratch,
   client: Client,

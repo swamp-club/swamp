@@ -2138,8 +2138,8 @@ async function editDefinition(
   fromSeq: number,
   count: number,
   kind: "definition.create" | "definition.edit" = "definition.edit",
+  id: string = crypto.randomUUID(),
 ): Promise<string[]> {
-  const id = crypto.randomUUID();
   const shas: string[] = [];
   for (let i = 0; i < count; i++) {
     const content = new TextEncoder().encode(
@@ -2317,23 +2317,35 @@ Deno.test({
     await withServer(
       bobReads("*"),
       async (server) => {
-        // A control-plane definition bob may not read, then a same-named one
-        // of an ordinary type he may, edited past the budget in front of it.
+        // a control-plane definition bob may not read beside an ordinary one
+        // he may, which is then edited past the budget in front of it
+        const readable = server.modelType.normalized;
+        const id = crypto.randomUUID();
+        await editDefinition(
+          server,
+          "shared",
+          readable,
+          0,
+          1,
+          "definition.create",
+          id,
+        );
         const [hidden] = await editDefinition(
           server,
           "shared",
           "@swamp/grant",
-          0,
+          1,
           1,
           "definition.create",
         );
         await editDefinition(
           server,
           "shared",
-          server.modelType.normalized,
-          1,
+          readable,
+          2,
           4,
-          "definition.create",
+          "definition.edit",
+          id,
         );
         const guessed = await chunkRead(server, hidden);
         const unnamed = await chunkRead(server, "e".repeat(64));

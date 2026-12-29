@@ -90,7 +90,7 @@ class Checkout {
     );
   }
 
-  /** as a swamp before swamp-club#6580 saves it, seeing the id's copy or not */
+  /** as an older swamp saves it, seeing the id's copy or not */
   async evaluateOlder(
     definition: Definition,
     seesId: boolean,

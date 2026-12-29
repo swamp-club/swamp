@@ -304,11 +304,8 @@ export function planOutboxRecovery(
 }
 
 /**
- * what goes with an entry that did not land: its unit's run entries, and when
- * it created a behavior (`createdId`), what is recorded under that id and the
- * run entries that name it. A null id could not be read, so it may be any its
- * unit recorded under. A partition that moved on has the behavior, so its data
- * stays
+ * a null `createdId` could not be read, so it may be any its unit recorded
+ * under; a partition that moved on has the behavior, so its data stays
  */
 export function dropsAfterRefusal(
   dropped: OutboxEntry,

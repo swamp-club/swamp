@@ -218,7 +218,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/datastore_gc.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
-  // swamp-club#6579: status names the config serve does not show the member,
+  // status names the config serve does not show the member,
   // and adoption leaves an unreachable serve to the hold's offline rule.
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_config_adoption.ts",
   "src/cli/repo_context.ts -> src/infrastructure/datastore_v3/serve_upstream_errors.ts",
@@ -305,7 +305,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // checkout-local state read-only and chunk stats, never commits.db.
   "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
   "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
-  // swamp-club#6580: and the names two behaviors hold, read-only.
+  // and the names two behaviors hold, read-only.
   "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/definition_name_inspection.ts",
   "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/definition_name_inspection.ts",
   "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
@@ -1350,7 +1350,7 @@ const PINNED_V3_DATASTORE_FOR_CALLERS: readonly string[] = [
   // Called with a repository context open, which made the copy current.
   "src/cli/last_evaluated_trust.ts",
   "src/serve/handlers/admin_handlers.ts",
-  // swamp-club#6580: after doctor opened a repository context, or serve
+  // after doctor opened a repository context, or serve
   // caught its read model up.
   "src/infrastructure/datastore_v3/definition_name_inspection.ts",
   // Under the seed's writer hold, which ensureV3CopyCurrent made current.

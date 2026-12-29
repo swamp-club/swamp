@@ -1543,6 +1543,39 @@ Deno.test("flushOfflineEntries: a run that created a behavior and wrote no data 
   assertEquals(waits.sends, []);
 });
 
+Deno.test("flushOfflineEntries: a batch of one run's records ends before the first whose create did not land (swamp-club#6580)", async () => {
+  const create = await createEntry(1, "create", crypto.randomUUID());
+  const record = async (sequence: number, txnId: string, unitId: string) => ({
+    ...await offlineEntry(sequence, txnId, 1),
+    unitId,
+    commit: Commit.create({
+      seq: sequence - 1,
+      partition: runPartition(),
+      namespace: "",
+      txnId,
+      writer: WRITER,
+      at: "2026-10-30T10:00:00.000Z",
+      ops: [await runPut("succeeded")],
+    }),
+  });
+  const port = batching(new FakePort());
+  // the fake's history is of a behavior's partition
+  port.land = () => {};
+  port.answers = [
+    new ServeCommitRefusedError("bad", "content-refused", 0, "name is taken"),
+  ];
+  const report = await flush(port, [
+    create,
+    await record(2, "earlier", "another-unit"),
+    await record(3, "names-it", create.unitId),
+  ]);
+  assertEquals(port.sends.map((sent) => sent.split(" ")[0]), [
+    "create",
+    "earlier",
+  ]);
+  assertEquals(report.rejected, 2);
+});
+
 function behaviorId(): string {
   const { identity } = modelPartition();
   if (identity.kind !== "model") throw new Error("not a model partition");
