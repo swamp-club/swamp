@@ -31,6 +31,7 @@ import {
 import type { ModelDefinition } from "../../domain/models/model.ts";
 import { VaultSecretBag } from "../../domain/vaults/vault_secret_bag.ts";
 import { Definition } from "../../domain/definitions/definition.ts";
+import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { RunSensitiveValues } from "../../domain/secrets/mod.ts";
 import { deferredExpressionReference } from "../../domain/expressions/deferred_expression.ts";
@@ -1916,6 +1917,62 @@ Deno.test("resolveOrCreateDefinition: with lockDir race loser removes global arg
     assertEquals(saved[0].globalArguments, { message: "b" });
   });
 });
+
+for (const locked of [true, false]) {
+  Deno.test(`resolveOrCreateDefinition: ${locked ? "with" : "without"} lockDir a run whose create is refused drops the stored global arg it leaves out, and keeps one the method hides`, async () => {
+    await withTempDir(async (lockDir) => {
+      const modelDef = createTestModelDef(
+        z.object({
+          region: z.string(),
+          force: z.boolean().optional(),
+          host: z.string().optional(),
+        }),
+        { connect: z.object({ host: z.string() }) },
+      );
+      const type = ModelType.create("test/model");
+      const winner = Definition.create({
+        name: "shared",
+        type: "test/model",
+        typeVersion: "2026.01.01.1",
+        globalArguments: { region: "us", force: true, host: "a" },
+      });
+      let refused = false;
+      const saved: unknown[] = [];
+      const result = await resolveOrCreateDefinition(
+        {
+          lookupDefinition: () =>
+            Promise.resolve(refused ? { definition: winner, type } : null),
+          getModelDef: () => modelDef,
+          saveDefinition: (_type, definition, creates) => {
+            if (creates) {
+              refused = true;
+              return Promise.reject(new DefinitionNameTakenError("shared"));
+            }
+            saved.push({ ...definition.globalArguments });
+            return Promise.resolve();
+          },
+          getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+          isAutoDefinition: () => Promise.resolve(true),
+        },
+        "test/model",
+        "shared",
+        "connect",
+        { region: "us", host: "b" },
+        type,
+        modelDef,
+        undefined,
+        locked ? lockDir : undefined,
+      );
+      assert(result.ok);
+      assertEquals(result.definition.id, winner.id);
+      assertEquals(result.definition.globalArguments, {
+        region: "us",
+        host: "a",
+      });
+      assertEquals(saved, [{ region: "us", host: "a" }]);
+    });
+  });
+}
 
 Deno.test("resolveOrCreateDefinition: with lockDir race loser removes a global arg it leaves out though the one it gives matches", async () => {
   await withTempDir(async (lockDir) => {

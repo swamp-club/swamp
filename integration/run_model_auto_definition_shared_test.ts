@@ -549,6 +549,78 @@ Deno.test("workflow step by type: two processes that create ten names at the sam
   });
 });
 
+Deno.test("workflow step by type: a run that loses the name at its commit uses the winner's behavior without the global argument it leaves out", async () => {
+  await withClones(async (f) => {
+    const type = ModelType.create(`${f.childType.normalized}-args`);
+    modelRegistry.register({
+      type,
+      version: "2026.01.01.1",
+      globalArguments: z.object({
+        region: z.string(),
+        force: z.boolean().optional(),
+      }),
+      methods: {
+        ping: {
+          description: "does nothing",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
+      },
+    });
+    const a = await open(f.repoA);
+    const b = await open(f.repoB);
+    const resolve = createDirectTypeResolver(f.repoB, b.repoContext);
+    const winner = Definition.create({
+      name: f.childName,
+      globalArguments: { region: "us", force: true },
+    });
+    const { saveCreated } = YamlDefinitionRepository.prototype;
+    let raced = false;
+    YamlDefinitionRepository.prototype.saveCreated = async function (
+      ...args
+    ) {
+      if (!raced) {
+        raced = true;
+        await create(a, type, winner);
+      }
+      return await saveCreated.apply(this, args);
+    };
+    try {
+      await runInRootUnitOfWork(
+        b.repoContext,
+        { flush: undefined },
+        async () => {
+          const { definition } = await resolve(
+            type.normalized,
+            f.childName,
+            "ping",
+            {},
+            { region: "us" },
+            new Set(),
+          );
+          assertEquals(definition.id, winner.id);
+          assertEquals(definition.globalArguments, { region: "us" });
+        },
+      );
+    } finally {
+      YamlDefinitionRepository.prototype.saveCreated = saveCreated;
+      modelRegistry.invalidateType(type);
+    }
+    assert(raced, "the run reached its create");
+    await closeV3Datastores();
+    const stored = (await (await open(f.repoA)).repoContext.definitionRepo
+      .findAllIncludingAutoGlobal())
+      .filter((entry) => entry.definition.name === f.childName);
+    assertEquals(
+      stored.map(({ definition }) => [
+        definition.id,
+        definition.globalArguments,
+      ]),
+      [[winner.id, { region: "us" }]],
+    );
+  });
+});
+
 Deno.test("workflow step by type: a run that loses the name to a behavior created by name keeps its own, and the next run uses the named one", async () => {
   await withClones(async (f) => {
     const a = await open(f.repoA);
