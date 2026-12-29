@@ -34,6 +34,7 @@ import {
 } from "./process_executor.ts";
 import { setProcessGroupIsolation } from "./process_group_policy.ts";
 import { isProcessAlive } from "./process_kill.ts";
+import { hasChildExited } from "../runtime/process.ts";
 import { processStateOf } from "../runtime/process_ancestry.ts";
 import type { ProcessJob } from "./windows_job.ts";
 import { SecretRedactor } from "../../domain/secrets/mod.ts";
@@ -698,6 +699,28 @@ function blockUntilUnheardExit(pid: number): void {
     Atomics.wait(cell, 0, 0, 1);
   }
 }
+
+Deno.test("hasChildExited: sees an exit before it is reaped, and the exit code still arrives", async () => {
+  const child = new Deno.Command(Deno.execPath(), {
+    args: ["eval", "Deno.stdin.readSync(new Uint8Array(1)); Deno.exit(7)"],
+    stdin: "piped",
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  assertEquals(hasChildExited(child.pid), false);
+  await child.stdin.close();
+
+  // Blocking the thread keeps Deno from reaping the child before it is seen.
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 30_000;
+  while (!hasChildExited(child.pid) && Date.now() < deadline) {
+    Atomics.wait(cell, 0, 0, 5);
+  }
+  assertEquals(hasChildExited(child.pid), true);
+
+  assertEquals((await child.status).code, 7);
+  assertEquals(hasChildExited(child.pid), true);
+});
 
 function grandchildScript(pidFile: string, prefix = ""): string[] {
   return ["-c", `${prefix}sleep 30 & echo $! > '${pidFile}'; wait`];

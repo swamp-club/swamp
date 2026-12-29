@@ -5626,8 +5626,8 @@ signalled depends on whether swamp has a controlling terminal
   Prompts that need it (a `sudo` password, an ssh host key) fail instead of
   waiting; use `sudo -S` or askpass, ssh `BatchMode`, or credential helpers.
   Any group whose command is still running, or is being terminated, when
-  swamp calls `Deno.exit` gets SIGKILL, and an
-  offline cancel sends SIGKILL to the groups of the process it stops. The
+  swamp calls `Deno.exit` gets SIGKILL, and an offline cancel sends SIGKILL
+  to the groups of the process it stops. The
   groups are outside swamp's own process group, so a supervisor that
   SIGKILLs swamp or its group directly (`timeout -s KILL`, `kill -9 -- -pgid`)
   leaves them running; stop swamp with SIGTERM or SIGINT so it terminates
