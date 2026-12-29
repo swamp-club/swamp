@@ -254,7 +254,8 @@ export const REQUEST_CATALOG: RequestCatalog = {
     access: "read",
     tool: "behavior_type_search",
     description: "List the behavior types this server knows, by name.",
-    args: { query: "Text to match in the type's name." },
+    // serve answers every type whatever the query
+    leaveOut: ["query"],
   },
   "model.type.describe": {
     access: "read",
@@ -267,7 +268,7 @@ export const REQUEST_CATALOG: RequestCatalog = {
     access: "read",
     tool: "run_search",
     description:
-      "Find runs of workflows and behaviors together, newest first. The best tool for what ran, what failed and when. If the reply has behaviorRuns, some behavior runs are missing from it: ask again.",
+      "Find workflow runs, and runs of behaviors started on their own, newest first. The best tool for what ran or failed across the repo. It leaves out behavior runs made by a workflow's step or by another behavior's method, such as an agent's: use behavior_run_search for when a behavior last ran. If the reply has behaviorRuns, some behavior runs are missing from it: ask again.",
     args: {
       kinds: 'Only "workflow" or only "behavior" runs. Both if left out.',
       query: "Text to match in the workflow's or behavior's name.",
@@ -285,14 +286,16 @@ export const REQUEST_CATALOG: RequestCatalog = {
   "model.output.search": {
     access: "read",
     tool: "behavior_run_search",
-    description: "Find finished runs of behaviors' methods, newest first.",
+    description:
+      "Find finished runs of behaviors' methods, newest first, whatever started them: on their own, by a workflow's step or by another behavior's method (triggeredBy says which). The best tool for when a behavior last ran.",
     args: {
-      query: "Text to match.",
-      model: "Only runs of this behavior, by name.",
+      model: "Only runs of this behavior, by name or id.",
       since: SINCE,
       until: UNTIL,
       limit: LIMIT,
     },
+    // serve answers every run whatever the query
+    leaveOut: ["query"],
     defaults: { limit: DEFAULT_RESULTS },
   },
   "model.output.get": {
@@ -357,7 +360,7 @@ export const REQUEST_CATALOG: RequestCatalog = {
     access: "read",
     tool: "workflow_run_search",
     description:
-      "Find workflow runs by their inputs, tags or trigger, newest first. run_search covers behaviors too.",
+      "Find workflow runs by their inputs, tags or trigger, newest first. run_search also lists runs of behaviors started on their own.",
     args: {
       query: "Text to match.",
       since: SINCE,
@@ -439,7 +442,8 @@ export const REQUEST_CATALOG: RequestCatalog = {
     access: "read",
     tool: "report_type_search",
     description: "List the kinds of report this server can produce.",
-    args: { query: "Text to match." },
+    // serve answers every kind whatever the query
+    leaveOut: ["query"],
   },
   "report.describe": {
     access: "read",
