@@ -42,6 +42,7 @@ import {
   handleFileRead,
 } from "./handlers/repo_file_handlers.ts";
 import { principalToString } from "../domain/access/principal.ts";
+import type { ActiveRun } from "./active_run_registry.ts";
 import {
   type ControlRecording,
   recordControl,
@@ -5771,6 +5772,15 @@ async function answerParkedAttach(
   return true;
 }
 
+function isRunOf(
+  run: ActiveRun,
+  principal: Principal | null,
+): boolean {
+  if (principal === null) return false;
+  const caller = principalToString(principal);
+  return run.principalId === caller || run.startedBy === caller;
+}
+
 async function handleRunAttach(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -5876,6 +5886,19 @@ async function handleRunAttach(
       ctx,
       "run_attach_failed",
     )
+  ) return;
+  // a workflow run is readable as its logs are once it ends; a method run's
+  // events also carry what it returned to its caller alone
+  if (
+    !isRunOf(run, principal) &&
+    !authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      run.kind === "method-run" ? "admin" : "read",
+      resolution.resource,
+      ctx,
+    ).allowed
   ) return;
 
   send(socket, {

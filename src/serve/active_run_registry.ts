@@ -72,6 +72,11 @@ export interface ActiveRun {
   readonly completion: Promise<void>;
   readonly principalId: string | null;
   /**
+   * who started the run, when that is not who drives it now: a resume is
+   * registered under its resumer, or under nobody when serve continues it
+   */
+  readonly startedBy?: string;
+  /**
    * subscribers take it when they attach, so it outlives deregister for the
    * ones still draining the buffer
    */

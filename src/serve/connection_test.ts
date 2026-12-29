@@ -3485,7 +3485,7 @@ Deno.test("handleRunAttach: a nested child run's id reattaches to the run that s
     controller: new AbortController(),
     startedAt: new Date(),
     completion: Promise.resolve(),
-    principalId: null,
+    principalId: "user:adam",
   });
   registry.addNestedRun("run-parent", "run-child");
   buffer.push({ kind: "started", runId: "run-parent" });

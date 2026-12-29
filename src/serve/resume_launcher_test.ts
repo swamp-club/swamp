@@ -110,9 +110,12 @@ function makeWorkflow(
   });
 }
 
-function makeApprovedRun(workflow: Workflow): WorkflowRun {
-  const run = WorkflowRun.create(workflow);
-  run.start();
+function makeApprovedRun(
+  workflow: Workflow,
+  instanceId?: string,
+): WorkflowRun {
+  const run = WorkflowRun.create(workflow, {}, "user:starter");
+  run.start(undefined, instanceId);
   const job = run.getJob("main")!;
   job.start();
   const gate = job.getStep("gate")!;
@@ -275,6 +278,29 @@ Deno.test("startDetachedResume: registers the resume and unwinds the registratio
   assertEquals(terminals[0].kind, "error");
   assertEquals(registry.get(run.id), undefined);
   assertEquals(result.completedRun.run, undefined);
+});
+
+Deno.test("startDetachedResume: keeps who started the run only when serve recorded it", async () => {
+  for (
+    const [instanceId, startedBy] of [
+      ["serve-1", "user:starter"],
+      [undefined, undefined],
+    ] as const
+  ) {
+    const workflow = makeWorkflow();
+    const run = makeApprovedRun(workflow, instanceId);
+    const { ctx, registry } = makeHarness(workflow, run);
+    const ended = Promise.withResolvers<void>();
+    const result = await startDetachedResume(ctx, registry, {
+      workflowIdOrName: "gated",
+      runId: run.id,
+      principalId: null,
+      onTerminal: () => ended.resolve(),
+    });
+    assertEquals(result.ok, true);
+    assertEquals(registry.registered[0].startedBy, startedBy);
+    await ended.promise;
+  }
 });
 
 Deno.test("startDetachedResume: refuses a manual resume of a run waiting at its gate, naming the gate, without registering it", async () => {

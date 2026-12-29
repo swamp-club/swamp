@@ -409,6 +409,10 @@ export async function startDetachedResume(
       startedAt,
       completion,
       principalId: request.principalId,
+      // a run started outside serve names a starter serve never checked
+      startedBy: isServeDrivenRun(resolvedRun)
+        ? resolvedRun.initiatedBy
+        : undefined,
       completedRun,
     });
   } catch (err) {

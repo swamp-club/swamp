@@ -102,7 +102,8 @@ stream error lands in `run.error`, so don't `await` them before updating the UI.
 `succeeded`, `failed`, `skipped`, `cancelled`), `jobs[jobId]`,
 `steps["job/step"]` with `output: string[]` and `error`, `log[]`
 (`{ at, kind, text, tone }`), `error`. Needs the workflow under `run:` to start,
-`runs:read` to attach.
+`runs:read` to attach. To attach to a run someone else started, the viewer also
+needs `read` on the workflow.
 
 ```ts
 useMethodRun(); // { state, running, run(payload) } — platform "1.1"

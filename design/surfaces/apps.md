@@ -350,9 +350,10 @@ unchanged.
 
 `run.attach` follows a run's live events, which history reads already expose
 once the run ends. Serve still requires the viewer's own `run` grant on the
-workflow, and the broker never passes on a `cancel` naming a run, so following a
-run can never stop it. `run.attached` carries a payload but opens the stream, so
-neither the broker nor the client treats it as the end of the request.
+workflow, and `read` on it for a run the viewer neither started nor resumed. The
+broker never passes on a `cancel` naming a run, so following a run can never
+stop it. `run.attached` carries a payload but opens the stream, so neither the
+broker nor the client treats it as the end of the request.
 
 Apps can reach external sites, so an app can send anything it may read to any
 server. Capabilities decide what an app can read, not where that data goes. The
