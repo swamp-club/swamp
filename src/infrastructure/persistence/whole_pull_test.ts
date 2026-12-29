@@ -78,7 +78,7 @@ Deno.test("pullWholeDatastore: a cache still lazy after the pull is an error", a
         signal,
       ),
     UserError,
-    "lacks content",
+    "missing content",
   );
 });
 

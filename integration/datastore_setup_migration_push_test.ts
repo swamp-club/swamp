@@ -131,28 +131,34 @@ function setupEvents(
   typeName: string,
   extra: SetupExtra = {},
 ): Promise<DatastoreSetupEvent[]> {
+  return collect(setupStream(repoDir, typeName, extra));
+}
+
+function setupStream(
+  repoDir: string,
+  typeName: string,
+  extra: SetupExtra,
+): AsyncIterable<DatastoreSetupEvent> {
   const { logger, deps, ...rest } = extra;
-  return collect<DatastoreSetupEvent>(
-    datastoreSetupExtension(
-      createLibSwampContext(logger ? { logger } : undefined),
-      {
-        ...createDatastoreSetupDeps(
-          repoDir,
-          () => Promise.resolve(undefined),
-          (_repoDir, value) => Promise.resolve(value),
-        ),
-        ...deps,
-      },
-      {
-        type: typeName,
-        config: { bucket: "test-bucket" },
+  return datastoreSetupExtension(
+    createLibSwampContext(logger ? { logger } : undefined),
+    {
+      ...createDatastoreSetupDeps(
         repoDir,
-        repoId: "repo-4100",
-        skipMigration: false,
-        namespace: NS,
-        ...rest,
-      },
-    ),
+        () => Promise.resolve(undefined),
+        (_repoDir, value) => Promise.resolve(value),
+      ),
+      ...deps,
+    },
+    {
+      type: typeName,
+      config: { bucket: "test-bucket" },
+      repoDir,
+      repoId: "repo-4100",
+      skipMigration: false,
+      namespace: NS,
+      ...rest,
+    },
   );
 }
 
@@ -1230,44 +1236,55 @@ Deno.test("datastoreSetupExtension: setup again onto the current bucket moves no
   });
 });
 
-Deno.test("datastoreSetupExtension: a local config file that loses to the target's stays readable where the warning says", async () => {
-  await withRepoOnBucket(async (m) => {
-    // at the root, since the fake's subdirs filter ignores namespaces
-    const key = "config/models/m.yaml";
-    await writeFile(join(m.cache, NS, key), "mine");
-    const other = join(m.dir, "other-cache");
-    await writeFile(join(other, key), "theirs");
-    await m.second.connect(other, { instance: "other" })
-      .pushChanged();
+for (const slowPush of [false, true]) {
+  const push = slowPush ? "times out" : "succeeds";
+  Deno.test(`datastoreSetupExtension: when the push ${push}, a local config file that loses to the target's stays readable where the warning says, and the move is complete by then`, async () => {
+    await withRepoOnBucket(async (m) => {
+      // at the root, since the fake's subdirs filter ignores namespaces
+      const key = "config/models/m.yaml";
+      await writeFile(join(m.cache, NS, key), "mine");
+      const other = join(m.dir, "other-cache");
+      await writeFile(join(other, key), "theirs");
+      await m.second.connect(other, { instance: "other" }).pushChanged();
+      if (slowPush) {
+        m.second.failNext("push", new SyncTimeoutError("t", "push", 1_000));
+      }
 
-    const events = await setupEvents(m.repoDir, m.secondType, {
-      outgoingCachePath: m.cache,
-      namespace: undefined,
-      deps: {
-        inspectManagedConfigTier: () =>
-          Promise.resolve({
-            managed: true,
-            tierPath: join(m.cache, NS, "config"),
-            populated: true,
-          }),
-      },
+      let localConfigPath: string | undefined;
+      const stream = setupStream(m.repoDir, m.secondType, {
+        outgoingCachePath: m.cache,
+        namespace: undefined,
+        deps: {
+          inspectManagedConfigTier: () =>
+            Promise.resolve({
+              managed: true,
+              tierPath: join(m.cache, NS, "config"),
+              populated: true,
+            }),
+        },
+      });
+      for await (const event of stream) {
+        if (
+          event.kind === "warning" &&
+          event.data.code === "remote_config_tier_kept"
+        ) {
+          localConfigPath = event.data.localConfigPath;
+          break;
+        }
+      }
+      assert(localConfigPath !== undefined);
+      assertEquals(
+        await Deno.readTextFile(join(localConfigPath, "models", "m.yaml")),
+        "mine",
+      );
+      assert((await markerOf(m.repoDir)).includes(m.secondType));
+      await assertCacheHolds(
+        m.cache,
+        ALL_KEYS.map((k) => k.slice(NS.length + 1)),
+      );
     });
-    const kept = events.find((e) =>
-      e.kind === "warning" && e.data.code === "remote_config_tier_kept"
-    );
-    assert(
-      kept?.kind === "warning" && kept.data.code === "remote_config_tier_kept",
-      JSON.stringify(events),
-    );
-    assertEquals(
-      await Deno.readTextFile(
-        join(kept.data.localConfigPath, "models", "m.yaml"),
-      ),
-      "mine",
-    );
-    assertEquals(await Deno.readTextFile(join(m.cache, key)), "theirs");
   });
-});
+}
 
 Deno.test("datastoreSetupFilesystem: from a bucket, a namespace's records and content the cache lacks arrive, or setup refuses", async () => {
   await withRepoOnBucket(async (m) => {

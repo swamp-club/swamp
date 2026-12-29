@@ -93,8 +93,9 @@ Setup moves the existing data, or changes nothing if it cannot read it. Add
 Before leaving a bucket, stop other swamp commands that use it. Setup downloads
 the whole bucket first, needs disk space for a second copy of the local cache,
 and leaves the old bucket's contents in place. If it refuses with
-`datastore_records_not_carried`, fix access to the old bucket, or raise
-`SWAMP_DATASTORE_SYNC_TIMEOUT_MS` if the download timed out, then retry.
+`datastore_records_not_carried`, fix access to the old bucket, then retry. If
+the download timed out, pass `--timeout <seconds>` to `setup extension`, or
+raise `SWAMP_DATASTORE_SYNC_TIMEOUT_MS` for `setup filesystem`.
 `swamp repo init --force` does not change the datastore.
 
 ## Vault Migration Failures

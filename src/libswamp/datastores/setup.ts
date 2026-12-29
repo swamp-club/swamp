@@ -504,6 +504,7 @@ export async function* datastoreSetupFilesystem(
           return;
         }
         if (input.outgoingCachePath !== undefined && !input.skipMigration) {
+          yield { kind: "hydrating" };
           const hydrated = await hydrateOutgoingBucket(
             deps,
             input,
@@ -1602,6 +1603,7 @@ export async function* datastoreSetupExtension(
                 yield previousCacheKept(staging.cache.strandedPath);
               }
             }
+            yield { kind: "hydrating" };
             const hydrated = await hydrateOutgoingBucket(
               deps,
               input,
@@ -2082,29 +2084,6 @@ export async function* datastoreSetupExtension(
           }
         }
 
-        if (errors.length === 0 && keptConfigPaths.length > 0) {
-          const localConfigPath = staging.cache && outgoingRoot !== undefined
-            ? join(
-              staging.cache.outgoingPath,
-              relative(input.outgoingCachePath!, outgoingRoot),
-              "config",
-            )
-            : join(sourceDir, "config");
-          yield {
-            kind: "warning",
-            data: {
-              code: "remote_config_tier_kept",
-              message:
-                `This datastore already has a config tier, so setup kept it ` +
-                `and did not upload these local config files, which differ ` +
-                `from it: ${keptConfigPaths.join(", ")}. The local copies ` +
-                `are still in ${localConfigPath} for you to reconcile.`,
-              keptPaths: keptConfigPaths,
-              localConfigPath,
-            },
-          };
-        }
-
         // persist when data movement succeeded or only timeouts occurred: a
         // timeout means the datastore is configured but the transfer was slow;
         // hard failures still block. Setup owns the namespace key
@@ -2141,6 +2120,31 @@ export async function* datastoreSetupExtension(
               controlTarget,
             );
           }
+        }
+
+        // after .swamp.yaml is written: a consumer that stops at this event must
+        // not leave the swapped cache on the old datastore
+        if ((errors.length === 0 || swap) && keptConfigPaths.length > 0) {
+          const localConfigPath = staging.cache && outgoingRoot !== undefined
+            ? join(
+              staging.cache.outgoingPath,
+              relative(input.outgoingCachePath!, outgoingRoot),
+              "config",
+            )
+            : join(sourceDir, "config");
+          yield {
+            kind: "warning",
+            data: {
+              code: "remote_config_tier_kept",
+              message:
+                `This datastore already has a config tier, so setup kept it ` +
+                `and did not upload these local config files, which differ ` +
+                `from it: ${keptConfigPaths.join(", ")}. The local copies ` +
+                `are still in ${localConfigPath} for you to reconcile.`,
+              keptPaths: keptConfigPaths,
+              localConfigPath,
+            },
+          };
         }
 
         // Only after a complete transfer: a timeout-only commit may leave the

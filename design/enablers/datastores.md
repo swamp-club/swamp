@@ -13861,7 +13861,9 @@ for a second copy of the cache. Then setup:
 
 The caches swap first because a push that timed out leaves the new bucket
 incomplete. A crash between steps 1 and 2 leaves the repository on the old bucket
-with a cache that holds all its records. The next setup drops a leftover
+with a cache that holds all its records. That cache's bookkeeping belongs to the
+new bucket, so a pull from the old one can remove only records that came from the
+new one, which still has them. The next setup drops a leftover
 `.incoming`, restores an `.outgoing` with no cache beside it, and otherwise
 renames it and reports it in a `previous_cache_kept` warning.
 

@@ -4641,8 +4641,13 @@ Deno.test("datastoreSetupExtension: --format 3 checks the host, the bucket and t
       }),
     ),
   );
-  assertEquals(events.map((e) => e.kind), ["validating", "completed"]);
-  const completed = events[1] as Extract<
+  // the pull is of the current bucket, to learn whether it holds records
+  assertEquals(events.map((e) => e.kind), [
+    "validating",
+    "hydrating",
+    "completed",
+  ]);
+  const completed = events[2] as Extract<
     DatastoreSetupEvent,
     { kind: "completed" }
   >;

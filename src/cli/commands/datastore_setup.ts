@@ -146,7 +146,7 @@ async function resolveOutgoingCachePath(
   }
 }
 
-function outgoingBucket(
+export function outgoingBucket(
   current: DatastoreConfig,
 ): { outgoingCachePath?: string; outgoingNamespace?: string } {
   return isCustomDatastoreConfig(current) && current.cachePath

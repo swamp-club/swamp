@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
-import { parseSetupFormat } from "./datastore_setup.ts";
+import { outgoingBucket, parseSetupFormat } from "./datastore_setup.ts";
 import { UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 
@@ -83,6 +83,25 @@ Deno.test("parseSetupFormat: an explicit --format is kept for every datastore ty
     assertEquals(parseSetupFormat(undefined, type), undefined, type);
   }
   assertThrows(() => parseSetupFormat(4, "filesystem"), UserError);
+});
+
+Deno.test("outgoingBucket: only an extension datastore has a cache and a namespace to move from", () => {
+  const bucket = {
+    type: "@swamp/s3-datastore",
+    config: { bucket: "b" },
+    datastorePath: "/remote",
+    cachePath: "/cache/r",
+    namespace: "infra",
+  };
+  assertEquals(outgoingBucket(bucket), {
+    outgoingCachePath: "/cache/r",
+    outgoingNamespace: "infra",
+  });
+  assertEquals(outgoingBucket({ ...bucket, cachePath: undefined }), {});
+  assertEquals(
+    outgoingBucket({ type: "filesystem", path: "/repo/.swamp" }),
+    {},
+  );
 });
 
 Deno.test("datastore setup extension: --format 3 through --server refuses before contacting the server, pointing at migrate-v3 where the repository is (swamp-club#5707)", async () => {

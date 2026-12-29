@@ -39,7 +39,7 @@ export async function pullWholeDatastore(
   const pulled = await service.pullChanged({ namespace, signal });
   if (await lazy()) {
     throw new UserError(
-      "its cache still lacks content that is only on the remote",
+      "the local cache is still missing content stored only on the remote",
     );
   }
   return typeof pulled === "number" ? pulled : 0;
