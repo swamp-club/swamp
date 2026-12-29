@@ -282,8 +282,10 @@ has the reasons, and a stage that holds a workspace.
 - Keep these steps in one job, since they read each other's outputs, and call no
   workflow of your own from a stage but `@swamp/factory/verify`: after a restart
   swamp can go on with a called workflow while another run has the stage.
-- In a `forEach` step a guard that calls a method hides the item from the task.
-  Put a plain step that runs `keep` before the loop.
+- On swamp before 20261228.195002.0, which the kit still accepts (it needs
+  20261224.003533.0 or later), a guard that calls a method hides the item from a
+  `forEach` step's task. There, put a plain step that runs `keep` before the
+  loop. From that release on, guard the loop's step like any other.
 - A stage that is cancelled goes to a person too.
 - A run can be killed after its work and before the item moves, so do work that
   can be repeated.
