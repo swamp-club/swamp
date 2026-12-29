@@ -38,20 +38,21 @@ export interface WorkspaceEntry {
 }
 
 export class WorkspaceRegistry {
-  private constructor(
-    private entries: WorkspaceEntry[],
-    private agent: string | undefined,
-  ) {}
+  // both hold every entry, in list order; replacing a key keeps its place
+  private readonly byName = new Map<string, WorkspaceEntry>();
+  private readonly byPath = new Map<string, WorkspaceEntry>();
+
+  private constructor(private agent: string | undefined) {}
 
   static empty(): WorkspaceRegistry {
-    return new WorkspaceRegistry([], undefined);
+    return new WorkspaceRegistry(undefined);
   }
 
   static fromEntries(
     entries: readonly WorkspaceEntry[],
     lastAgent?: string,
   ): WorkspaceRegistry {
-    const registry = new WorkspaceRegistry([], lastAgent);
+    const registry = new WorkspaceRegistry(lastAgent);
     for (const entry of entries) registry.register(entry);
     return registry;
   }
@@ -67,11 +68,16 @@ export class WorkspaceRegistry {
   }
 
   list(): WorkspaceEntry[] {
-    return [...this.entries];
+    return [...this.byName.values()];
   }
 
   get(name: string): WorkspaceEntry | undefined {
-    return this.entries.find((e) => e.name === name);
+    return this.byName.get(name);
+  }
+
+  /** by the path as it is stored; links are not resolved */
+  getByPath(path: string): WorkspaceEntry | undefined {
+    return this.byPath.get(path);
   }
 
   register(entry: WorkspaceEntry): boolean {
@@ -85,7 +91,7 @@ export class WorkspaceRegistry {
         [byName.path],
       );
     }
-    const byPath = this.entries.find((e) => e.path === entry.path);
+    const byPath = this.getByPath(entry.path);
     if (byPath) {
       throw markErrorPaths(
         new UserError(
@@ -94,27 +100,32 @@ export class WorkspaceRegistry {
         [entry.path],
       );
     }
-    this.entries = [...this.entries, entry];
+    this.store(entry);
     return true;
   }
 
   isTrusted(path: string): boolean {
-    return this.entries.some((e) => e.path === path && e.trustedAt);
+    return Boolean(this.getByPath(path)?.trustedAt);
   }
 
   markTrusted(path: string, at: string): boolean {
-    const entry = this.entries.find((e) => e.path === path);
+    const entry = this.getByPath(path);
     if (!entry || entry.trustedAt) return false;
-    this.entries = this.entries.map((e) =>
-      e === entry ? { ...e, trustedAt: at } : e
-    );
+    this.store({ ...entry, trustedAt: at });
     return true;
   }
 
   remove(name: string): boolean {
-    const before = this.entries.length;
-    this.entries = this.entries.filter((e) => e.name !== name);
-    return this.entries.length !== before;
+    const entry = this.byName.get(name);
+    if (!entry) return false;
+    this.byName.delete(name);
+    this.byPath.delete(entry.path);
+    return true;
+  }
+
+  private store(entry: WorkspaceEntry): void {
+    this.byName.set(entry.name, entry);
+    this.byPath.set(entry.path, entry);
   }
 }
 

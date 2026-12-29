@@ -77,6 +77,14 @@ workspace, because an imported repo can carry any files it likes. The file is
 schema-versioned, written atomically with mode 0600 under
 `workspaces.json.lock`, and never rewritten when it can't be read.
 
+A behavior or workflow search in one repo names the workspace it runs in
+(`findCurrentWorkspace`). It compares the repo's real path with the stored
+paths first and looks no other folder up on disk when one is equal. Only when
+none is does it resolve the listed folders, 32 at a time, to find an entry
+stored as a link; the first such entry in the list wins. No search removes an
+entry. One whose folder is missing is kept, because its drive may not be
+mounted and the entry holds the user's trust.
+
 Before the registry existed, `swamp start` only created folders under the data
 dir. The first read of a registry that doesn't exist yet adopts every repo
 found there. A read-only command reports what it would adopt and writes
