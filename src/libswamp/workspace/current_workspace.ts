@@ -24,19 +24,27 @@ import type { WorkspaceRegistryRepository } from "../../domain/workspace/workspa
 import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
 import { realPathOrSelf } from "./workspace_store.ts";
 
+const FOLDER_LOOKUPS_AT_ONCE = 32;
+
 /** the registry entry for `repoDir`, or undefined when it is not registered */
 export async function findCurrentWorkspace(
   registry: Pick<WorkspaceRegistryRepository, "load">,
   repoDir: string,
+  realPath: (path: string) => Promise<string> = realPathOrSelf,
 ): Promise<BehaviorWorkspace | undefined> {
   const loaded = await registry.load();
   if (!loaded) return undefined;
   // Imports are registered by their real path (/tmp vs /private/tmp).
-  const real = await realPathOrSelf(resolve(repoDir));
-  for (const entry of loaded.list()) {
-    if (entry.path === real || await realPathOrSelf(entry.path) === real) {
-      return { name: entry.name, folder: real };
-    }
+  const real = await realPath(resolve(repoDir));
+  const exact = loaded.getByPath(real);
+  if (exact) return { name: exact.name, folder: real };
+  const entries = loaded.list();
+  // no stored path matches, so only an entry stored as a link still can
+  for (let i = 0; i < entries.length; i += FOLDER_LOOKUPS_AT_ONCE) {
+    const batch = entries.slice(i, i + FOLDER_LOOKUPS_AT_ONCE);
+    const folders = await Promise.all(batch.map((e) => realPath(e.path)));
+    const found = batch.find((_, at) => folders[at] === real);
+    if (found) return { name: found.name, folder: real };
   }
   return undefined;
 }

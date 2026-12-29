@@ -18,7 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import fc from "fast-check";
+import { equal } from "@std/assert";
 import {
+  type WorkspaceEntry,
   type WorkspaceOrigin,
   WorkspaceRegistry,
 } from "./workspace_registry.ts";
@@ -97,6 +99,89 @@ Deno.test("WorkspaceRegistry: names and paths stay unique, removed names are gon
           ) {
             return false;
           }
+        }
+      }
+      return true;
+    }),
+  );
+});
+
+/** the registry's rules over a plain list, looked through on each command */
+function applyToList(
+  list: WorkspaceEntry[],
+  command: Command,
+): { list: WorkspaceEntry[]; result: boolean | "refused" } {
+  if (command.kind === "remove") {
+    const left = list.filter((e) => e.name !== command.name);
+    return { list: left, result: left.length !== list.length };
+  }
+  if (command.kind === "trust") {
+    const at = list.findIndex((e) => e.path === command.path && !e.trustedAt);
+    if (at < 0) return { list, result: false };
+    return {
+      list: list.with(at, { ...list[at], trustedAt: TRUSTED_AT }),
+      result: true,
+    };
+  }
+  if (list.some((e) => e.name === command.name && e.path === command.path)) {
+    return { list, result: false };
+  }
+  if (list.some((e) => e.name === command.name || e.path === command.path)) {
+    return { list, result: "refused" };
+  }
+  return { list: [...list, entryOf(command)], result: true };
+}
+
+const TRUSTED_AT = "2026-10-14T01:00:00.000Z";
+
+function entryOf(
+  command: Extract<Command, { kind: "register" }>,
+): WorkspaceEntry {
+  return {
+    name: command.name,
+    path: command.path,
+    createdAt: "2026-10-14T00:00:00.000Z",
+    ...(command.origin !== undefined ? { origin: command.origin } : {}),
+  };
+}
+
+function applyToRegistry(
+  registry: WorkspaceRegistry,
+  command: Command,
+): boolean | "refused" {
+  if (command.kind === "remove") return registry.remove(command.name);
+  if (command.kind === "trust") {
+    return registry.markTrusted(command.path, TRUSTED_AT);
+  }
+  try {
+    return registry.register(entryOf(command));
+  } catch {
+    return "refused";
+  }
+}
+
+Deno.test("WorkspaceRegistry: answers as a plain list would, in the same order, across random commands", () => {
+  fc.assert(
+    fc.property(fc.array(arbCommand, { maxLength: 40 }), (commands) => {
+      const registry = WorkspaceRegistry.empty();
+      let list: WorkspaceEntry[] = [];
+      for (const command of commands) {
+        const expected = applyToList(list, command);
+        list = expected.list;
+        if (applyToRegistry(registry, command) !== expected.result) {
+          return false;
+        }
+        if (!equal(registry.list(), list)) return false;
+        for (const name of ["a", "b", "c", "d"]) {
+          if (!equal(registry.get(name), list.find((e) => e.name === name))) {
+            return false;
+          }
+        }
+        for (const path of ["/w/a", "/w/b", "/w/c", "/elsewhere"]) {
+          const listed = list.find((e) => e.path === path);
+          if (!equal(registry.getByPath(path), listed)) return false;
+          const trusted = list.some((e) => e.path === path && e.trustedAt);
+          if (registry.isTrusted(path) !== trusted) return false;
         }
       }
       return true;

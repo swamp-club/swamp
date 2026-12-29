@@ -71,3 +71,47 @@ Deno.test("WorkspaceRegistry.rememberAgent: keeps the last agent picked, reporti
     "codex",
   );
 });
+
+Deno.test("WorkspaceRegistry.register: a name taken by one workspace and a folder by another reports the name", () => {
+  const r = WorkspaceRegistry.fromEntries([
+    entry("a", "/w/a"),
+    entry("b", "/w/b"),
+  ]);
+  assertThrows(
+    () => r.register(entry("a", "/w/b")),
+    Error,
+    'A workspace named "a" is already registered at /w/a.',
+  );
+});
+
+Deno.test("WorkspaceRegistry.remove: frees the name and the folder, each for another workspace", () => {
+  const r = WorkspaceRegistry.fromEntries([
+    entry("a", "/w/a"),
+    entry("b", "/w/b"),
+  ]);
+  r.remove("a");
+  assertEquals(r.register(entry("c", "/w/a")), true);
+  assertEquals(r.register(entry("a", "/w/c")), true);
+  assertEquals(r.list().map((e) => e.name), ["b", "c", "a"]);
+});
+
+Deno.test("WorkspaceRegistry.fromEntries: reads each entry a fixed number of times, however long the list", () => {
+  const readsPerEntry = (count: number) => {
+    let reads = 0;
+    WorkspaceRegistry.fromEntries(
+      Array.from({ length: count }, (_, i) => ({
+        get name() {
+          reads++;
+          return `w${i}`;
+        },
+        get path() {
+          reads++;
+          return `/w/${i}`;
+        },
+        createdAt: "2026-10-11T00:00:00.000Z",
+      })),
+    );
+    return reads / count;
+  };
+  assertEquals(readsPerEntry(1_000), readsPerEntry(10));
+});

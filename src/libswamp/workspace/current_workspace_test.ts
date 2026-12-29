@@ -18,7 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
-import { join } from "@std/path";
+import { join, resolve } from "@std/path";
+import { WorkspaceRegistry } from "../../domain/workspace/workspace_registry.ts";
 import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
 import {
   assertPathEquals,
@@ -96,6 +97,103 @@ Deno.test({
       await Deno.symlink(repo, link, { type: "dir" });
       const registry = await registered(dir, "infra", repo);
       assertEquals((await findCurrentWorkspace(registry, link))?.name, "infra");
+    });
+  },
+});
+
+function listing(...entries: [name: string, path: string][]) {
+  const registry = WorkspaceRegistry.fromEntries(
+    entries.map(([name, path]) => ({
+      name,
+      path,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    })),
+  );
+  return { load: () => Promise.resolve(registry) };
+}
+
+Deno.test("findCurrentWorkspace: a registered repo is found without looking up any other folder", async () => {
+  const repo = resolve("/w/repo");
+  const looked: string[] = [];
+  const found = await findCurrentWorkspace(
+    listing(["a", "/w/a"], ["b", "/w/b"], ["repo", repo]),
+    repo,
+    (path) => {
+      looked.push(path);
+      return Promise.resolve(path);
+    },
+  );
+  assertEquals(found?.name, "repo");
+  assertEquals(looked, [repo]);
+});
+
+Deno.test("findCurrentWorkspace: a folder listed by its path wins over an earlier link to it", async () => {
+  const repo = resolve("/w/repo");
+  const found = await findCurrentWorkspace(
+    listing(["link", "/w/link"], ["repo", repo]),
+    repo,
+    (path) => Promise.resolve(path === "/w/link" ? repo : path),
+  );
+  assertEquals(found?.name, "repo");
+});
+
+Deno.test("findCurrentWorkspace: of several links to the repo the first listed wins, whichever answers first", async () => {
+  const repo = resolve("/w/repo");
+  const first = Promise.withResolvers<string>();
+  const found = await findCurrentWorkspace(
+    listing(["gone", "/w/gone"], ["one", "/w/one"], ["two", "/w/two"]),
+    repo,
+    (path) => {
+      if (path === "/w/one") return first.promise;
+      if (path === "/w/two") {
+        // in a later task, so whatever takes the first answer has taken this one
+        setTimeout(() => first.resolve(repo));
+        return Promise.resolve(repo);
+      }
+      return Promise.resolve(path);
+    },
+  );
+  assertEquals(found?.name, "one");
+});
+
+Deno.test("findCurrentWorkspace: a link far down a long list is found, with at most 32 lookups at once", async () => {
+  const repo = resolve("/w/repo");
+  let active = 0;
+  let most = 0;
+  const found = await findCurrentWorkspace(
+    listing(
+      ...Array.from(
+        { length: 100 },
+        (_, i): [string, string] => [`w${i}`, `/w/${i}`],
+      ),
+    ),
+    repo,
+    async (path) => {
+      most = Math.max(most, ++active);
+      await Promise.resolve();
+      active--;
+      return path === "/w/99" ? repo : path;
+    },
+  );
+  assertEquals(found?.name, "w99");
+  assertEquals(most, 32);
+});
+
+Deno.test({
+  name:
+    "findCurrentWorkspace: an entry stored as a link names its folder's workspace, past entries whose folder is gone",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const repo = join(dir, "infra");
+      const link = join(dir, "infra-link");
+      await Deno.mkdir(repo);
+      await Deno.symlink(repo, link, { type: "dir" });
+      const found = await findCurrentWorkspace(
+        listing(["gone", join(dir, "gone")], ["infra", link]),
+        repo,
+      );
+      assertEquals(found?.name, "infra");
     });
   },
 });
