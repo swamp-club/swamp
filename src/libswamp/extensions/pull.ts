@@ -97,7 +97,12 @@ import {
   recordedSkillsDirs,
 } from "../../domain/repo/skill_dirs.ts";
 import { classifyExtensionFile } from "./layout.ts";
-import { otherLockfileNames } from "../../infrastructure/persistence/installed_entries.ts";
+import {
+  findMissingPulledExtensions,
+  type MissingPulledExtension,
+  otherLockfileNames,
+  readInstalledEntries,
+} from "../../infrastructure/persistence/installed_entries.ts";
 import {
   readManifestAppsAt,
   readManifestIdentityAt,
@@ -470,6 +475,15 @@ async function listCopyDestinations(srcDir: string): Promise<string[]> {
   return out;
 }
 
+/** listed in the lockfile, so not installed again, though files are missing */
+export interface MissingDependency {
+  name: string;
+  version: string | undefined;
+  state: MissingPulledExtension["state"];
+  /** as extension doctor names it: swamp extension install */
+  remedy: "install";
+}
+
 export type ExtensionPullEvent =
   | { kind: "installing" }
   | {
@@ -484,7 +498,11 @@ export type ExtensionPullEvent =
     version: string;
     paths: string[];
   }
-  | { kind: "completed"; data: InstallResult }
+  | {
+    kind: "completed";
+    data: InstallResult;
+    missingDependencies?: MissingDependency[];
+  }
   | { kind: "error"; error: SwampError };
 
 export interface ExtensionPullInput {
@@ -525,6 +543,8 @@ export interface ExtensionPullDeps {
   onReplacing?: InstallContext["onReplacing"];
   onUnoptedPrerelease?: InstallContext["onUnoptedPrerelease"];
   archiveCache?: ExtensionArchiveCache;
+  /** the lockfile's extensions with files missing here; unset reports none */
+  findMissing?: () => Promise<MissingPulledExtension[]>;
   /**
    * when both are set, pull routes through InstallExtensionService (catalog
    * save, rollback on DuplicateTypeError); otherwise the catalog is populated
@@ -3351,10 +3371,48 @@ export async function* extensionPull(
             paths: result.pruned,
           };
         }
-        yield { kind: "completed" as const, data: result };
+        const missingDependencies = await findMissingDependencies(
+          result,
+          deps,
+          ctx.logger,
+        );
+        yield {
+          kind: "completed" as const,
+          data: result,
+          ...(missingDependencies.length > 0 && { missingDependencies }),
+        };
       }
     })(),
   );
+}
+
+/** an extension the auto-resolver installs is left out: its remedy differs */
+async function findMissingDependencies(
+  result: InstallResult,
+  deps: ExtensionPullDeps,
+  logger: Logger,
+): Promise<MissingDependency[]> {
+  const needed = new Set(
+    flattenInstallResults(result).flatMap((r) =>
+      r.dependencies.map(extensionDependencyName)
+    ),
+  );
+  if (needed.size === 0 || deps.findMissing === undefined) return [];
+  try {
+    return (await deps.findMissing())
+      .filter((m) =>
+        needed.has(m.name) && !m.autoResolved && !m.installsOnNextUse
+      )
+      .map(({ name, state }) => ({
+        name,
+        version: deps.lockfileRepository.getEntry(name)?.version,
+        state,
+        remedy: "install",
+      }));
+  } catch (error) {
+    logger.debug`Cannot check for missing dependencies: ${error}`;
+    return [];
+  }
 }
 
 async function scanForExtensionGrafts(
@@ -3395,6 +3453,20 @@ async function scanForExtensionGrafts(
   return results;
 }
 
+/** reads the lockfiles when called, so it sees what a pull has just written */
+export function createMissingLookup(
+  repoDir: string,
+  lockfilePath: string,
+  localLockfilePath: string | undefined,
+): () => Promise<MissingPulledExtension[]> {
+  return async () =>
+    await findMissingPulledExtensions(
+      repoDir,
+      await readInstalledEntries(lockfilePath, localLockfilePath),
+      localLockfilePath,
+    );
+}
+
 /**
  * captures a fresh lockfile snapshot, so use the returned deps for one install
  * only. denoRuntime and repository together activate InstallExtensionService
@@ -3410,6 +3482,8 @@ export async function createExtensionPullDeps(
     repository?: ExtensionRepository;
     identity?: ClientIdentity;
     archiveCache?: ExtensionArchiveCache;
+    /** the in-repo lockfile beside a shared one */
+    localLockfilePath?: string;
   },
 ): Promise<ExtensionPullDeps> {
   const client = new ExtensionApiClient(serverUrl, args?.identity);
@@ -3439,6 +3513,11 @@ export async function createExtensionPullDeps(
     denoRuntime: args?.denoRuntime,
     repository: args?.repository,
     archiveCache: args?.archiveCache,
+    findMissing: createMissingLookup(
+      repoDir,
+      lockfilePath,
+      args?.localLockfilePath,
+    ),
   };
 }
 

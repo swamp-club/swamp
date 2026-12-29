@@ -126,9 +126,10 @@ function wordedFailure(
 
 function notInstalledHint(type: string): string {
   if (!ModelType.isUserNamespace(type)) return "";
-  return " Install the extension that provides it, and list that extension " +
-    "under dependencies in the calling extension's manifest.yaml so a pull " +
-    "installs it.";
+  return " If the repository's lockfile lists the extension that provides it, " +
+    "run 'swamp extension install' to restore it. Otherwise install that " +
+    "extension, and list it under dependencies in the calling extension's " +
+    "manifest.yaml so a pull installs it.";
 }
 
 /** a workflow step's lock hook satisfies this, so steps hand in their own */

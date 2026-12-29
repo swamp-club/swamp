@@ -666,6 +666,8 @@ export const doctorExtensionsCommand = withRemoteOptions(
                           getVersionDependencies: deps.getVersionDependencies,
                           denoRuntime,
                           repository: pullRepo,
+                          // doctor lists missing extensions itself
+                          findMissing: undefined,
                         },
                       );
                   }, cliCtx.logger);

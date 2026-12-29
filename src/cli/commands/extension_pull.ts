@@ -27,6 +27,7 @@ import { ExtensionRepository } from "../../infrastructure/persistence/extension_
 import { readLocalManifestIdentity } from "../../infrastructure/persistence/local_manifest_reader.ts";
 import { ExtensionCatalogStore } from "../../infrastructure/persistence/extension_catalog_store.ts";
 import { swampPath } from "../../infrastructure/persistence/paths.ts";
+import { transitionalLocalLockfilePath } from "../../infrastructure/persistence/installed_entries.ts";
 import { resolveMountedSourceDirs } from "../../infrastructure/persistence/swamp_sources_repository.ts";
 import {
   createContext,
@@ -139,6 +140,8 @@ export interface PullContext {
   confirm?: (question: string, details: string[]) => Promise<boolean>;
   installExtensionFn?: ExtensionPullDeps["installExtensionFn"];
   archiveCache?: ExtensionPullDeps["archiveCache"];
+  /** required so every caller decides; undefined names no missing dependency */
+  findMissing: ExtensionPullDeps["findMissing"] | undefined;
 }
 
 /** undefined when the user cancelled the overwrite */
@@ -165,6 +168,7 @@ export async function pullExtension(
     getVersionChannels: ctx.getVersionChannels,
     installExtensionFn: ctx.installExtensionFn,
     archiveCache: ctx.archiveCache,
+    findMissing: ctx.findMissing,
   };
   const renderer = createExtensionPullRenderer(outputMode);
   // The forced retry after a conflict reaches the same extensions again;
@@ -368,7 +372,15 @@ export const extensionPullCommand = withRemoteOptions(
       lockfilePath,
       skillsDirs,
       repoDir,
-      { identity, archiveCache: createDefaultExtensionArchiveCache() },
+      {
+        identity,
+        archiveCache: createDefaultExtensionArchiveCache(),
+        localLockfilePath: transitionalLocalLockfilePath(
+          repoDir,
+          marker,
+          lockfilePath,
+        ),
+      },
     );
     const repository = new ExtensionRepository({
       catalog,
@@ -413,6 +425,7 @@ export const extensionPullCommand = withRemoteOptions(
           repository,
           getVersionChannels: deps.getVersionChannels,
           archiveCache: deps.archiveCache,
+          findMissing: deps.findMissing,
         }),
     );
     // a failed clear leaves duplicates the shared entry wins on read

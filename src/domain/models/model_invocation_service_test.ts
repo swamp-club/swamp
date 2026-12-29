@@ -1956,6 +1956,11 @@ Deno.test("ModelInvocationService: an uninstalled collective type is refused wit
         result.error.message,
         "under dependencies in the calling extension's manifest.yaml",
       );
+      assertStringIncludes(
+        result.error.message,
+        "If the repository's lockfile lists the extension that provides it, " +
+          "run 'swamp extension install' to restore it.",
+      );
     }
   } finally {
     modelRegistry.invalidateType(targetType);

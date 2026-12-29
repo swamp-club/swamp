@@ -21,6 +21,7 @@ import type { EventHandlers } from "../../libswamp/stream.ts";
 import type {
   ExtensionPullEvent,
   InstallResult,
+  MissingDependency,
   UnoptedPrereleaseNotice,
 } from "../../libswamp/extensions/pull.ts";
 import type { ExtensionReplacement } from "../../domain/extensions/extension_replacement.ts";
@@ -170,6 +171,21 @@ function renderInstallResultLog(result: InstallResult): void {
   }
 }
 
+function renderMissingDependenciesLog(
+  pulled: string,
+  missing: readonly MissingDependency[],
+): void {
+  const logger = getSwampLogger(["extension", "pull"]);
+  const names = missing.map((d) => d.name).join(", ");
+  if (missing.length === 1) {
+    logger
+      .warn`1 dependency of ${pulled} is in the lockfile but not fully on disk: ${names}. Run 'swamp extension install' to restore it.`;
+    return;
+  }
+  logger
+    .warn`${missing.length} dependencies of ${pulled} are in the lockfile but not fully on disk: ${names}. Run 'swamp extension install' to restore them.`;
+}
+
 function renderInstallResultJson(result: InstallResult): void {
   console.log(JSON.stringify(
     {
@@ -298,6 +314,9 @@ class LogExtensionPullRenderer implements ExtensionPullRenderer {
       },
       completed: (e) => {
         renderInstallResultLog(e.data);
+        if (e.missingDependencies) {
+          renderMissingDependenciesLog(e.data.name, e.missingDependencies);
+        }
       },
       error: (e) => {
         throw new UserError(e.error.message);
@@ -370,6 +389,16 @@ class JsonExtensionPullRenderer implements ExtensionPullRenderer {
       },
       completed: (e) => {
         renderInstallResultJson(e.data);
+        if (e.missingDependencies) {
+          console.log(JSON.stringify(
+            {
+              status: "missing_dependencies",
+              missingDependencies: e.missingDependencies,
+            },
+            null,
+            2,
+          ));
+        }
       },
       error: (e) => {
         throw new UserError(e.error.message);
