@@ -130,11 +130,9 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
       catalog,
     );
     const definitions: LifecycleStatesDefinition[] = [];
-    const names = new Map<string, string>();
     const add = (type: ModelType, name: string) => {
       const d = Definition.create({ name });
       definitions.push({ id: d.id, name, type: type.normalized, tags: {} });
-      names.set(d.id, name);
       return { repo: dataRepo, type, modelId: d.id, behaviorName: d.name };
     };
     const record = (
@@ -192,10 +190,10 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
         const found = await lookUpLifecycleStates(deps, definitions, {
           states,
           ...(adopt === undefined ? {} : { adopt }),
-          ...(mayAdopt ? { mayAdopt: (id) => mayAdopt(names.get(id)!) } : {}),
+          ...(mayAdopt ? { mayAdopt: (d) => mayAdopt(d.name) } : {}),
         });
         return Object.fromEntries(
-          [...found.states].map(([id, state]) => [names.get(id)!, state]),
+          [...found.states].map(([d, state]) => [d.name, state]),
         );
       },
     });
@@ -341,14 +339,15 @@ Deno.test("lookUpLifecycleStates: a type that fails to load leaves its behaviors
   const withUnknown = await lookUpLifecycleStates(deps, definitions, {
     states: ["draft", "unknown"],
   });
-  assertEquals(Object.fromEntries(withUnknown.states), {
+  const byId = [...withUnknown.states].map(([d, state]) => [d.id, state]);
+  assertEquals(Object.fromEntries(byId), {
     g1: { state: "draft", noRecord: true },
     b1: { state: null, reason: LIFECYCLE_TYPE_UNLOADED_CODE },
   });
   const named = await lookUpLifecycleStates(deps, definitions, {
     states: ["draft"],
   });
-  assertEquals([...named.states.keys()], ["g1"]);
+  assertEquals([...named.states.keys()].map((d) => d.id), ["g1"]);
 });
 
 Deno.test("lookUpLifecycleStates: a requested state no lifecycle declares is reported, and none is while a type failed to load", async () => {

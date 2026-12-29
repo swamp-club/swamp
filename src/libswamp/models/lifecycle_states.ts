@@ -90,8 +90,12 @@ export interface LifecycleStatesDeps {
 }
 
 export interface LifecycleStatesResult {
-  /** by definition id, only those whose state is one of the requested */
-  states: Map<string, BehaviorLifecycleState>;
+  /**
+   * by the definition passed in, only those whose state is one of the
+   * requested. Not by id: a copied file keeps its id, whatever name or type it
+   * is given
+   */
+  states: Map<LifecycleStatesDefinition, BehaviorLifecycleState>;
   /**
    * requested states no behavior's lifecycle declares; empty whenever any
    * type failed to load or any behavior's lifecycle could not be read, since
@@ -109,7 +113,7 @@ export interface LifecycleStatesInput {
    */
   allDefinitions?: readonly LifecycleStatesDefinition[];
   /** absent, adopt runs for every candidate; serve allows it only where run is */
-  mayAdopt?: (definitionId: string) => boolean;
+  mayAdopt?: (definition: LifecycleStatesDefinition) => boolean;
 }
 
 function key(type: string, id: string): string {
@@ -123,7 +127,7 @@ function anyOf(field: string, values: Iterable<string>): string {
 }
 
 /**
- * the state of each definition whose state is one of `states`, by id; a
+ * the state of each definition whose state is one of `states`; a
  * definition of a type without a lifecycle is never returned
  */
 export async function lookUpLifecycleStates(
@@ -133,7 +137,7 @@ export async function lookUpLifecycleStates(
 ): Promise<LifecycleStatesResult> {
   const wanted = new Set(input.states);
   const wantUnknown = wanted.has(UNKNOWN_LIFECYCLE_STATE);
-  const matches = new Map<string, BehaviorLifecycleState>();
+  const matches = new Map<LifecycleStatesDefinition, BehaviorLifecycleState>();
 
   const { bearing, unverified } = deps.bearingTypes();
   const sources = new Map<string, ModelDefinition>();
@@ -184,7 +188,7 @@ export async function lookUpLifecycleStates(
   if (wantUnknown) {
     for (const definition of definitions) {
       if (unloaded.has(definition.type)) {
-        matches.set(definition.id, {
+        matches.set(definition, {
           state: null,
           reason: LIFECYCLE_TYPE_UNLOADED_CODE,
         });
@@ -232,9 +236,12 @@ export async function lookUpLifecycleStates(
       intents.set(key(row.modelType, row.modelId), parsed.data);
     }
   }
-  const keep = (id: string, found: BehaviorLifecycleState) => {
+  const keep = (
+    definition: LifecycleStatesDefinition,
+    found: BehaviorLifecycleState,
+  ) => {
     if (wanted.has(found.state ?? UNKNOWN_LIFECYCLE_STATE)) {
-      matches.set(id, found);
+      matches.set(definition, found);
     }
   };
   const unknown = (reason: LifecycleStateReason): BehaviorLifecycleState => ({
@@ -252,12 +259,12 @@ export async function lookUpLifecycleStates(
     );
     if (resolved === undefined) {
       if (hasRecord) {
-        keep(definition.id, unknown(LIFECYCLE_ERROR_CODES.notSelected));
+        keep(definition, unknown(LIFECYCLE_ERROR_CODES.notSelected));
       }
       continue;
     }
     if (isInvalidLifecycle(resolved)) {
-      keep(definition.id, unknown(LIFECYCLE_ERROR_CODES.lifecycleInvalid));
+      keep(definition, unknown(LIFECYCLE_ERROR_CODES.lifecycleInvalid));
       continue;
     }
     const record = records.get(k);
@@ -265,7 +272,7 @@ export async function lookUpLifecycleStates(
     // so it cannot match whatever its intent says
     if (hasRecord && record === undefined) continue;
     if (isUnrecordedIntent(intents.get(k), record ?? undefined)) {
-      keep(definition.id, unknown(LIFECYCLE_ERROR_CODES.transitionLost));
+      keep(definition, unknown(LIFECYCLE_ERROR_CODES.transitionLost));
       continue;
     }
     if (record !== undefined) {
@@ -274,17 +281,17 @@ export async function lookUpLifecycleStates(
         record.lifecycleOwner !== resolved.owner ||
         !resolved.lifecycle.states.includes(record.state)
       ) {
-        keep(definition.id, unknown(LIFECYCLE_ERROR_CODES.lifecycleChanged));
+        keep(definition, unknown(LIFECYCLE_ERROR_CODES.lifecycleChanged));
       } else {
-        keep(definition.id, { state: record.state });
+        keep(definition, { state: record.state });
       }
       continue;
     }
     if (
       input.adopt === true && resolved.lifecycle.adopt !== undefined &&
-      input.mayAdopt?.(definition.id) === false
+      input.mayAdopt?.(definition) === false
     ) {
-      keep(definition.id, {
+      keep(definition, {
         state: resolved.lifecycle.initial,
         noRecord: true,
         reason: ADOPT_NOT_PERMITTED,
@@ -297,15 +304,15 @@ export async function lookUpLifecycleStates(
         { id: definition.id, name: definition.name },
       );
       if (adopted.kind === "invalid") {
-        keep(definition.id, unknown(LIFECYCLE_ERROR_CODES.lifecycleInvalid));
+        keep(definition, unknown(LIFECYCLE_ERROR_CODES.lifecycleInvalid));
         continue;
       }
       if (adopted.kind === "adopted") {
-        keep(definition.id, { state: adopted.state, noRecord: true });
+        keep(definition, { state: adopted.state, noRecord: true });
         continue;
       }
     }
-    keep(definition.id, { state: resolved.lifecycle.initial, noRecord: true });
+    keep(definition, { state: resolved.lifecycle.initial, noRecord: true });
   }
   return { states: matches, undeclared };
 }

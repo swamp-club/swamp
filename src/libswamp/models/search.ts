@@ -144,13 +144,14 @@ async function withStates(
   if (deps.lifecycleStates === undefined) {
     throw new Error("a search filtered by state needs lifecycleStates");
   }
+  const definitions = items.map((item) => ({
+    id: item.id,
+    name: item.name,
+    type: item.type,
+    tags: item.tags ?? {},
+  }));
   const { states, undeclared } = await deps.lifecycleStates(
-    items.map((item) => ({
-      id: item.id,
-      name: item.name,
-      type: item.type,
-      tags: item.tags ?? {},
-    })),
+    definitions,
     {
       states: state,
       ...(adopt === undefined ? {} : { adopt }),
@@ -164,8 +165,8 @@ async function withStates(
     },
   );
   return {
-    items: items.flatMap((item) => {
-      const lifecycle = states.get(item.id);
+    items: items.flatMap((item, index) => {
+      const lifecycle = states.get(definitions[index]);
       return lifecycle === undefined ? [] : [{ ...item, lifecycle }];
     }),
     undeclared,

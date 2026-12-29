@@ -1887,7 +1887,7 @@ export async function handleModelSearch(
                   "admin",
                   ctx,
                 ),
-              ].map((d) => d.id),
+              ],
             )
             : undefined;
           return await lookUpLifecycleStates(
@@ -1898,7 +1898,7 @@ export async function handleModelSearch(
             definitions,
             {
               ...input,
-              ...(runnable ? { mayAdopt: (id) => runnable.has(id) } : {}),
+              ...(runnable ? { mayAdopt: (d) => runnable.has(d) } : {}),
             },
           );
         },
