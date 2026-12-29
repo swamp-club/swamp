@@ -17,11 +17,17 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { equal } from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import type { SourcePlacement } from "../src/domain/remote/source_placement.ts";
+import { createLibSwampContext } from "../src/libswamp/context.ts";
+import {
+  createWorkerListDeps,
+  workerList,
+} from "../src/libswamp/worker/list.ts";
 import type { Workflow } from "../src/domain/workflows/workflow.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import type { EventSourceStatus } from "../src/serve/event_sources/event_source_host.ts";
@@ -63,6 +69,39 @@ export async function withRepoAt(
       modelType: ModelType.create("test/unused"),
     });
   });
+}
+
+export async function listedSources(
+  { orchestrator: { repoContext } }: SourceRig,
+): Promise<Record<string, string[] | undefined>> {
+  const deps = createWorkerListDeps(
+    repoContext.dataQueryService,
+    repoContext.definitionRepo,
+  );
+  for await (
+    const event of workerList(createLibSwampContext(), deps, {
+      includeDisconnected: true,
+    })
+  ) {
+    if (event.kind === "error") throw new Error(event.error.message);
+    if (event.kind === "completed") {
+      return Object.fromEntries(
+        event.data.workers.map((w) => [w.name, w.eventSources]),
+      );
+    }
+  }
+  throw new Error("worker list did not complete");
+}
+
+export async function listsSources(
+  rig: SourceRig,
+  expected: Record<string, string[]>,
+): Promise<void> {
+  await waitFor(
+    async () => equal(await listedSources(rig), expected),
+    `worker list shows ${JSON.stringify(expected)}`,
+    SLOW,
+  );
 }
 
 export interface PlacedSource {

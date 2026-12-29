@@ -424,6 +424,9 @@ event-sources:
   that one was lost and may still run the source; `waitingFor` says which.
   Health is `degraded`, and the source starts by itself: connect or upgrade a
   worker.
+- `swamp worker list` names the sources each worker runs (`eventSources` in
+  `--json`). They keep a worker without dispatches from its `--idle-timeout`,
+  and they move when it drains.
 - When its worker drains or loses its token, the source starts on another that
   matches. After a cut connection it first waits for the worker, 60 s at most.
 - `@file=` names a file on serve, not on the worker. A source takes no dispatch

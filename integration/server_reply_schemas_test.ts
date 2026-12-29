@@ -2315,3 +2315,27 @@ Deno.test("reply schema of workflow waits: a scope is text wherever it is listed
   assertEquals(parsed.data.pending?.[0].scope, "CHG-1");
   assertEquals(schema.safeParse(reply({ a: 1 })).success, false);
 });
+
+Deno.test("reply schema of worker list: takes a serve that sends no event sources, and refuses any that are not names", () => {
+  const reply = (extra: Record<string, unknown>) => ({
+    data: {
+      workers: [{
+        name: "n",
+        status: "s",
+        labels: {},
+        platform: "p",
+        arch: "a",
+        lastSeenAt: "l",
+        capacity: 1,
+        activeDispatchIds: [],
+        ...extra,
+      }],
+    },
+  });
+  const accepts = (extra: Record<string, unknown>) =>
+    schemas.WorkerListReplySchema.safeParse(reply(extra)).success;
+  assertEquals(accepts({}), true);
+  assertEquals(accepts({ eventSources: ["orders"] }), true);
+  assertEquals(accepts({ eventSources: "orders" }), false);
+  assertEquals(accepts({ eventSources: [1] }), false);
+});

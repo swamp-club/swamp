@@ -270,6 +270,7 @@ export const eventSource = {
           runs: rig.orchestrator.sourceRuns,
           bundles: rig.orchestrator.bundles,
           unconfirmed: () => {},
+          started: () => () => {},
         },
       });
       assert(build.kind === "built", JSON.stringify(build));

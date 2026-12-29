@@ -319,6 +319,7 @@ export async function withSourceRig(
         runs: orchestrator.sourceRuns,
         bundles: orchestrator.bundles,
         unconfirmed: () => {},
+        started: () => () => {},
       },
     });
   };

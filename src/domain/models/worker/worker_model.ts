@@ -64,6 +64,9 @@ export const WorkerStateSchema = z.object({
   activeDispatchIds: z.array(z.string()).default([]).describe(
     "Dispatches currently in flight on this worker",
   ),
+  eventSources: z.array(z.string()).optional().describe(
+    "Names of the event sources running on this worker; absent for none",
+  ),
   currentDispatchId: z.string().nullable().optional().describe(
     "Deprecated: migration fallback from pre-4b single-dispatch state",
   ),
@@ -153,6 +156,7 @@ export const SetStatusArgsSchema = z.object({
   status: WorkerStatusSchema,
   dispatchId: z.string().optional(),
   activeDispatchIds: z.array(z.string()).optional(),
+  eventSources: z.array(z.string()).optional(),
   verifyFailureReason: z.string().optional(),
   tokenCreatedAt: z.string().datetime().optional(),
   owner: OrchestratorOwnerSchema.optional(),
@@ -168,6 +172,7 @@ export function nextWorkerState(
 ): WorkerState {
   const at = now.toISOString();
   const dispatchIds = args.activeDispatchIds ?? current.activeDispatchIds ?? [];
+  const eventSources = args.eventSources ?? current.eventSources ?? [];
   return {
     ...current,
     status: args.status,
@@ -175,6 +180,10 @@ export function nextWorkerState(
     activeDispatchIds: args.status === "idle" || args.status === "disconnected"
       ? []
       : dispatchIds,
+    // an idle worker keeps them: a source takes no dispatch slot
+    eventSources: args.status === "disconnected" || eventSources.length === 0
+      ? undefined
+      : eventSources,
     ...(args.status === "disconnected" ? { disconnectedAt: at } : {}),
     ...(args.tokenCreatedAt !== undefined
       ? { tokenCreatedAt: args.tokenCreatedAt }
@@ -242,6 +251,11 @@ function liveElsewhere(current: WorkerState, live: WorkerEnrollment): boolean {
 
 export type ReassertDecision = "rewrite" | "keep" | "live_elsewhere";
 
+function sameNames(a: readonly string[], b: readonly string[]): boolean {
+  const names = new Set(a);
+  return names.size === new Set(b).size && b.every((name) => names.has(name));
+}
+
 /**
  * whether a serve holding a worker's connection rewrites its stored record: not
  * when another serve owns a live instance of the name, so two serves holding
@@ -251,14 +265,20 @@ export function reassertDecision(
   stored: WorkerState | null,
   live: WorkerEnrollment,
   storedOwnerAlive = true,
+  liveSources?: readonly string[],
 ): ReassertDecision {
   if (stored === null) return "rewrite";
   if (stored.instanceUuid === live.instanceUuid) {
+    if (stored.status === "disconnected") return "rewrite";
     // a dead serve the worker left can still own it; this serve's departure would skip such a record
-    return stored.status === "disconnected" ||
-        (ownedElsewhere(stored, live) && !storedOwnerAlive)
-      ? "rewrite"
-      : "keep";
+    if (ownedElsewhere(stored, live)) {
+      return storedOwnerAlive ? "keep" : "rewrite";
+    }
+    // an idle worker's record may see no other write
+    return liveSources === undefined ||
+        sameNames(stored.eventSources ?? [], liveSources)
+      ? "keep"
+      : "rewrite";
   }
   // a record a dead serve left says nothing about a live worker
   return storedOwnerAlive && liveElsewhere(stored, live)

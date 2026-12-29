@@ -220,6 +220,7 @@ Deno.test("worker token renderers: no server-supplied control character reaches 
 const workerArb = fc.record({
   name: text,
   status: text,
+  source: text,
   labelKey: text,
   labelValue: text,
   platform: text,
@@ -242,6 +243,7 @@ Deno.test("worker list, queue, verify and prune renderers: no server-supplied co
           name: w.name,
           status: w.status,
           activeDispatchIds: [],
+          eventSources: [w.source],
           capacity: 1,
           labels: { [w.labelKey]: w.labelValue },
           platform: w.platform,
@@ -252,6 +254,7 @@ Deno.test("worker list, queue, verify and prune renderers: no server-supplied co
       assertEscaped(captureRaw(() => renderWorkerList(list, "log")), [
         w.name,
         w.status,
+        w.source,
         `${w.labelKey}=${w.labelValue}`,
         `${w.platform}/${w.arch}`,
         w.lastSeenAt,

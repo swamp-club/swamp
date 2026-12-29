@@ -350,6 +350,7 @@ async function sweepStaleRecordsInRoot(
           status: "disconnected",
           lastSeenAt: now,
           activeDispatchIds: [],
+          eventSources: undefined,
           disconnectedAt: now,
           verifyFailureReason: undefined,
         });

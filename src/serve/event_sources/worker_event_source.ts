@@ -47,6 +47,8 @@ export interface EventSourcePlacement {
   readonly bundles: BundleRegistry;
   /** called when a run ends without the worker's answer, so it may still go on there */
   readonly unconfirmed: () => void;
+  /** called as a run is given to the worker; what it returns, once that run is over */
+  readonly started: () => () => void;
 }
 
 /** the worker left or is leaving, which says nothing about the source */
@@ -85,6 +87,7 @@ export class WorkerEventSource implements EventSource {
       throw new SourceWorkerGoneError(worker, messageOf(error));
     }
     const run = runs.open({ worker, channel, bundleFingerprint, config, emit });
+    const ended = placement.started();
     const close = () => runs.close(run);
     // added before the call's own listener, so no emit counts once it cancels
     signal.addEventListener("abort", close, { once: true });
@@ -125,6 +128,7 @@ export class WorkerEventSource implements EventSource {
     } finally {
       signal.removeEventListener("abort", close);
       close();
+      ended();
     }
     if (result.status === "failed" && !signal.aborted) {
       throw new Error(`on worker '${worker}': ${result.error}`);

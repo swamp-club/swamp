@@ -361,6 +361,25 @@ Deno.test("renderWorkerList: log mode renders the table", () => {
   assertStringIncludes(output, "2026-06-09T12:00:00.000Z");
 });
 
+Deno.test("renderWorkerList: log mode has an event source column only when a listed worker runs one", () => {
+  const table = (sources: (string[] | undefined)[]) =>
+    stripAnsiCode(captureLogs(() =>
+      renderWorkerList({
+        ...workerListData,
+        workers: workerListData.workers.map((worker, i) => ({
+          ...worker,
+          eventSources: sources[i],
+        })),
+      }, "log")
+    )).split("\n").map((line) => line.split(/ {2,}/));
+  const [header, runs, runsNone] = table([["alerts", "orders"], []]);
+  const column = header.indexOf("EVENT SOURCES");
+  assertEquals([runs[column], runsNone[column]], ["alerts,orders", "-"]);
+  for (const none of [[[], []], [undefined, undefined]]) {
+    assertEquals(table(none)[0].includes("EVENT SOURCES"), false);
+  }
+});
+
 Deno.test("renderWorkerList: log mode shows dash for empty labels", () => {
   const output = stripAnsiCode(
     captureLogs(() => renderWorkerList(workerListData, "log")),

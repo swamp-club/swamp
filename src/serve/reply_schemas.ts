@@ -736,6 +736,7 @@ export const WorkerListReplySchema = dataOf(
       lastSeenAt: text,
       capacity: num,
       activeDispatchIds: texts,
+      eventSources: texts.optional(),
     })),
     filteredDisconnectedCount: optNum,
   })),

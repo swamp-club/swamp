@@ -285,6 +285,7 @@ Deno.test("sweepStaleRecords: disconnects stale workers with full field update",
             name: "w1",
             status: "idle",
             activeDispatchIds: ["d-1", "d-2"],
+            eventSources: ["orders"],
             lastSeenAt: "2026-01-01T00:00:00.000Z",
             verifyFailureReason: "probe failed",
           },
@@ -301,6 +302,7 @@ Deno.test("sweepStaleRecords: disconnects stale workers with full field update",
   assertEquals(h.saves[0].content.status, "disconnected");
   assertEquals(h.saves[0].content.name, "w1");
   assertEquals(h.saves[0].content.activeDispatchIds, []);
+  assertEquals(h.saves[0].content.eventSources, undefined);
   assertEquals(typeof h.saves[0].content.disconnectedAt, "string");
   assertEquals(typeof h.saves[0].content.lastSeenAt, "string");
   assertEquals(h.saves[0].content.verifyFailureReason, undefined);

@@ -39,6 +39,7 @@ function fixture(onRun: RpcHandler, callTimeoutMs?: number) {
   const { serve, worker } = channelPair({ callTimeoutMs });
   const runs = new SourceRuns();
   const unconfirmed = { count: 0 };
+  const shown = { now: 0, starts: 0 };
   runs.registerHandlers(serve, "w-1");
   worker.register(WorkerMethod.runSource, onRun);
   const source = new WorkerEventSource({
@@ -52,12 +53,17 @@ function fixture(onRun: RpcHandler, callTimeoutMs?: number) {
       runs,
       bundles: new BundleRegistry(),
       unconfirmed: () => unconfirmed.count++,
+      started: () => {
+        shown.now++;
+        shown.starts++;
+        return () => shown.now--;
+      },
     },
   });
   const stop = new AbortController();
   const run = (emit = () => Promise.resolve()) =>
     source.run({ emit, signal: stop.signal });
-  return { serve, worker, runs, stop, run, unconfirmed };
+  return { serve, worker, runs, stop, run, unconfirmed, shown };
 }
 
 Deno.test("WorkerEventSource: names the source and its bundle to the worker, and leaves the config out", async () => {
@@ -148,6 +154,7 @@ Deno.test("WorkerEventSource: tells a worker that is gone from a source that fai
     if (told) await f.run();
     else await assertRejects(() => f.run(), SourceWorkerGoneError);
     assertEquals(f.unconfirmed.count, 1);
+    assertEquals(f.shown, { now: 0, starts: 1 });
   }
 });
 
@@ -168,6 +175,8 @@ Deno.test("WorkerEventSource: closes the run as signal aborts, and returns only 
   assertEquals(f.runs.size, 0);
   await cancelled.promise;
   assertEquals(returned, false);
+  assertEquals(f.shown.now, 1, "its process may still run");
   answer.resolve();
   await run;
+  assertEquals(f.shown, { now: 0, starts: 1 });
 });

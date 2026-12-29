@@ -166,7 +166,7 @@ export class WorkerStatusLedger implements WorkerStatusStore {
     );
   }
 
-  /** rewrites a connected worker's record only when it says the worker is gone */
+  /** rewrites a connected worker's record only when it says the worker is gone or names other sources */
   reassert(
     workerName: string,
     args: SetStatusArgs,
@@ -190,6 +190,7 @@ export class WorkerStatusLedger implements WorkerStatusStore {
               parsed?.success === true ? parsed.data : null,
               live,
               storedOwnerAlive,
+              args.eventSources,
             );
             return decided.value === "rewrite";
           },

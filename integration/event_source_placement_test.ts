@@ -24,6 +24,7 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { eventSourceHealth } from "../src/serve/event_sources/event_source_wiring.ts";
 import {
   heldRecords,
+  listsSources,
   SLOW,
   withPlacedSource,
 } from "./placed_event_source_harness.ts";
@@ -142,7 +143,7 @@ Deno.test("event source placement: a source that fails on one worker runs on ano
 });
 
 Deno.test("event source placement: a source that an event stops says on which worker it ran", async () => {
-  await withPlacedSource(BY_LABEL, async ({ serve, status }) => {
+  await withPlacedSource(BY_LABEL, async ({ rig, serve, status }) => {
     await waitFor(() => status().state === "stopped", "it stops", SLOW);
     const [line, ...others] = serve.jsonLines.map((text) => JSON.parse(text));
     assertEquals(others, []);
@@ -150,6 +151,7 @@ Deno.test("event source placement: a source that an event stops says on which wo
       [line.status, line.worker, line.event],
       ["event_source_stopped", "it-worker", "nan"],
     );
+    await listsSources(rig, { "it-worker": [] });
   }, { config: { mode: "nan" } });
 });
 

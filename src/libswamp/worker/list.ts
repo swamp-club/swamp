@@ -82,6 +82,8 @@ export interface WorkerListItem {
   lastSeenAt: string;
   capacity: number;
   activeDispatchIds: string[];
+  /** the event sources it runs; absent only from an older serve's reply */
+  eventSources?: string[];
   disconnectedAt?: string;
 }
 
@@ -269,6 +271,9 @@ export async function* workerList(
             lastSeenAt: state.lastSeenAt,
             capacity: state.capacity ?? 1,
             activeDispatchIds: state.activeDispatchIds ?? [],
+            eventSources: state.status === "disconnected"
+              ? []
+              : [...(state.eventSources ?? [])].sort(),
             // A reconnected worker can carry a stale disconnectedAt; only a
             // disconnected one reports it.
             ...(state.status === "disconnected" &&
