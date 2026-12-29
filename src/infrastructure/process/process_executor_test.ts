@@ -723,7 +723,8 @@ Deno.test("hasChildExited: sees an exit before it is reaped, and the exit code s
 });
 
 function grandchildScript(pidFile: string, prefix = ""): string[] {
-  return ["-c", `${prefix}sleep 30 & echo $! > '${pidFile}'; wait`];
+  // a group kill can end the sleep first: a bare wait would then exit 0
+  return ["-c", `${prefix}sleep 30 & echo $! > '${pidFile}'; wait $!`];
 }
 
 for (

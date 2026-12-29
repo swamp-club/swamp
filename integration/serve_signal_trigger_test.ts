@@ -165,6 +165,32 @@ function waitStore(repo: ServeRepo) {
   return waits.store;
 }
 
+/**
+ * the same serve, whose runs claim their wait's key, the first step of opening
+ * the wait, only once `opened` resolves
+ */
+function holdingWaits<T extends ConnectionContext>(
+  ctx: T,
+  opened: Promise<void>,
+): T {
+  const waits = ctx.repoContext.signalWaits;
+  assert(waits?.supported, "the test repo holds wait records");
+  const store = new Proxy(waits.store, {
+    get(of, name) {
+      const member = Reflect.get(of, name, of);
+      if (typeof member !== "function") return member;
+      return async (...args: unknown[]) => {
+        if (name === "createKeyRecord") await opened;
+        return await member.apply(of, args);
+      };
+    },
+  });
+  return {
+    ...ctx,
+    repoContext: { ...ctx.repoContext, signalWaits: { ...waits, store } },
+  };
+}
+
 async function runsOf(
   repo: ServeRepo,
   workflow: Workflow,
@@ -546,19 +572,22 @@ Deno.test({
         workflowGrant(["signal", "read"], workflow.name),
         SERVICE_RUN,
       ];
-      const here = serveCtx(repo, grants);
+      const bothAnswered = Promise.withResolvers<void>();
+      const racing = () =>
+        holdingWaits(serveCtx(repo, grants), bothAnswered.promise);
+      const here = racing();
       const answers: Record<string, unknown>[] = [];
       let other: ReturnType<typeof serveCtx> | undefined;
       const host = startProcessHost<"signal", Record<string, unknown>>(
         "second-serve",
         (post) => {
-          const ctx = serveCtx(repo, grants);
+          const ctx = racing();
           other = ctx;
           return () => {
             signalByKey(ctx, workflow.name, "PR-7", {
               title: "From two",
               verdict: "ship",
-            })
+            }, { awaitRuns: false })
               .then((frames) => post(replyOf(frames)))
               .catch((error) => post({ error: String(error) }));
           };
@@ -571,11 +600,12 @@ Deno.test({
           await signalByKey(here, workflow.name, "PR-7", {
             title: "From one",
             verdict: "ship",
-          }),
+          }, { awaitRuns: false }),
         ));
         await waitFor(() => answers.length === 2, "both serves answer");
       } finally {
         host.terminate();
+        bothAnswered.resolve();
       }
 
       assertEquals(
@@ -638,18 +668,23 @@ Deno.test({
         const [, ...frames] = await Promise.all([
           sweepSignalStarts(ctx),
           ...items.map((scope) =>
-            signalByKey(ctx, workflow.name, scope, { title, verdict: "ship" })
+            signalByKey(ctx, workflow.name, scope, { title, verdict: "ship" }, {
+              awaitRuns: false,
+            })
           ),
         ]);
         return frames.map(replyOf);
       };
-      const here = serveCtx(repo, grants);
+      const bothAnswered = Promise.withResolvers<void>();
+      const racing = () =>
+        holdingWaits(serveCtx(repo, grants), bothAnswered.promise);
+      const here = racing();
       const answers: Record<string, unknown>[] = [];
       let other: ReturnType<typeof serveCtx> | undefined;
       const host = startProcessHost<"race", Record<string, unknown>[]>(
         "second-serve",
         (post) => {
-          const ctx = serveCtx(repo, grants);
+          const ctx = racing();
           other = ctx;
           return () => {
             race(ctx, "From two").then(post)
@@ -667,6 +702,7 @@ Deno.test({
         );
       } finally {
         host.terminate();
+        bothAnswered.resolve();
       }
 
       const told = JSON.stringify(answers);

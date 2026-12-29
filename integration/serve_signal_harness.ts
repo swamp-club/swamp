@@ -90,25 +90,30 @@ function tracked<T extends object>(target: T, calls: { pending: number }): T {
   });
 }
 
+/** counts the calls a run makes into these repositories, for `settled` */
+export function trackedRepoContext<T extends ServeRepo["repoContext"]>(
+  repoContext: T,
+  calls: { pending: number },
+): T {
+  const waits = repoContext.signalWaits;
+  assert(waits?.supported);
+  return {
+    ...repoContext,
+    workflowRepo: tracked(repoContext.workflowRepo, calls),
+    workflowRunRepo: tracked(repoContext.workflowRunRepo, calls),
+    signalWaits: { ...waits, store: tracked(waits.store, calls) },
+  };
+}
+
 export function serveCtx(
   repo: ServeRepo,
   grants: Grant[],
   audit?: AuditEvent[],
 ): TrackedCtx {
   const calls = { pending: 0 };
-  const waits = repo.repoContext.signalWaits;
-  assert(waits?.supported);
   return {
     ...ctxWith(
-      {
-        ...repo,
-        repoContext: {
-          ...repo.repoContext,
-          workflowRepo: tracked(repo.repoContext.workflowRepo, calls),
-          workflowRunRepo: tracked(repo.repoContext.workflowRunRepo, calls),
-          signalWaits: { ...waits, store: tracked(waits.store, calls) },
-        },
-      },
+      { ...repo, repoContext: trackedRepoContext(repo.repoContext, calls) },
       grants,
       audit ? { audit } : {},
     ),

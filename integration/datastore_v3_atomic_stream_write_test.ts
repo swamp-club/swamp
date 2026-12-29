@@ -510,3 +510,35 @@ Deno.test("DurableWriteBatch: an aborted unsynced write leaves the old file and 
     ]);
   });
 });
+
+Deno.test("DurableWriteBatch: an unsynced write aborted at any moment lands whole or leaves no temp file", async () => {
+  await withTempDir(async (dir) => {
+    const batch = new DurableWriteBatch({ sync: false });
+    const landed = ["raw"];
+    let aborted = 0;
+    try {
+      await batch.write(join(dir, "raw"), new Uint8Array([1]), signal());
+      for (let i = 0; i < 240; i++) {
+        const stop = new AbortController();
+        const name = `write-${i}`;
+        // a write that ends before its abort is seen has landed
+        const writing = batch.write(
+          join(dir, name),
+          new Uint8Array(8),
+          stop.signal,
+        ).then(() => landed.push(name), () => aborted++);
+        // each count of turns aborts it at another point of the write
+        for (let turn = 0; turn < i % 12; turn++) await Promise.resolve();
+        stop.abort();
+        await writing;
+      }
+    } finally {
+      batch.discard();
+    }
+    assert(aborted > 0, "no write was aborted");
+    assertEquals(
+      [...Deno.readDirSync(dir)].map((e) => e.name).sort(),
+      landed.sort(),
+    );
+  });
+});
