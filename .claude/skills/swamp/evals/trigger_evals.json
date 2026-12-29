@@ -408,5 +408,15 @@
     "query": "Set up a lights-off pipeline with the @swamp/factory kit: webhook intake, AI triage, Discord output",
     "should_trigger": true,
     "note": "factory guide"
+  },
+  {
+    "query": "Where is the swamp documentation on worker fleets?",
+    "should_trigger": true,
+    "note": "manual index — documentation request"
+  },
+  {
+    "query": "Find me the page in the swamp manual about shell completions",
+    "should_trigger": true,
+    "note": "manual index — no bundled guide covers it"
   }
 ]

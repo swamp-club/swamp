@@ -442,5 +442,11 @@
     "guide": "factory",
     "answerable_from_guide": true,
     "note": "step 8: build a swamp app"
+  },
+  {
+    "query": "Which page of the swamp manual explains how swamp works end-to-end?",
+    "guide": "architecture",
+    "answerable_from_guide": true,
+    "note": "Conceptual References section links the How Swamp Works page"
   }
 ]
