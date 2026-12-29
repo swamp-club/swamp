@@ -234,7 +234,7 @@ export function parseRoute(pathname: string): RouteState {
       if (
         sub === "data" && subItem !== undefined &&
         versionsSegment === "versions" && version !== undefined &&
-        idSegment === "id" && dataId !== undefined
+        idSegment === "id" && dataId !== undefined && rest.length === 4
       ) {
         return {
           view: "workflows",

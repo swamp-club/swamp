@@ -551,6 +551,7 @@ Deno.test("runData: a truncated or malformed link lands on the run", () => {
       "/dashboard/workflows/w/runs/r1/data/log/versions/2",
       "/dashboard/workflows/w/runs/r1/data/log/versions/2/id",
       "/dashboard/workflows/w/runs/r1/data/log/versions/0/id/x",
+      "/dashboard/workflows/w/runs/r1/data/log/versions/2/id/x/extra",
       "/dashboard/workflows/w/runs/r1/data/log/versions/two/id/x",
       "/dashboard/workflows/w/runs/r1/data/log/versions/2/id/%E0%A4%A",
     ]

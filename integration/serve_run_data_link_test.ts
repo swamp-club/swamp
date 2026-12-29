@@ -36,7 +36,9 @@ import { stepArtifactLink } from "../packages/dashboard/src/views/artifact_links
 import type { ArtifactRef } from "../packages/dashboard/src/views/data_item.ts";
 import {
   itemFromQueryReply,
+  reportJsonVersionsQuery,
   runDataQuery,
+  versionsFromQueryReply,
 } from "../packages/dashboard/src/views/run_data.ts";
 
 await initializeLogging({});
@@ -80,7 +82,7 @@ async function deletedBehaviorLog(
   return ref;
 }
 
-/** what the page a step's link opens reads, or null for no such item */
+/** null when no such item answers; undefined when its content is not on this host */
 async function openStepItem(
   repo: ServeRepo,
   ref: ArtifactRef,
@@ -150,5 +152,27 @@ Deno.test("serve run data: a caller who may not read the recorded owner gets no 
       "secret-ish",
     );
     assertEquals(await openStepItem(repo, ref, reader("someone-else")), null);
+  });
+});
+
+Deno.test("serve run data: an older report's JSON half is still among the versions the page pairs from", async () => {
+  await withServeRepo(async (repo) => {
+    const { id, name } = await saveModel(repo, "reporter");
+    await writeLog(repo, { id, name }, "older");
+    await writeLog(repo, { id, name }, "newer");
+
+    const frames = await sendRequest(createServeCtx(repo), {
+      type: "data.query",
+      id: crypto.randomUUID(),
+      payload: reportJsonVersionsQuery(id, "log"),
+    });
+    assertEquals(errorFrame(frames), undefined, JSON.stringify(frames));
+    const reply = frames.find((frame) => frame.type === "data.query");
+    assertEquals(
+      versionsFromQueryReply(reply?.payload)
+        .map((v) => [v.version, v.isLatest])
+        .sort(),
+      [[1, false], [2, true]],
+    );
   });
 });

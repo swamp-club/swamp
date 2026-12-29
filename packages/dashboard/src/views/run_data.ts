@@ -81,7 +81,12 @@ export function reportJsonVersionsQuery(
   jsonName: string,
 ): DataQueryRequest {
   return {
-    predicate: `modelId == ${literal(modelId)} && name == ${literal(jsonName)}`,
+    // naming version is what makes data.query answer more than the latest
+    predicate: [
+      `modelId == ${literal(modelId)}`,
+      `name == ${literal(jsonName)}`,
+      "version > 0",
+    ].join(" && "),
     select: VERSION_SELECT,
     limit: VERSIONS_LIMIT,
   };

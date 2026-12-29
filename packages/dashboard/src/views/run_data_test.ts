@@ -163,7 +163,7 @@ Deno.test("reportJsonVersionsQuery and reportJsonContentQuery: read the JSON hal
   const versions = reportJsonVersionsQuery("m-1", "summary-json");
   assertEquals(
     versions.predicate,
-    'modelId == "m-1" && name == "summary-json"',
+    'modelId == "m-1" && name == "summary-json" && version > 0',
   );
   assertEquals(
     versions.select,
