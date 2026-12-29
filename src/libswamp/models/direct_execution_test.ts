@@ -815,6 +815,139 @@ Deno.test("resolveOrCreateDefinition: removes stale keys when globalArgs change"
   }
 });
 
+async function runLeavingOut(options: {
+  stored: Record<string, unknown>;
+  inputs: Record<string, unknown>;
+  globalArgs?: Record<string, unknown>;
+  auto?: boolean;
+  method?: string;
+}) {
+  const modelDef = createTestModelDef(
+    z.object({
+      region: z.string().optional(),
+      force: z.boolean().optional(),
+      host: z.string().optional(),
+    }),
+    { run: z.object({}), connect: z.object({ host: z.string() }) },
+  );
+  const type = ModelType.create("test/model");
+  const definition = Definition.create({
+    name: "existing-model",
+    type: "test/model",
+    typeVersion: "2026.01.01.1",
+    globalArguments: options.stored,
+  });
+  const saved: unknown[] = [];
+  let autoChecks = 0;
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve({ definition, type }),
+      getModelDef: () => modelDef,
+      saveDefinition: (_type, def) => {
+        saved.push({ ...def.globalArguments });
+        return Promise.resolve();
+      },
+      getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
+      isAutoDefinition: () => {
+        autoChecks++;
+        return Promise.resolve(options.auto ?? true);
+      },
+    },
+    "test/model",
+    "existing-model",
+    options.method ?? "run",
+    options.inputs,
+    type,
+    modelDef,
+    options.globalArgs,
+  );
+  assert(result.ok);
+  return {
+    ranWith: result.definition.globalArguments as Record<string, unknown>,
+    updated: result.globalArgsUpdated,
+    saved,
+    autoChecks,
+  };
+}
+
+const LEFT_OUT_STORED = { region: "us", force: true };
+
+for (
+  const [form, given] of [
+    ["inputs", { inputs: { region: "us" } }],
+    ["globalArgs", { inputs: {}, globalArgs: { region: "us" } }],
+  ] as const
+) {
+  Deno.test(`resolveOrCreateDefinition: a global argument left out of ${form} is dropped from an auto-definition though the given one is unchanged`, async () => {
+    const run = await runLeavingOut({ stored: LEFT_OUT_STORED, ...given });
+    assertEquals(run.ranWith, { region: "us" });
+    assertEquals(run.saved, [{ region: "us" }]);
+    assertEquals(run.updated, true);
+  });
+}
+
+Deno.test("resolveOrCreateDefinition: a definition someone wrote keeps the global arguments a run leaves out while the given ones match", async () => {
+  const run = await runLeavingOut({
+    stored: LEFT_OUT_STORED,
+    inputs: { region: "us" },
+    auto: false,
+  });
+  assertEquals(run.ranWith, LEFT_OUT_STORED);
+  assertEquals(run.saved, []);
+  assertEquals(run.updated, false);
+});
+
+Deno.test("resolveOrCreateDefinition: a run giving no global arguments keeps an auto-definition's stored ones", async () => {
+  for (const globalArgs of [undefined, {}]) {
+    const run = await runLeavingOut({
+      stored: LEFT_OUT_STORED,
+      inputs: {},
+      globalArgs,
+    });
+    assertEquals(run.ranWith, LEFT_OUT_STORED);
+    assertEquals(run.saved, []);
+  }
+});
+
+Deno.test("resolveOrCreateDefinition: a run giving every stored global argument unchanged never asks whether the definition is auto-created", async () => {
+  const run = await runLeavingOut({
+    stored: LEFT_OUT_STORED,
+    inputs: { region: "us", force: true },
+  });
+  assertEquals(run.saved, []);
+  assertEquals(run.autoChecks, 0);
+});
+
+Deno.test("resolveOrCreateDefinition: a global argument the method's own argument hides is not left out by inputs, but is by globalArgs", async () => {
+  const stored = { region: "us", host: "a" };
+  const inputs = await runLeavingOut({
+    stored,
+    method: "connect",
+    inputs: { region: "us", host: "b" },
+  });
+  assertEquals(inputs.ranWith, stored);
+  assertEquals(inputs.saved, []);
+
+  for (const region of ["us", "eu"]) {
+    const replaced = await runLeavingOut({
+      stored: { ...stored, force: true },
+      method: "connect",
+      inputs: { region, host: "b" },
+    });
+    assertEquals(replaced.ranWith, { region, host: "a" });
+    assertEquals(replaced.saved, [{ region, host: "a" }]);
+  }
+
+  const explicit = await runLeavingOut({
+    stored,
+    method: "connect",
+    inputs: { host: "b" },
+    globalArgs: { region: "us" },
+  });
+  assertEquals(explicit.ranWith, { region: "us" });
+  assertEquals(explicit.saved, [{ region: "us" }]);
+});
+
 Deno.test("resolveOrCreateDefinition: rejects type mismatch", async () => {
   const modelDef = createTestModelDef(
     z.object({ region: z.string() }),
@@ -1781,6 +1914,42 @@ Deno.test("resolveOrCreateDefinition: with lockDir race loser removes global arg
     }
     assertEquals(saved.length, 1);
     assertEquals(saved[0].globalArguments, { message: "b" });
+  });
+});
+
+Deno.test("resolveOrCreateDefinition: with lockDir race loser removes a global arg it leaves out though the one it gives matches", async () => {
+  await withTempDir(async (lockDir) => {
+    const modelDef = createTestModelDef(
+      z.object({ message: z.string(), force: z.boolean().optional() }),
+      { record: z.object({ label: z.string() }) },
+    );
+    const resolvedType = ModelType.create("test/model");
+    const winnerDef = Definition.create({
+      name: "shared",
+      type: "test/model",
+      typeVersion: "2026.01.01.1",
+      globalArguments: { message: "a", force: true },
+    });
+    const saved: Definition[] = [];
+
+    const result = await resolveOrCreateDefinition(
+      {
+        ...raceLoserDeps(winnerDef, resolvedType, modelDef, saved),
+        isAutoDefinition: () => Promise.resolve(true),
+      },
+      "test/model",
+      "shared",
+      "record",
+      { label: "b" },
+      resolvedType,
+      modelDef,
+      { message: "a" },
+      lockDir,
+    );
+
+    assert(result.ok);
+    assertEquals(result.definition.globalArguments, { message: "a" });
+    assertEquals(saved.map((d) => d.globalArguments), [{ message: "a" }]);
   });
 });
 

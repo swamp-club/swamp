@@ -28,6 +28,9 @@ task:
   inspect them.
 - Inputs are routed between global args and method args using the type's schemas
   (method args take precedence on ambiguous keys).
+- A step that gives any global argument must give all it needs: ones it leaves
+  out are dropped from the auto-created definition. A step that gives none keeps
+  the stored ones.
 - An optional `globalArgs` field passes global arguments explicitly, bypassing
   the implicit routing. When present, `inputs` are treated as method arguments
   only. `globalArgs` is only valid with direct type execution.

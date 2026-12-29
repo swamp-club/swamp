@@ -123,6 +123,8 @@ export function createDirectTypeResolver(
         saveDefinition: (type, def) => autoDefRepo.save(type, def),
         getDefinitionPath: (type, id) =>
           autoDefRepo.getPath(type, id as DefinitionId),
+        isAutoDefinition: (definition, type) =>
+          repoContext.definitionRepo.isAutoDefinition(definition, type),
         orphansReconnectable: repoContext.commitLog === undefined,
         datastoreUnchecked: () => unchecked,
         unreadableDefinitions: unreadableDefinitionsLookup(

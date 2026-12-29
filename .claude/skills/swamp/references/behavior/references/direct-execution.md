@@ -26,6 +26,11 @@ ambiguous keys, unknown keys are rejected.
 **Subsequent runs:** finds the existing definition, verifies the type matches
 (safety check), and runs. No new definition created.
 
+**Give every global argument each run.** Giving some replaces the whole stored
+set, so one you leave out (such as `force=true`) no longer applies. Giving none
+keeps the stored set. Values in a hand-written `models/` definition still apply
+when left out, as long as the ones you give match it.
+
 ## Storage
 
 Auto-created definitions live in `.swamp/auto-definitions/{type}/{name}.yaml`.

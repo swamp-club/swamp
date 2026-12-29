@@ -455,6 +455,14 @@ the places it skipped, so nothing it did not check is evaluated.
 differ from the stored definition, the definition is updated and saved. This
 way parameterized workflows that vary inputs per run always use current values.
 
+A run that gives any global argument gives the whole set: a stored one it leaves
+out is dropped from an auto-created definition, even when the given ones are
+unchanged. A run that gives none keeps the stored set. A definition in `models/`
+still supplies what the run leaves out as long as the given values match it,
+since someone wrote those values. A global argument the method's own argument of
+the same name hides cannot be given through `--input`, so a run that routes its
+inputs never drops it. `workflow validate` follows the same rules.
+
 **Storage:** Auto-created definitions live in `.swamp/auto-definitions/`, not
 `models/`. They give behavior data an ownership boundary without a hand-written
 definition file. They are local runtime state, are not tracked in git, and do
