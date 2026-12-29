@@ -573,10 +573,11 @@ layout, the extensions root resolved elsewhere (an extension whose typed entries
 resolve under the swamp repo dir keeps the repo dir as its root). Under
 `paths.base: manifest` the content hash labels files from the manifest
 directory, so it matches CI in any folder or worktree of the swamp repo (the
-package cache stays per folder). Otherwise pass
-`--extensions-dir path/to/extension`, or run the dry run inside the extension
-directory (`swamp repo init --quiet --tool none` there first if it has no
-`.swamp.yaml`).
+package cache stays per folder), unless the extension uses files, a `deno.json`
+or a lock from outside its folder, which CI's layout may lack. Without
+`paths.base: manifest`, pass `--extensions-dir path/to/extension`, or run the
+dry run inside the extension directory (`swamp repo init --quiet --tool none`
+there first if it has no `.swamp.yaml`).
 
 ### Opportunistic package cache
 
