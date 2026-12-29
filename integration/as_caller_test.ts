@@ -87,6 +87,14 @@ const may = (
   pattern: string,
 ) => grant({ actions: [action], resource: { kind, pattern } });
 
+/** the same for the person who resumes a run that `caller` started */
+const mayOther = (...[action, kind, pattern]: Parameters<typeof may>) =>
+  grant({
+    subject: { kind: "user", name: "other" },
+    actions: [action],
+    resource: { kind, pattern },
+  });
+
 const ADMIN = may("admin", "access", "*");
 const ASK = may("run", "model", "asker");
 
@@ -894,10 +902,54 @@ Deno.test("asCaller: a resumed run acts for its starter, and never lends their r
     );
   assertSeesOnlyOpen(await resumedBy());
   assertSeesOnlyOpen(await resumedBy(startedBy("caller")));
-  assertStringIncludes(
-    await resumedBy(startedBy("someone-else")),
-    "is not available",
-  );
+  // someone else who may read neither
+  assert(!(await resumedBy(startedBy("someone-else"))).includes("-item"));
+});
+
+/** `caller` started it and may read a and b; `other` resumed it and may read b and c */
+const HELD_TO_BOTH = [
+  ASK,
+  ...["a-*", "b-*"].map((pattern) => may("read", "data", pattern)),
+  ...["b-*", "c-*"].map((pattern) => mayOther("read", "data", pattern)),
+];
+
+Deno.test("asCaller: a run someone else resumed reaches only what both people may read", async () => {
+  const seen: Record<string, string> = {};
+  await withAsker({
+    act: async (asCaller) => {
+      seen.request = text(
+        await asCaller.request("data.query", { predicate: ALL }),
+      );
+      seen.tool = text(
+        await asCaller.callTool("data_query", { predicate: ALL }),
+      );
+      seen.ran = text(await asCaller.runModel(RUN_TOOL));
+    },
+    tool: async (context) => {
+      seen.within = text(await context.queryData!(ALL));
+    },
+  }, async ({ repo, askWithin }) => {
+    for (const name of ["a", "b", "c"]) {
+      await saveData(
+        repo,
+        await saveModel(repo, `${name}-one`),
+        `${name}-item`,
+      );
+    }
+    await askWithin(
+      [
+        ...HELD_TO_BOTH,
+        may("run", "model", "tool"),
+        mayOther("run", "model", "tool"),
+      ],
+      (ctx) => resumeRunVaultScope(ctx, recordedRun(), startedBy("other")),
+    );
+  });
+  assertStringIncludes(seen.ran, '"ok":true');
+  for (const how of ["request", "tool", "within"]) {
+    assertStringIncludes(seen[how], "b-item", how);
+    assert(!/[ac]-item/.test(seen[how]), `${how}: ${seen[how]}`);
+  }
 });
 
 Deno.test("asCaller: a run with no recorded starter is refused", async () => {
@@ -966,6 +1018,169 @@ Deno.test("asCaller: a run started inside another's scope acts for its own start
     assertSeesOnlyOpen(seen);
   });
 });
+
+/** what a run that `caller` started and `other` resumed says of a request and a tool */
+async function resumedByOther(
+  grants: Grant[],
+  scope: (ctx: RunVaultScopeContext) => RunVaultScopeContext = (ctx) => ctx,
+  { run = recordedRun(), resumer = startedBy("other"), between = () => {} }: {
+    run?: Parameters<typeof resumeRunVaultScope>[1];
+    resumer?: RunPrincipalInputs;
+    between?: () => void;
+  } = {},
+): Promise<{ said: string[]; toolRan: number }> {
+  const said: string[] = [];
+  let toolRan = 0;
+  await withAsker({
+    act: async (asCaller) => {
+      for (const next of [between, () => {}]) {
+        said.push(
+          text(await asCaller.request("data.query", { predicate: ALL })),
+          text(await asCaller.runModel(RUN_TOOL)),
+        );
+        next();
+      }
+    },
+    tool: () => Promise.resolve(void toolRan++),
+  }, async ({ repo, askWithin }) => {
+    await saveTwo(repo);
+    try {
+      await askWithin(
+        grants,
+        (ctx) => resumeRunVaultScope(scope(ctx), run, resumer),
+      );
+    } catch (error) {
+      said.push(error instanceof Error ? error.message : String(error));
+    }
+  });
+  return { said, toolRan };
+}
+
+const TOOL = ["run", "model", "tool"] as const;
+
+Deno.test("asCaller: a tool runs in a run someone else resumed only if both people may run it", async () => {
+  const run = async (...grants: Grant[]) =>
+    (await resumedByOther(grants)).toolRan > 0;
+  assert(await run(may(...TOOL), mayOther(...TOOL)));
+  assert(!(await run(may(...TOOL))));
+  assert(!(await run(mayOther(...TOOL))));
+  // an admin holds no grant to run it, and may
+  assert(await run(ADMIN, mayOther(...TOOL)));
+  assert(await run(may(...TOOL), mayOther("admin", "access", "*")));
+  assert(!(await run(ADMIN)));
+});
+
+Deno.test("asCaller: an admin who resumes a run adds no limit, and one who started it is held to who resumed it", async () => {
+  const byAdmin = await resumedByOther([
+    ...READS_OPEN,
+    mayOther("admin", "access", "*"),
+  ]);
+  assertSeesOnlyOpen(byAdmin.said[0]);
+  const ofAdmin = await resumedByOther([
+    ADMIN,
+    mayOther("read", "data", "open-*"),
+  ]);
+  assertSeesOnlyOpen(ofAdmin.said[0]);
+});
+
+Deno.test("asCaller: a deny on whoever resumed the run holds", async () => {
+  const { said } = await resumedByOther([
+    may("read", "data", "*"),
+    mayOther("read", "data", "*"),
+    grant({
+      subject: { kind: "user", name: "other" },
+      effect: "deny",
+      actions: ["read"],
+      resource: { kind: "data", pattern: "closed-*" },
+    }),
+  ]);
+  assertSeesOnlyOpen(said[0]);
+});
+
+Deno.test("asCaller: a run with no recorded starter is refused whoever resumes it", async () => {
+  const { said } = await resumedByOther(
+    [mayOther("admin", "access", "*")],
+    undefined,
+    { run: { id: "run-1" } },
+  );
+  assertStringIncludes(said.join(), "who started this run");
+});
+
+for (const whose of ["caller", "other"]) {
+  for (const when of ["before", "while"]) {
+    Deno.test(`asCaller: ${whose}'s token revoked ${when} a run that other resumed does its work ends its rights`, async () => {
+      const token = (who: string) => ({
+        name: `ci-${who}`,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        principalId: `user:${who}`,
+      });
+      let revoked = when === "before" ? `ci-${whose}` : "";
+      const recorded = recordedRun();
+      const { said, toolRan } = await resumedByOther(
+        ["caller", "other"].flatMap((name) => {
+          const subject = { kind: "user" as const, name };
+          return [
+            grant({
+              subject,
+              actions: ["read"],
+              resource: { kind: "data", pattern: "*" },
+            }),
+            grant({
+              subject,
+              actions: ["run"],
+              resource: { kind: "model", pattern: "tool" },
+            }),
+          ];
+        }),
+        (ctx) => ({
+          ...ctx,
+          tokenTtlMs: 0,
+          readTokenRecord: (name) =>
+            Promise.resolve({
+              ...token(name.slice("ci-".length)),
+              state: name === revoked ? "revoked" : "active",
+              collectives: [],
+              groups: [],
+              // expiry alone ends nothing
+              expiresAt: "2026-01-02T00:00:00.000Z",
+              vaultName: "_token-secrets",
+              secretKey: "server-token",
+            } as unknown as ServerToken),
+        }),
+        {
+          run: {
+            ...recorded,
+            triggeringPrincipal: {
+              ...recorded.triggeringPrincipal,
+              tokenBinding: token("caller"),
+            },
+          },
+          resumer: {
+            source: "token",
+            principal: { kind: "user", id: "other" },
+            tokenBinding: token("other"),
+            idpGroups: [],
+            collectives: [],
+          },
+          between: () => void (revoked = `ci-${whose}`),
+        },
+      );
+      const reason = `was ${
+        whose === "caller" ? "started" : "resumed"
+      } with is no longer valid`;
+      if (when === "before") {
+        assertEquals([said.length, toolRan], [1, 0]);
+        assertStringIncludes(said[0], reason);
+        return;
+      }
+      assertStringIncludes(said[0], "closed-item");
+      assertStringIncludes(said[1], '"ok":true');
+      assertStringIncludes(said[2], reason);
+      assertStringIncludes(said[3], '"ok":false');
+      assertEquals(toolRan, 1);
+    });
+  }
+}
 
 Deno.test("asCaller: a token revoked while the method runs ends its rights", async () => {
   let state: ServerToken["state"] = "active";

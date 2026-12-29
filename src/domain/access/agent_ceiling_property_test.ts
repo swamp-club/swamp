@@ -284,3 +284,190 @@ Deno.test("agent ceiling: explain allows an agent exactly when decide does", () 
     { numRuns: 1000 },
   );
 });
+
+const OPEN = Ceiling.parse({
+  version: 1,
+  ceiling: ["workflow", "model", "data"].map((kind) => ({
+    resource: `${kind}:*`,
+    actions: kind === "workflow"
+      ? ["approve", "read", "run", "signal"]
+      : kind === "model"
+      ? ["read", "run"]
+      : ["read"],
+  })),
+});
+
+/** often wide enough that two people share something */
+const arbPersonsGrants = fc.tuple(fc.subarray([...KINDS]), arbGrants).map((
+  [wide, grants],
+): Grant[] => [
+  ...wide.map((kind): Grant => ({
+    ...ADMIN,
+    id: `wide-${kind}`,
+    actions: ["read", "run"],
+    resource: { kind, pattern: "*" },
+  })),
+  ...grants,
+]);
+
+/** the grants of two people, and an agent of alice's that is also held to bob */
+const arbPair = fc.record({
+  alice: arbPersonsGrants,
+  bob: arbPersonsGrants,
+  ceiling: fc.oneof(fc.constant(OPEN), arbCeiling),
+  aliceClient: arbClient,
+  bobClient: arbClient,
+  integration: fc.oneof(fc.constant(OPEN), arbCeiling),
+});
+
+type Pair = typeof arbPair extends fc.Arbitrary<infer T> ? T : never;
+
+function pairOf(input: Pair) {
+  const person = (id: string, client: string | undefined): AccessPrincipal => ({
+    principal: { kind: "user", id },
+    collectives: [],
+    groups: [],
+    client,
+    delegation: client === "integration:app" ? "d" : undefined,
+    agent: undefined,
+  });
+  const alice = person("alice", input.aliceClient);
+  const bob = person("bob", input.bobClient);
+  const bobs = input.bob.map((grant) => ({
+    ...grant,
+    id: `bob-${grant.id}`,
+    subject: { kind: "user" as const, name: "bob" },
+  }));
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot(
+      [...input.alice, ...bobs],
+      [],
+      createConditionEvaluator(),
+    ),
+    {
+      agents: {
+        standingOf: (agent) => ({
+          kind: "active",
+          ceiling: input.ceiling,
+          ...(agent === "for-both" ? { alsoHeldTo: bob } : {}),
+        }),
+      },
+      integrations: {
+        standingOf: () => ({ kind: "active", ceiling: input.integration }),
+      },
+      delegations: {
+        standingOf: () => ({ kind: "standing", ceiling: input.integration }),
+        recordOf: () => ({ integrationId: "app" }) as DelegationRecord,
+      },
+    },
+  );
+  return {
+    service,
+    alone: { ...alice, agent: "for-alice" },
+    both: { ...alice, agent: "for-both" },
+    bob,
+    grants: input.alice,
+  };
+}
+
+const arbAction = fc.constantFrom(...ActionSchema.options);
+const allows = (decision: { effect: string } | null | undefined) =>
+  decision?.effect === "allow";
+
+Deno.test("agent held to a second person: decide and explain allow exactly what the agent may alone and the second person may too", () => {
+  let allowed = 0, heldBack = 0;
+  fc.assert(
+    fc.property(arbPair, arbAction, arbResource, (input, action, resource) => {
+      const { service, alone, both, bob } = pairOf(input);
+      const mayAlone = allows(service.decide(alone, action, resource));
+      const expected = mayAlone && served(service, bob, action, resource);
+      assertEquals(allows(service.decide(both, action, resource)), expected);
+      assertEquals(
+        allows(service.explain(both, action, resource)[0]),
+        expected,
+      );
+      if (expected) allowed++;
+      else if (mayAlone) heldBack++;
+    }),
+    { numRuns: 8000 },
+  );
+  assert(allowed > 50 && heldBack > 50, `${allowed} and ${heldBack}`);
+});
+
+Deno.test("agent held to a second person: decideAll allows exactly what the agent may alone and the second person may too", () => {
+  fc.assert(
+    fc.property(
+      arbPair,
+      arbAction,
+      fc.constantFrom(...KINDS),
+      (input, action, kind) => {
+        const { service, alone, both, bob } = pairOf(input);
+        assertEquals(
+          allows(service.decideAll(both, action, kind)),
+          allows(service.decideAll(alone, action, kind)) &&
+            servedAll(service, bob, action, kind),
+        );
+      },
+    ),
+    { numRuns: 8000 },
+  );
+});
+
+Deno.test("agent held to a second person: an undecided request of theirs is a refusal, never left open", () => {
+  fc.assert(
+    fc.property(arbPair, arbAction, arbResource, (input, action, resource) => {
+      const { service, both, bob } = pairOf(input);
+      if (served(service, bob, action, resource)) return;
+      assertEquals(service.decide(both, action, resource)?.effect, "deny");
+    }),
+    { numRuns: 2000 },
+  );
+});
+
+Deno.test("agent held to a second person: nothing is offered of a kind that they could do nothing with", () => {
+  const could = (
+    service: GrantBasedAccessDecisionService,
+    person: AccessPrincipal,
+    action: Action,
+    kind: ResourceKind,
+  ) =>
+    service.hasAnyGrantForKind(person, action, kind) ||
+    adminFallbackDecision(service, person) !== null;
+  fc.assert(
+    fc.property(
+      arbPair,
+      arbAction,
+      fc.constantFrom(...KINDS),
+      (input, action, kind) => {
+        const { service, alone, both, bob, grants } = pairOf(input);
+        const bobCould = could(service, bob, action, kind);
+        assertEquals(
+          service.hasAnyGrantForKind(both, action, kind),
+          service.hasAnyGrantForKind(alone, action, kind) && bobCould,
+        );
+        for (const grant of grants) {
+          if (grant.resource.kind !== kind) continue;
+          assertEquals(
+            service.grantUsableThroughClient(both, grant, action),
+            service.grantUsableThroughClient(alone, grant, action) && bobCould,
+          );
+        }
+      },
+    ),
+    { numRuns: 8000 },
+  );
+});
+
+Deno.test("agent held to a second person: a refusal through them names no grant of theirs", () => {
+  fc.assert(
+    fc.property(arbPair, arbAction, arbResource, (input, action, resource) => {
+      const { service, both } = pairOf(input);
+      const told = [
+        service.decide(both, action, resource),
+        ...service.explain(both, action, resource),
+      ];
+      assert(!JSON.stringify(told).includes("bob"));
+    }),
+    { numRuns: 1000 },
+  );
+});

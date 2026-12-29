@@ -17,10 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { AccessPrincipal } from "./access_decision_service.ts";
 import type { Ceiling } from "./ceiling.ts";
 
 export type AgentStanding =
-  | { readonly kind: "active"; readonly ceiling: Ceiling }
+  | {
+    readonly kind: "active";
+    readonly ceiling: Ceiling;
+    /** someone besides the caller who must also be allowed what the agent does */
+    readonly alsoHeldTo?: AccessPrincipal;
+  }
   | { readonly kind: "unknown" };
 
 /** read at each decision, so a narrowed or removed agent applies at once */
@@ -30,3 +36,4 @@ export interface AgentLookup {
 
 export const AGENT_CEILING_GRANT_ID = "builtin:agent-ceiling";
 export const AGENT_UNKNOWN_GRANT_ID = "builtin:agent-unknown";
+export const AGENT_ALSO_HELD_GRANT_ID = "builtin:agent-also-held";
