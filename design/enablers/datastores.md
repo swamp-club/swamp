@@ -13980,6 +13980,22 @@ project. Setup moves the namespace's records and gives a
   refuse.
 - The namespace holds no records and the remote root holds some.
 
+It gives the same warning when it moves the cache root's records. The warning's
+`moved` field says whose records went: `namespace`, `root` or `none`.
+
+**Tokens minted before the namespace** (swamp-club#6596). Their secrets stay at the
+bucket's root `_control/token-secrets/` until a token command or serve carries them
+into the namespace, so a move made before that would lose them. Setup reads the
+root through a sync service of its own and adopts a secret under the rules of
+`importRootTokenSecrets`, in memory, only when this repository's token records
+claim it (`root_token_secrets_adoption.ts`). A server token's record holds the
+SHA-256 of its secret, so another project's token of the same name is never taken.
+Enrollment tokens, and server tokens minted before the fingerprint existed, match
+by name alone. Secrets under an external key cannot be checked and are not
+adopted. Every other key at the root stays, since a carried pending run would
+execute, and `control_plane_left_behind` counts them when the namespace has no
+control plane of its own.
+
 **Bucket to bucket.** `isSameDatastoreTarget`
 (`src/domain/datastore/datastore_target.ts`) tells a move from a re-run by type,
 resolved path, resolved config and namespace. A re-run migrates nothing. Any
