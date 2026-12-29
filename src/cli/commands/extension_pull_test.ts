@@ -21,6 +21,7 @@ import { assertEquals, assertThrows } from "@std/assert";
 import { assertStringIncludes } from "@std/assert/string-includes";
 import {
   ConflictError,
+  dependencyConflictConfirmer,
   detectConflicts,
   type InstallContext,
   type InstallResult,
@@ -205,15 +206,44 @@ function stubResult(): InstallResult {
   };
 }
 
-async function pullWithConflict(answer: boolean): Promise<{
+const DEPENDENCY_REPLACEMENT = ExtensionReplacement.create({
+  name: "@test/dep",
+  current: {
+    version: "2026.09.23.1",
+    channel: "stable",
+    publishedChannel: "stable",
+  },
+  incoming: {
+    version: "2026.10.01.1",
+    channel: "stable",
+    publishedChannel: "stable",
+  },
+});
+
+const DEPENDENCY_HEADLINE =
+  "@test/dep: installed 2026.09.23.1 (stable) -> incoming 2026.10.01.1 (stable)";
+
+async function pullWithConflict(answer: boolean, options: {
+  /** the dependency upgrade meets existing files */
+  dependencyConflict?: boolean;
+  outputMode?: "log" | "json";
+  force?: boolean;
+} = {}): Promise<{
   out: string;
   result: InstallResult | undefined;
   installs: boolean[];
   asked: { question: string; details: string[] }[];
+  upgrades: string[];
+  /** the force the dependency upgrader was built with */
+  dependencyForce: boolean | undefined;
+  dependencyAnswers: boolean[];
 }> {
   const dir = await Deno.makeTempDir({ prefix: "swamp_pull_prompt_" });
   const installs: boolean[] = [];
   const asked: { question: string; details: string[] }[] = [];
+  const upgrades: string[] = [];
+  let dependencyForce: boolean | undefined;
+  const dependencyAnswers: boolean[] = [];
   const lines: string[] = [];
   const original = { log: console.log, info: console.info, warn: console.warn };
   const capture = (...args: unknown[]) =>
@@ -233,8 +263,8 @@ async function pullWithConflict(answer: boolean): Promise<{
       ),
       skillsDirs: [],
       repoDir: dir,
-      force: false,
-      outputMode: "log",
+      force: options.force ?? false,
+      outputMode: options.outputMode ?? "log",
       installPolicy: null,
       findMissing: undefined,
       alreadyPulled: new Set(),
@@ -242,6 +272,20 @@ async function pullWithConflict(answer: boolean): Promise<{
       confirm: (question, details) => {
         asked.push({ question, details });
         return Promise.resolve(answer);
+      },
+      buildDependencyUpgrader: (hooks) => {
+        dependencyForce = hooks.force;
+        return Promise.resolve(async (pulled) => {
+          upgrades.push(pulled.name);
+          if (options.dependencyConflict) {
+            dependencyAnswers.push(
+              await hooks.confirmConflict(
+                new ConflictError(["dep.ts"], [], DEPENDENCY_REPLACEMENT),
+              ),
+            );
+          }
+          return { updates: [], results: [] };
+        });
       },
       installExtensionFn: (_ref, c: InstallContext) => {
         installs.push(c.force);
@@ -270,8 +314,45 @@ async function pullWithConflict(answer: boolean): Promise<{
       await Deno.remove(dir, { recursive: true });
     }
   }
-  return { out: lines.join("\n"), result, installs, asked };
+  return {
+    out: lines.join("\n"),
+    result,
+    installs,
+    asked,
+    upgrades,
+    dependencyForce,
+    dependencyAnswers,
+  };
 }
+
+Deno.test("pullExtension: a dependency upgrade that would overwrite files asks on its own, after the parent's confirmed retry", async () => {
+  const { out, asked, dependencyForce, dependencyAnswers } =
+    await pullWithConflict(true, { dependencyConflict: true });
+  assertEquals(dependencyForce, false);
+  assertEquals(dependencyAnswers, [true]);
+  assertEquals(asked.length, 2);
+  assertEquals(asked[1], {
+    question: "Overwrite existing files?",
+    details: [
+      "  y = replace 2026.09.23.1 (stable) with 2026.10.01.1 (stable)",
+      "  N = keep this dependency as it is installed",
+    ],
+  });
+  assertEquals(out.split(DEPENDENCY_HEADLINE).length - 1, 1);
+});
+
+Deno.test("pullExtension: --force reaches the dependency upgrader, and JSON mode never asks about a dependency", async () => {
+  const { installs, asked, dependencyForce, dependencyAnswers } =
+    await pullWithConflict(true, {
+      dependencyConflict: true,
+      outputMode: "json",
+      force: true,
+    });
+  assertEquals(installs, [true]);
+  assertEquals(dependencyForce, true);
+  assertEquals(dependencyAnswers, [false]);
+  assertEquals(asked, []);
+});
 
 Deno.test("pullExtension: the overwrite prompt states the replacement once, then what y and N do", async () => {
   const { out, result, installs, asked } = await pullWithConflict(true);
@@ -289,6 +370,11 @@ Deno.test("pullExtension: the overwrite prompt states the replacement once, then
     out,
     "@test/ext@2026.10.01.1 is a beta release, and --channel was not passed",
   );
+});
+
+Deno.test("pullExtension: dependencies are upgraded once, after the confirmed retry installs", async () => {
+  assertEquals((await pullWithConflict(true)).upgrades, ["@test/ext"]);
+  assertEquals((await pullWithConflict(false)).upgrades, []);
 });
 
 Deno.test("pullExtension: answering N cancels without installing", async () => {
@@ -459,4 +545,38 @@ Deno.test("pullExtension: names a locked dependency that is not on disk", async 
       remedy: "install",
     },
   ]);
+});
+
+Deno.test("dependencyConflictConfirmer: with no terminal and no confirm seam the dependency stays without a prompt", async () => {
+  const rendered: string[][] = [];
+  const confirm = dependencyConflictConfirmer({
+    outputMode: "log",
+    renderer: { renderConflicts: (conflicts) => rendered.push(conflicts) },
+    isInteractive: () => false,
+  });
+  assertEquals(
+    await confirm(new ConflictError(["dep.ts"], [], DEPENDENCY_REPLACEMENT)),
+    false,
+  );
+  assertEquals(rendered, []);
+});
+
+Deno.test("dependencyConflictConfirmer: N says the dependency stays upgraded when only what it now needs conflicts", async () => {
+  const asked: string[][] = [];
+  const confirm = dependencyConflictConfirmer({
+    outputMode: "log",
+    renderer: { renderConflicts: () => {} },
+    confirm: (_question, details) => {
+      asked.push(details);
+      return Promise.resolve(false);
+    },
+  });
+  await confirm(new ConflictError(["added.ts"], []), {
+    name: "@test/dep",
+    version: "2026.10.01.1",
+  });
+  assertEquals(
+    asked[0][1],
+    "  N = leave these files; @test/dep stays at 2026.10.01.1 without an extension it now needs",
+  );
 });

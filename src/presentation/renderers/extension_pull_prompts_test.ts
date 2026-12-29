@@ -150,6 +150,17 @@ Deno.test("overwritePrompt: says what y and N do", () => {
   );
 });
 
+Deno.test("overwritePrompt: for a dependency, N keeps it installed as it is", () => {
+  assertEquals(
+    overwritePrompt(
+      replace(side("2026.09.23.1", "stable"), side("2026.10.01.1", "stable")),
+      false,
+      "keep this dependency as it is installed",
+    ).details[1],
+    "  N = keep this dependency as it is installed",
+  );
+});
+
 Deno.test("overwritePrompt: the same version is rewritten", () => {
   assertEquals(
     overwritePrompt(

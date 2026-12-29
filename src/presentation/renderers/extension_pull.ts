@@ -22,6 +22,7 @@ import type {
   ExtensionPullEvent,
   InstallResult,
   MissingDependency,
+  PullResult,
   UnoptedPrereleaseNotice,
 } from "../../libswamp/extensions/pull.ts";
 import type { ExtensionReplacement } from "../../domain/extensions/extension_replacement.ts";
@@ -29,6 +30,7 @@ import {
   replacementSummary,
   unoptedPrereleaseWarning,
 } from "./extension_pull_prompts.ts";
+import { pinsUnknownWarning } from "./extension_update.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
 import {
@@ -287,6 +289,107 @@ function renderInstallResultJson(result: InstallResult): void {
   }
 }
 
+function upgradeResultFor(
+  data: PullResult,
+  name: string,
+): InstallResult | undefined {
+  return data.dependencyUpgrades?.find((r) => r.name === name);
+}
+
+function renderDependencyUpdatesLog(data: PullResult): void {
+  const logger = getSwampLogger(["extension", "pull"]);
+  for (const u of data.dependencyUpdates ?? []) {
+    switch (u.status) {
+      case "updated":
+      case "kept_with_collision": {
+        if (u.status === "updated") {
+          logger
+            .info`Updated dependency ${u.name}: ${u.previousVersion} -> ${u.newVersion}`;
+        } else {
+          logger
+            .warn`Updated dependency ${u.name}: ${u.previousVersion} -> ${u.newVersion}, kept despite a type collision: ${u.error}`;
+        }
+        // its skill, safety and checksum warnings, as for a pulled dependency
+        const result = upgradeResultFor(data, u.name);
+        if (result) renderInstallResultLog(result);
+        break;
+      }
+      case "failed":
+        logger
+          .warn`Dependency ${u.name} stays at ${u.installedVersion}: ${u.error}`;
+        break;
+      case "not_found":
+        logger
+          .warn`Dependency ${u.name} stays at ${u.installedVersion}: not found in the registry`;
+        break;
+      case "held":
+        if (u.latestVersion) {
+          logger
+            .warn`Dependency ${u.name} held at ${u.installedVersion}, ${u.latestVersion} not applied: ${u.reason}`;
+        } else {
+          logger
+            .warn`Dependency ${u.name} held at ${u.installedVersion}: ${u.reason}`;
+        }
+        break;
+      case "update_available":
+        logger
+          .warn`Dependency ${u.name} stays at ${u.installedVersion}, ${u.latestVersion} not applied: ${u.reason}`;
+        break;
+    }
+  }
+  for (const pin of data.pinOverrides ?? []) {
+    logger
+      .warn`${data.name} is pinned to ${pin.version} by ${pin.by}; this pull moved it to ${data.version}`;
+  }
+  if (data.pinsUnknown) {
+    logger.warn("{line}", { line: pinsUnknownWarning(data.pinsUnknown) });
+  }
+}
+
+function renderDependencyUpdatesJson(data: PullResult): void {
+  if (data.pinOverrides) {
+    console.log(JSON.stringify(
+      {
+        status: "pin_overridden",
+        name: data.name,
+        version: data.version,
+        pinnedBy: data.pinOverrides,
+      },
+      null,
+      2,
+    ));
+  }
+  if (data.pinsUnknown) {
+    console.log(JSON.stringify(
+      { status: "pins_unknown", names: data.pinsUnknown },
+      null,
+      2,
+    ));
+  }
+  if (!data.dependencyUpdates || data.dependencyUpdates.length === 0) return;
+  console.log(JSON.stringify(
+    { dependencyUpdates: data.dependencyUpdates },
+    null,
+    2,
+  ));
+  for (const u of data.dependencyUpdates) {
+    if (u.status !== "updated" && u.status !== "kept_with_collision") continue;
+    const result = upgradeResultFor(data, u.name);
+    if (!result) continue;
+    console.log(JSON.stringify(
+      {
+        status: "updated_dependency",
+        name: u.name,
+        from: u.previousVersion,
+        to: u.newVersion,
+      },
+      null,
+      2,
+    ));
+    renderInstallResultJson(result);
+  }
+}
+
 class LogExtensionPullRenderer implements ExtensionPullRenderer {
   readonly #logger = getSwampLogger(["extension", "pull"]);
 
@@ -312,8 +415,11 @@ class LogExtensionPullRenderer implements ExtensionPullRenderer {
           this.#logger.info`  ${p}`;
         }
       },
-      completed: (e) => {
+      installed: (e) => {
         renderInstallResultLog(e.data);
+      },
+      completed: (e) => {
+        renderDependencyUpdatesLog(e.data);
         if (e.missingDependencies) {
           renderMissingDependenciesLog(e.data.name, e.missingDependencies);
         }
@@ -387,8 +493,11 @@ class JsonExtensionPullRenderer implements ExtensionPullRenderer {
           2,
         ));
       },
-      completed: (e) => {
+      installed: (e) => {
         renderInstallResultJson(e.data);
+      },
+      completed: (e) => {
+        renderDependencyUpdatesJson(e.data);
         if (e.missingDependencies) {
           console.log(JSON.stringify(
             {

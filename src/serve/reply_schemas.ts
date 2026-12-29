@@ -127,7 +127,7 @@ import type { DoctorVaultsData } from "../libswamp/models/doctor_vaults.ts";
 import type { DoctorWorkflowsReport } from "../libswamp/workflows/doctor.ts";
 import type { ExtensionInfoData } from "../libswamp/extensions/info.ts";
 import type { ExtensionInstallData } from "../libswamp/extensions/install.ts";
-import type { InstallResult } from "../libswamp/extensions/pull.ts";
+import type { PullResult } from "../libswamp/extensions/pull.ts";
 import type { ExtensionRmData } from "../libswamp/extensions/rm.ts";
 import type { ExtensionSearchData } from "../libswamp/extensions/search.ts";
 import type { RunGcData } from "../libswamp/data/run_gc.ts";
@@ -720,7 +720,7 @@ const serveExtensionReload = accepting<ExtensionChangeServeReload>()(
 export const ExtensionUpdateReplySchema = z.object({
   data: accepting<ExtensionUpdateResult>()(z.object({
     extensions: z.array(z.object({ name: text, status: text })),
-    summary: z.object({ keptWithCollision: optNum }),
+    summary: z.object({ keptWithCollision: optNum, held: optNum }),
   })),
   serveReload: serveExtensionReload,
 });
@@ -1710,7 +1710,22 @@ const servePulledExtension = z.object({
 });
 
 export const ExtensionPullReplySchema = z.object({
-  data: accepting<InstallResult>()(servePulledExtension),
+  // an older serve upgrades no dependencies and sends none of these
+  data: accepting<PullResult>()(servePulledExtension.extend({
+    dependencyUpdates: z.array(z.object({
+      status: text,
+      name: text,
+      installedVersion: optText,
+      latestVersion: optText,
+      previousVersion: optText,
+      newVersion: optText,
+      error: optText,
+      reason: optText,
+    })).nullish(),
+    dependencyUpgrades: z.array(servePulledExtension).nullish(),
+    pinOverrides: z.array(z.object({ by: text, version: text })).nullish(),
+    pinsUnknown: texts.nullish(),
+  })),
   serveReload: serveExtensionReload,
 });
 

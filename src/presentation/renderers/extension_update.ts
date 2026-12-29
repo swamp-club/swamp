@@ -78,6 +78,17 @@ class LogExtensionUpdateRenderer implements Renderer<ExtensionUpdateEvent> {
           "Update your local source or remove it to use the pulled version.",
         );
       },
+      pin_overridden: (e) => {
+        for (const pin of e.pinnedBy) {
+          logger.warn("{line}", {
+            line:
+              `${e.name} is pinned to ${pin.version} by ${pin.by}; updating it to ${e.version} anyway`,
+          });
+        }
+      },
+      pins_unknown: (e) => {
+        logger.warn("{line}", { line: pinsUnknownWarning(e.names) });
+      },
       completed: (e) => {
         if (e.fallbackLockfile) {
           logger.warn(FALLBACK_LOCKFILE_WARNING);
@@ -146,6 +157,25 @@ class JsonExtensionUpdateRenderer implements Renderer<ExtensionUpdateEvent> {
           ),
         );
       },
+      pin_overridden: (e) => {
+        console.log(
+          JSON.stringify(
+            {
+              status: "pin_overridden",
+              name: e.name,
+              version: e.version,
+              pinnedBy: e.pinnedBy,
+            },
+            null,
+            2,
+          ),
+        );
+      },
+      pins_unknown: (e) => {
+        console.log(
+          JSON.stringify({ status: "pins_unknown", names: e.names }, null, 2),
+        );
+      },
       completed: (e) => {
         const output = e.fallbackLockfile
           ? {
@@ -183,7 +213,16 @@ function renderCheckLog(result: ExtensionUpdateResult, logger: Logger): void {
       case "update_available":
         logger.info("{line}", {
           line:
-            `${paddedName}  ${ext.installedVersion} -> ${ext.latestVersion}  (update available)`,
+            `${paddedName}  ${ext.installedVersion} -> ${ext.latestVersion}  (update available${
+              ext.reason ? `: ${ext.reason}` : ""
+            })`,
+        });
+        break;
+      case "held":
+        logger.warn("{line}", {
+          line: ext.latestVersion
+            ? `${paddedName}  ${ext.installedVersion} -> ${ext.latestVersion}  (update available, held: ${ext.reason})`
+            : `${paddedName}  ${ext.installedVersion}  (held: ${ext.reason})`,
         });
         break;
       case "not_found":
@@ -213,12 +252,17 @@ function renderCheckLog(result: ExtensionUpdateResult, logger: Logger): void {
   const available = result.extensions.filter(
     (e) => e.status === "update_available",
   ).length;
+  const held = result.extensions.filter((e) => e.status === "held").length;
   if (available > 0) {
     logger.info(
       "\n{count} update(s) available. Run 'swamp extension update' to update.",
       { count: available },
     );
-  } else {
+  }
+  if (held > 0) {
+    logger.info("\n{count} extension(s) held.", { count: held });
+  }
+  if (available === 0 && held === 0) {
     logger.info("\nAll extensions are up to date.");
   }
 }
@@ -251,6 +295,21 @@ function renderUpdateLog(result: ExtensionUpdateResult, logger: Logger): void {
           line: `${ext.name}: ${ext.error}`,
         });
         break;
+      case "update_available":
+        logger.warn("{line}", {
+          line:
+            `${ext.name}: ${ext.latestVersion} not applied, stays at ${ext.installedVersion}: ${
+              ext.reason ?? "update available"
+            }`,
+        });
+        break;
+      case "held":
+        logger.warn("{line}", {
+          line: `${ext.name}: held at ${ext.installedVersion}${
+            ext.latestVersion ? `, ${ext.latestVersion} not applied` : ""
+          }: ${ext.reason}`,
+        });
+        break;
       case "kept_with_collision":
         logger.warn("{line}", {
           line:
@@ -272,9 +331,13 @@ function renderUpdateLog(result: ExtensionUpdateResult, logger: Logger): void {
   const kept = summary.keptWithCollision > 0
     ? `, ${summary.keptWithCollision} kept with a type collision`
     : "";
+  const notApplied =
+    result.extensions.filter((e) => e.status === "update_available").length;
+  const left = notApplied > 0 ? `, ${notApplied} not applied` : "";
+  const held = summary.held > 0 ? `, ${summary.held} held` : "";
   logger.info("\n{line}", {
     line:
-      `${summary.total} extension(s): ${summary.updated} updated, ${summary.upToDate} up to date, ${summary.failed} failed${kept}`,
+      `${summary.total} extension(s): ${summary.updated} updated, ${summary.upToDate} up to date, ${summary.failed} failed${kept}${left}${held}`,
   });
 }
 
@@ -287,4 +350,11 @@ export function createExtensionUpdateRenderer(
     case "log":
       return new LogExtensionUpdateRenderer();
   }
+}
+
+/** an extension the lockfile records no dependencies for and whose files are absent declares no pins this run */
+export function pinsUnknownWarning(names: string[]): string {
+  return `pins not read for ${
+    names.join(", ")
+  }: the lockfile does not record their dependencies and their files are not installed, so any pin they declare is ignored; run swamp extension install before updating to apply them`;
 }

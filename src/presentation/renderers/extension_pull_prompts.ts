@@ -94,9 +94,11 @@ export function unoptedPrereleaseWarning(
     `Run swamp extension pull ${name} --channel ${publishedChannel} to follow ${publishedChannel}.`;
 }
 
+/** declining: what answering N does */
 export function overwritePrompt(
   replacement: ExtensionReplacement | undefined,
   hasSkillDirs: boolean,
+  declining = "exit; nothing is changed",
 ): ConfirmationPromptText {
   let yes: string;
   if (!replacement) {
@@ -110,7 +112,10 @@ export function overwritePrompt(
     yes = `  y = replace ${from} with ${shortSide(replacement.incoming)}`;
   }
   return {
-    details: [yes, "  N = exit; nothing is changed"],
+    details: [
+      yes,
+      `  N = ${declining}`,
+    ],
     question: hasSkillDirs
       ? "Write into the existing paths, overwriting same-named files?"
       : "Overwrite existing files?",

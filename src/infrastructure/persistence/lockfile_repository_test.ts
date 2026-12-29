@@ -690,3 +690,20 @@ Deno.test("LockfileRepository.normalize: a missing lockfile creates nothing", as
     assertEquals([...Deno.readDirSync(dir)], []);
   });
 });
+
+Deno.test("LockfileRepository.writeEntry: records dependencies when given, an empty list included", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "upstream_extensions.json");
+    const repo = await LockfileRepository.create(path);
+    await repo.writeEntry("@scope/a", "2026.01.01.1", [], {
+      dependencies: ["@scope/b@2026.01.01.1"],
+    });
+    await repo.writeEntry("@scope/b", "2026.01.01.1", [], { dependencies: [] });
+    await repo.writeEntry("@scope/c", "2026.01.01.1", []);
+
+    const onDisk = JSON.parse(await Deno.readTextFile(path));
+    assertEquals(onDisk["@scope/a"].dependencies, ["@scope/b@2026.01.01.1"]);
+    assertEquals(onDisk["@scope/b"].dependencies, []);
+    assertEquals("dependencies" in onDisk["@scope/c"], false);
+  });
+});

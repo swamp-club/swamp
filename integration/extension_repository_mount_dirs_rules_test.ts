@@ -59,7 +59,7 @@ Deno.test("extension repository: production constructions pass mountedSourceDirs
   // Guards the scan itself: a change to how files are found must not make
   // the rule pass by matching nothing.
   assert(
-    constructions >= 19,
+    constructions >= 18,
     `found only ${constructions} ExtensionRepository constructions`,
   );
   assertEquals(

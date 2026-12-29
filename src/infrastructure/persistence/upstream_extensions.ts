@@ -48,6 +48,8 @@ export interface UpstreamExtensionEntry {
    * when an exact version was pulled from another channel
    */
   publishedChannel?: string;
+  /** the installed manifest's dependencies; absent on entries older than the field */
+  dependencies?: string[];
 }
 
 /**
@@ -59,6 +61,16 @@ export function readPublishedChannel(
 ): string | null {
   const value = entry.publishedChannel;
   return typeof value === "string" && ReleaseChannel.isValid(value)
+    ? value
+    : null;
+}
+
+/** null when absent or hand-edited into another shape: the lockfile is repo-controlled */
+export function readRecordedDependencies(
+  entry: Pick<UpstreamExtensionEntry, "dependencies">,
+): string[] | null {
+  const value: unknown = entry.dependencies;
+  return Array.isArray(value) && value.every((d) => typeof d === "string")
     ? value
     : null;
 }

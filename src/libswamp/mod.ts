@@ -1396,7 +1396,9 @@ export {
   type RubricScore,
 } from "../domain/extensions/extension_rubric_scorer.ts";
 export {
+  createDependencyUpgrader,
   createExtensionUpdateDeps,
+  type DependencyUpgradeOutcome,
   extensionUpdate,
   type ExtensionUpdateDeps,
   type ExtensionUpdateEvent,
@@ -1513,6 +1515,7 @@ export {
   isVersionConstraint,
   type MissingDependency,
   parseExtensionRef,
+  type PullResult,
   resolveServerUrl,
   type ShadowedTypeInfo,
   SkillPathOutsideRepoError,
@@ -1563,7 +1566,11 @@ export {
   RemoveExtensionService,
   type RetainedFile,
 } from "./extensions/remove_extension_service.ts";
-export { UpgradeExtensionService } from "./extensions/upgrade_extension_service.ts";
+export {
+  type ConfirmUpgradeConflict,
+  createUpgradeInstaller,
+  UpgradeExtensionService,
+} from "./extensions/upgrade_extension_service.ts";
 export {
   recoverPulledExtensionStaging,
   type RecoverStagingOptions,

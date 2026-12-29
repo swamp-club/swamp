@@ -64,25 +64,39 @@ function resolveServerUrl(): string {
   return Deno.env.get("SWAMP_CLUB_URL") ?? DEFAULT_SWAMP_CLUB_URL;
 }
 
-/**
- * anything not up_to_date renders, but the exit code fails only on
- * update_available.
- */
+/** anything not up_to_date renders; the exit code fails only on a newer version */
 export function filterOutdated(
   statuses: ExtensionUpdateStatus[],
 ): ExtensionUpdateStatus[] {
   return statuses.filter((s) =>
     s.status === "update_available" ||
+    s.status === "held" ||
     s.status === "not_found" ||
     s.status === "failed" ||
     s.status === "deprecated"
   );
 }
 
+/** the registry's latest a status carries; a move to a pin names the pinned version instead */
+export function cachedLatestVersion(s: ExtensionUpdateStatus): string | null {
+  // nothing newer than a held extension means the installed version is the latest
+  if (s.status === "held") return s.latestVersion ?? s.installedVersion;
+  return s.status === "up_to_date" ||
+      (s.status === "update_available" && !s.pinnedBy)
+    ? s.latestVersion
+    : null;
+}
+
+/** a pin holding an extension back does not make it any less outdated */
+export function hasNewerVersion(s: ExtensionUpdateStatus): boolean {
+  return s.status === "update_available" ||
+    (s.status === "held" && s.latestVersion !== null);
+}
+
 /**
- * exits 1 only on update_available; not_found and failed render but do not
- * fail, so a CI gate ignores transient registry errors. Sequential like
- * extension update --check on purpose.
+ * exits 1 only when a newer version exists, held or not; not_found and failed
+ * render but do not fail, so a CI gate ignores transient registry errors.
+ * Sequential like extension update --check on purpose.
  */
 export const extensionOutdatedCommand = withRemoteOptions(
   new Command()
@@ -149,6 +163,7 @@ export const extensionOutdatedCommand = withRemoteOptions(
   const identity = await loadIdentity();
   const deps = await createExtensionUpdateDeps({
     lockfilePath,
+    repoDir,
     serverUrl: resolveServerUrl(),
     identity,
     // outdated is read-only — installation is wired but never invoked
@@ -167,9 +182,7 @@ export const extensionOutdatedCommand = withRemoteOptions(
   await populateUpdateCheckCache(repoDir, completed.data.extensions);
 
   const filtered = filterOutdated(completed.data.extensions);
-  const hasUpdateAvailable = filtered.some(
-    (s) => s.status === "update_available",
-  );
+  const hasUpdateAvailable = filtered.some(hasNewerVersion);
   const hasDeprecated = filtered.some(
     (s) => s.status === "deprecated",
   );
@@ -199,14 +212,10 @@ async function populateUpdateCheckCache(
     const now = new Date().toISOString();
 
     for (const s of statuses) {
-      if (s.status !== "up_to_date" && s.status !== "update_available") {
-        continue;
-      }
+      const latestVersion = cachedLatestVersion(s);
+      if (latestVersion === null) continue;
       const key = extensionCacheKey(s.name, s.channel);
-      cache[key] = {
-        checkedAt: now,
-        latestVersion: s.latestVersion,
-      };
+      cache[key] = { checkedAt: now, latestVersion };
     }
 
     await cacheRepo.write(cache);

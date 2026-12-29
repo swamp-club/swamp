@@ -34,7 +34,11 @@ import {
 import { createExtensionRegistryLookup } from "../extension_registry_lookup.ts";
 import { isExtensionBackedDatastore } from "../../infrastructure/persistence/managed_config_lockfile.ts";
 import { createManagedLockfileTransaction } from "../managed_config_sync.ts";
-import { createInstallContext, parseExtensionRef } from "./extension_pull.ts";
+import {
+  dependencyConflictConfirmer,
+  parseExtensionRef,
+} from "./extension_pull.ts";
+import { createExtensionPullRenderer } from "../../presentation/renderers/extension_pull.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
   createExtensionUpdateDeps,
@@ -46,9 +50,8 @@ import {
   type LockfileTransaction,
   withManagedLockfileTransaction,
 } from "../../libswamp/extensions/managed_lockfile_transaction.ts";
-import { UpgradeExtensionService } from "../../libswamp/extensions/upgrade_extension_service.ts";
+import { createUpgradeInstaller } from "../../libswamp/extensions/upgrade_extension_service.ts";
 import { warnLegacyExtensionLayout } from "../../libswamp/extensions/layout.ts";
-import { ExtensionRepository } from "../../infrastructure/persistence/extension_repository.ts";
 import { ExtensionCatalogStore } from "../../infrastructure/persistence/extension_catalog_store.ts";
 import { resolveMountedSourceDirs } from "../../infrastructure/persistence/swamp_sources_repository.ts";
 import { EmbeddedDenoRuntime } from "../../infrastructure/runtime/embedded_deno_runtime.ts";
@@ -69,7 +72,6 @@ import {
 } from "../remote_run.ts";
 import { renderServerExtensionChange } from "../../presentation/output/server_extension_change_output.ts";
 import type { ExtensionUpdateResponse } from "../../serve/protocol.ts";
-import { createDefaultExtensionArchiveCache } from "../../infrastructure/persistence/extension_archive_cache.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -84,13 +86,21 @@ export const extensionUpdateCommand = withRemoteOptions(
     .description("Update installed extensions to latest versions")
     .example("Update all extensions", "swamp extension update")
     .example("Update one extension", "swamp extension update @stack72/aws-ec2")
+    .example(
+      "Update one extension, not its dependencies",
+      "swamp extension update @stack72/aws-ec2 --no-upgrade-dependencies",
+    )
     .example("Check for updates", "swamp extension update --check")
     .arguments("[extension:string]")
     .option(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
     )
-    .option("--check", "Show what's outdated without pulling"),
+    .option("--check", "Show what's outdated without pulling")
+    .option(
+      "--no-upgrade-dependencies",
+      "With an extension name, update only that extension (by default its installed dependencies are updated too)",
+    ),
 ).action(async function (options: AnyOptions, extensionArg?: string) {
   const cliCtx = createContext(options as GlobalOptions, [
     "extension",
@@ -113,6 +123,9 @@ export const extensionUpdateCommand = withRemoteOptions(
             ? parseExtensionRef(extensionArg).name
             : undefined,
           checkOnly: !!options.check,
+          ...(options.upgradeDependencies === false
+            ? { upgradeDependencies: false }
+            : {}),
         },
       },
       ExtensionUpdateReplySchema,
@@ -155,6 +168,7 @@ export const extensionUpdateCommand = withRemoteOptions(
   let lockfilePath: string;
   let lockfileTransaction: LockfileTransaction | undefined;
   let fallbackLockfile = false;
+  let upgradeDependencies = options.upgradeDependencies !== false;
   if (options.check) {
     // read-only: no guard, but say when the answer comes from the in-repo
     // fallback because the datastore extension could not be installed.
@@ -170,6 +184,8 @@ export const extensionUpdateCommand = withRemoteOptions(
       extensionLookup: createExtensionRegistryLookup(serverUrl, identity),
     });
     lockfilePath = target.lockfilePath;
+    // the exemption covers the named datastore extension, not its dependencies
+    if (!target.publish) upgradeDependencies = false;
     // updates are made against the datastore's lockfile and published as they
     // land.
     lockfileTransaction = createManagedLockfileTransaction(
@@ -200,45 +216,32 @@ export const extensionUpdateCommand = withRemoteOptions(
     swampPath(repoDir, "_extension_catalog.db"),
   );
   try {
-    const deps = await createExtensionUpdateDeps({
-      lockfilePath,
+    const installerArgs = {
       serverUrl,
       identity,
-      installExtension: async (
-        name: string,
-        version: string,
-        channel?: string,
-      ) => {
-        // a fresh InstallContext per upgrade: its lockfileRepository is
-        // single-use, and reusing one across installs would expose stale state.
-        const installCtx = await createInstallContext(serverUrl, {
-          logger: cliCtx.logger,
-          lockfilePath,
-          skillsDirs,
-          repoDir,
-          force: true,
-          identity,
-          channel,
-          archiveCache: createDefaultExtensionArchiveCache(),
-        });
-        // a fresh ExtensionRepository per upgrade so its lockfile snapshot
-        // lines up with the InstallContext's; the catalog is shared across the
-        // bulk run.
-        const repository = new ExtensionRepository({
-          catalog,
-          lockfileRepository: installCtx.lockfileRepository,
-          repoRoot: repoDir,
-          mountedSourceDirs,
-        });
-        // UpgradeExtensionService delegates to InstallExtensionService, whose
-        // phase 8 tombstones the prior version atomically (saveAll is one
-        // SQLite transaction).
-        return await new UpgradeExtensionService({
-          denoRuntime,
-          repository,
-        })
-          .execute(name, version, installCtx);
-      },
+      logger: cliCtx.logger,
+      lockfilePath,
+      skillsDirs,
+      repoDir,
+      catalog,
+      mountedSourceDirs,
+      denoRuntime,
+    };
+    const deps = await createExtensionUpdateDeps({
+      lockfilePath,
+      repoDir,
+      serverUrl,
+      identity,
+      installExtension: createUpgradeInstaller(installerArgs),
+      // a dependency was not named, so it is not replaced without asking
+      installDependency: createUpgradeInstaller({
+        ...installerArgs,
+        force: false,
+        confirmConflict: dependencyConflictConfirmer({
+          outputMode: cliCtx.outputMode,
+          renderer: createExtensionPullRenderer(cliCtx.outputMode),
+        }),
+      }),
     });
 
     const renderer = createExtensionUpdateRenderer(cliCtx.outputMode);
@@ -250,6 +253,7 @@ export const extensionUpdateCommand = withRemoteOptions(
             extensionName,
             checkOnly: !!options.check,
             fallbackLockfile,
+            upgradeDependencies,
           }),
           renderer.handlers(),
         ),

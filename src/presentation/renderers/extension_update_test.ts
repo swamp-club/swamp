@@ -57,6 +57,7 @@ function emptyResult(): ExtensionUpdateResult {
       updated: 0,
       failed: 0,
       keptWithCollision: 0,
+      held: 0,
     },
   };
 }
@@ -129,6 +130,7 @@ Deno.test("extension_update log renderer: an update kept despite a type collisio
           updated: 0,
           failed: 0,
           keptWithCollision: 1,
+          held: 0,
         },
       },
       mode: "update",
@@ -249,4 +251,134 @@ Deno.test("extension_update log renderer: progress lines print the quoted versio
     out,
     'Removed 1 file(s) no longer in "@ns/a" ("2026.01.01.1" -> "2026.03.01.1"):',
   );
+});
+
+Deno.test("extension_update log renderer: an update left unapplied says why and is not counted as failed", async () => {
+  const out = await captureConsole(async () => {
+    const handlers = createExtensionUpdateRenderer("log").handlers();
+    await handlers.completed({
+      kind: "completed",
+      data: {
+        extensions: [{
+          status: "update_available",
+          name: "@ns/dep",
+          installedVersion: "2026.01.01.1",
+          latestVersion: "2026.02.01.1",
+          reason: "its upgrade would overwrite existing files",
+        }],
+        summary: {
+          total: 1,
+          upToDate: 0,
+          updated: 0,
+          failed: 0,
+          keptWithCollision: 0,
+          held: 0,
+        },
+      },
+      mode: "update",
+    });
+  });
+
+  assertStringIncludes(
+    out,
+    "@ns/dep: 2026.02.01.1 not applied, stays at 2026.01.01.1: its upgrade would overwrite existing files",
+  );
+  assertStringIncludes(
+    out,
+    "1 extension(s): 0 updated, 0 up to date, 0 failed, 1 not applied",
+  );
+});
+
+Deno.test("extension_update log renderer: a held extension says why, in check and update modes, and is counted", async () => {
+  const held = {
+    status: "held" as const,
+    name: "@ns/shared",
+    installedVersion: "2026.01.01.1",
+    latestVersion: "2026.02.01.1",
+    pinnedBy: [{ by: "@ns/u2", version: "2026.01.01.1" }],
+    reason: "pinned: @ns/u2 pins 2026.01.01.1",
+  };
+  const data = {
+    extensions: [held],
+    summary: {
+      total: 1,
+      upToDate: 0,
+      updated: 0,
+      failed: 0,
+      keptWithCollision: 0,
+      held: 1,
+    },
+  };
+  const update = await captureConsole(async () => {
+    await createExtensionUpdateRenderer("log").handlers().completed({
+      kind: "completed",
+      data,
+      mode: "update",
+    });
+  });
+  assertStringIncludes(
+    update,
+    "@ns/shared: held at 2026.01.01.1, 2026.02.01.1 not applied: pinned: @ns/u2 pins 2026.01.01.1",
+  );
+  assertStringIncludes(update, "0 failed, 1 held");
+
+  const check = await captureConsole(async () => {
+    await createExtensionUpdateRenderer("log").handlers().completed({
+      kind: "completed",
+      data,
+      mode: "check",
+    });
+  });
+  assertStringIncludes(
+    check,
+    "2026.01.01.1 -> 2026.02.01.1  (update available, held: pinned: @ns/u2 pins 2026.01.01.1)",
+  );
+  assertStringIncludes(check, "1 extension(s) held.");
+  assertFalse(check.includes("All extensions are up to date."));
+});
+
+Deno.test("extension_update renderers: a broken pin is a warning in log mode and a document in JSON mode", async () => {
+  const event = {
+    kind: "pin_overridden" as const,
+    name: "@ns/shared",
+    version: "2026.02.01.1",
+    pinnedBy: [{ by: "@ns/u2", version: "2026.01.01.1" }],
+  };
+  const log = await captureConsole(async () => {
+    await createExtensionUpdateRenderer("log").handlers().pin_overridden(event);
+  });
+  assertStringIncludes(
+    log,
+    "@ns/shared is pinned to 2026.01.01.1 by @ns/u2; updating it to 2026.02.01.1 anyway",
+  );
+  const json = await captureConsole(async () => {
+    await createExtensionUpdateRenderer("json").handlers().pin_overridden(
+      event,
+    );
+  });
+  assertEquals(JSON.parse(json), {
+    status: "pin_overridden",
+    name: "@ns/shared",
+    version: "2026.02.01.1",
+    pinnedBy: [{ by: "@ns/u2", version: "2026.01.01.1" }],
+  });
+});
+
+Deno.test("extension_update renderers: unread pins are a warning in log mode and a document in JSON mode", async () => {
+  const event = {
+    kind: "pins_unknown" as const,
+    names: ["@ns/a", "@ns/legacy"],
+  };
+  const log = await captureConsole(async () => {
+    await createExtensionUpdateRenderer("log").handlers().pins_unknown(event);
+  });
+  assertStringIncludes(log, "pins not read for @ns/a, @ns/legacy");
+  assertStringIncludes(log, "run swamp extension install before updating");
+  const json = await captureConsole(async () => {
+    await createExtensionUpdateRenderer("json").handlers().pins_unknown(event);
+  });
+  assertEquals(JSON.parse(json), {
+    status: "pins_unknown",
+    names: ["@ns/a", "@ns/legacy"],
+  });
 });

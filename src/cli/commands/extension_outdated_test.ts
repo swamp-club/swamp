@@ -19,7 +19,11 @@
 
 import { assertEquals } from "@std/assert";
 import type { ExtensionUpdateStatus } from "../../domain/extensions/extension_update_service.ts";
-import { filterOutdated } from "./extension_outdated.ts";
+import {
+  cachedLatestVersion,
+  filterOutdated,
+  hasNewerVersion,
+} from "./extension_outdated.ts";
 
 Deno.test("filterOutdated: keeps update_available", () => {
   const input: ExtensionUpdateStatus[] = [
@@ -113,5 +117,67 @@ Deno.test("filterOutdated: hasUpdateAvailable semantic — only update_available
       (s) => s.status === "update_available",
     ),
     true,
+  );
+});
+
+Deno.test("filterOutdated: keeps held, and a held extension with a newer version counts as outdated", () => {
+  const heldBehind: ExtensionUpdateStatus = {
+    status: "held",
+    name: "@ns/shared",
+    installedVersion: "2026.01.01.1",
+    latestVersion: "2026.02.01.1",
+    pinnedBy: [],
+    reason:
+      "pins unknown: the dependencies of @ns/u2 cannot be read in this checkout; run swamp extension install",
+  };
+  const heldAbove: ExtensionUpdateStatus = {
+    status: "held",
+    name: "@ns/pd",
+    installedVersion: "2026.03.01.1",
+    latestVersion: null,
+    pinnedBy: [{ by: "@ns/pp", version: "2026.02.01.1" }],
+    reason: "installed 2026.03.01.1 is newer than the pin, not downgraded",
+  };
+  assertEquals(filterOutdated([heldBehind, heldAbove]), [
+    heldBehind,
+    heldAbove,
+  ]);
+  assertEquals(hasNewerVersion(heldBehind), true);
+  assertEquals(hasNewerVersion(heldAbove), false);
+});
+
+Deno.test("cachedLatestVersion: a move to a pin is not cached as the registry's latest", () => {
+  assertEquals(
+    cachedLatestVersion({
+      status: "update_available",
+      name: "@ns/pd",
+      installedVersion: "2026.01.01.1",
+      latestVersion: "2026.02.01.1",
+      pinnedBy: [{ by: "@ns/pp", version: "2026.02.01.1" }],
+    }),
+    null,
+  );
+  assertEquals(
+    cachedLatestVersion({
+      status: "update_available",
+      name: "@ns/a",
+      installedVersion: "2026.01.01.1",
+      latestVersion: "2026.03.01.1",
+    }),
+    "2026.03.01.1",
+  );
+});
+
+Deno.test("cachedLatestVersion: a held extension with nothing newer caches its installed version", () => {
+  assertEquals(
+    cachedLatestVersion({
+      status: "held",
+      name: "@ns/shared",
+      installedVersion: "2026.03.01.1",
+      latestVersion: null,
+      pinnedBy: [{ by: "@ns/u", version: "2026.01.01.1" }],
+      reason: "installed newer than its pin",
+    }),
+    "2026.03.01.1",
   );
 });

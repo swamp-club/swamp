@@ -212,6 +212,7 @@ async function withFixture(
     const update = async (latest: Record<string, string>) => {
       const deps: ExtensionUpdateDeps = {
         lockfileRepository: await LockfileRepository.create(lockfilePath),
+        readDependencies: () => Promise.resolve([]),
         getExtension: (name) =>
           Promise.resolve({ latestVersion: latest[name] ?? null }),
         installExtension: async (name, version) => {
