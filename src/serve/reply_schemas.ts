@@ -1308,14 +1308,26 @@ export const DataGcReplySchema = dataOf(
 );
 
 export const DataPruneReplySchema = dataOf(
-  accepting<DataPruneData>()(z.object({
-    modelsReclaimed: num,
-    dataEntriesReclaimed: num,
-    versionsDeleted: num,
-    bytesReclaimed: num,
-    dryRun: flag,
-    ...walPages,
-  })),
+  accepting<DataPruneData>()(
+    z.object({
+      modelsReclaimed: num,
+      dataEntriesReclaimed: num,
+      versionsDeleted: num,
+      bytesReclaimed: num,
+      dryRun: flag,
+      leftOut: z.array(
+        z.object({
+          type: text,
+          modelId: text,
+          modelName: optText,
+          versionCount: num,
+          reason: text,
+          recordedBy: texts,
+        }),
+      ).nullish(),
+      ...walPages,
+    }),
+  ),
 );
 
 export const DataSearchReplySchema = dataOf(

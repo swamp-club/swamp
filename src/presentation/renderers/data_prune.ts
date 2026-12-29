@@ -36,6 +36,7 @@ class LogDataPruneRenderer implements Renderer<DataPruneEvent> {
         logger.info`Looking for orphaned data to reclaim`;
       },
       completed: (e) => {
+        renderDataPruneLeftOut(e.data.leftOut ?? []);
         if (e.data.dryRun) {
           logger
             .info`Prune dry run: would reclaim ${e.data.modelsReclaimed} orphaned behavior(s), ${e.data.dataEntriesReclaimed} data entries, ${e.data.versionsDeleted} versions (${e.data.bytesReclaimed} bytes)`;
@@ -73,6 +74,7 @@ class JsonDataPruneRenderer implements Renderer<DataPruneEvent> {
             bytesReclaimed: e.data.bytesReclaimed,
             dryRun: e.data.dryRun,
             reclaimedModels: e.data.reclaimedModels,
+            leftOut: e.data.leftOut ?? [],
             walPagesTotal: e.data.walPagesTotal,
             walPagesCheckpointed: e.data.walPagesCheckpointed,
           },
@@ -117,6 +119,7 @@ export function renderDataPrunePreview(
         orphanedVersionCount: totalVersions,
         orphanedBytes: totalBytes,
         orphanedModels: preview.items,
+        leftOut: preview.leftOut,
       },
       null,
       2,
@@ -128,8 +131,30 @@ export function renderDataPrunePreview(
     for (const item of preview.items) {
       const name = item.modelName ? `${item.modelName} ` : "";
       logger
-        .info`  ${name}(${item.type}/${item.modelId}): ${item.dataNames.length} data entries, ${item.versionCount} versions, ${item.bytesReclaimed} bytes`;
+        .info`  ${name}(${item.type}/${item.modelId}): ${item.dataNames.length} data entries, ${item.versionCount} versions, ${item.bytesReclaimed} bytes${
+        item.recordedBy === undefined
+          ? ""
+          : `, recorded by ${item.recordedBy.join(", ")}`
+      }`;
     }
+    renderDataPruneLeftOut(preview.leftOut);
+  }
+}
+
+export function renderDataPruneLeftOut(
+  leftOut: DataPrunePreview["leftOut"],
+): void {
+  if (leftOut.length === 0) return;
+  const logger = getSwampLogger(["data", "prune"]);
+  logger
+    .warn`Left out ${leftOut.length} orphaned behavior(s) that hold others' data or work this checkout had refused. Ask whoever recorded it before you reclaim it with --include-others:`;
+  for (const item of leftOut) {
+    const name = item.modelName ? `${item.modelName} ` : "";
+    const why = item.reason === "refused_create"
+      ? "refused work kept in this checkout"
+      : `recorded by ${item.recordedBy.join(", ")}`;
+    logger
+      .warn`  ${name}(${item.type}/${item.modelId}): ${item.versionCount} versions, ${why}`;
   }
 }
 

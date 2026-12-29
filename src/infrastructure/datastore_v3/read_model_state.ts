@@ -504,6 +504,7 @@ export class ReadModelState {
   readonly #deleteRecord: StatementSync;
   readonly #selectRecords: StatementSync;
   readonly #selectRecord: StatementSync;
+  readonly #selectWriters: StatementSync;
   readonly #selectAnyRecordIn: StatementSync;
   readonly #selectKeysIn: StatementSync;
   readonly #selectBlobs: StatementSync;
@@ -565,6 +566,9 @@ export class ReadModelState {
     );
     this.#selectRecord = db.prepare(
       "SELECT sha256, blob, writer FROM live_records WHERE namespace = ? AND partition = ? AND record_key = ?",
+    );
+    this.#selectWriters = db.prepare(
+      "SELECT DISTINCT writer FROM live_records WHERE namespace = ? AND partition = ?",
     );
     this.#selectAnyRecordIn = db.prepare(
       "SELECT 1 FROM live_records WHERE namespace = ? AND partition >= ? AND partition < ? LIMIT 1",
@@ -1002,6 +1006,21 @@ export class ReadModelState {
         ? {}
         : { blob: BlobRef.fromJSON(JSON.parse(row.blob)) }),
     };
+  }
+
+  /** as {@link liveRecordsIfComplete}: null is a writer nobody recorded */
+  writersIfComplete(
+    namespace: string,
+    partition: string,
+  ): (string | null)[] | undefined {
+    this.#requireOpen();
+    return this.#snapshot(() =>
+      this.isComplete()
+        ? (this.#selectWriters.all(namespace, partition) as {
+          writer: string | null;
+        }[]).map(({ writer }) => writer)
+        : undefined
+    );
   }
 
   /**

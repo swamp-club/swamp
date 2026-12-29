@@ -47,6 +47,11 @@ import { Data } from "../src/domain/data/data.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { ProvenanceMap } from "../src/domain/expressions/provenance_map.ts";
+import { createLibSwampContext } from "../src/libswamp/context.ts";
+import {
+  createDataPruneDeps,
+  dataPrunePreview,
+} from "../src/libswamp/data/prune.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { resetServeLeasesForTesting } from "../src/infrastructure/datastore_v3/serve_lease_registry.ts";
 import { resetServeOfflineForTesting } from "../src/infrastructure/datastore_v3/serve_offline.ts";
@@ -205,6 +210,45 @@ class Member {
       }),
       json({ by: this.token }),
     );
+  }
+
+  /** `swamp data prune`, by the ids it took and those it left out */
+  prune(options: { dryRun?: boolean; includeOthers?: boolean } = {}) {
+    return this.command(async (ctx) => {
+      const { repoContext } = ctx;
+      const deps = createDataPruneDeps(
+        ctx.repoDir,
+        {
+          extensionWorkflowRepo: repoContext.extensionWorkflowRepo,
+          lockfilePath: join(ctx.repoDir, "upstream_extensions.json"),
+        },
+        ctx.datastoreResolver,
+        repoContext.unifiedDataRepo,
+        repoContext.definitionRepo,
+        repoContext.dataRecorders?.(),
+      );
+      const preview = await dataPrunePreview(
+        createLibSwampContext(),
+        deps,
+        options.includeOthers,
+      );
+      const { reclaimedModels, leftOut } = await deps.deleteOrphanedData({
+        dryRun: options.dryRun ?? false,
+        includeOthers: options.includeOthers,
+      });
+      const took = reclaimedModels.map(({ modelId }) => modelId);
+      assertEquals(preview.items.map(({ modelId }) => modelId), took);
+      assertEquals(preview.leftOut, leftOut);
+      return {
+        took,
+        recordedBy: reclaimedModels.map(({ recordedBy }) => recordedBy),
+        left: leftOut.map(({ modelId, reason, recordedBy }) => ({
+          modelId,
+          reason,
+          recordedBy,
+        })),
+      };
+    });
   }
 
   delete(id: string): Promise<void> {
@@ -511,5 +555,45 @@ team(
       "its name was taken",
     );
     assertEquals(await all.serve.log(), log);
+  },
+);
+
+team(
+  "data prune leaves a teammate's orphaned data unless asked for it, and takes one's own (swamp-club#6615)",
+  async (all) => {
+    const { alice, bob } = all;
+    const { id: hers } = await alice.run("hers", "a");
+    const { id: his } = await bob.run("his", "b");
+    await alice.delete(hers);
+    await bob.delete(his);
+    const left = [{
+      modelId: hers,
+      reason: "recorded_by_others" as const,
+      recordedBy: ["user:caller"],
+    }];
+    const expected = { took: [his], recordedBy: [["user:bob"]], left };
+    assertEquals(await bob.prune({ dryRun: true }), expected);
+    assertEquals(await bob.prune(), expected);
+    assertEquals(await bob.prune(), { took: [], recordedBy: [], left });
+    assertEquals(await bob.prune({ includeOthers: true }), {
+      took: [hers],
+      recordedBy: [["user:caller"]],
+      left: [],
+    });
+  },
+);
+
+team(
+  "data prune leaves what this checkout keeps of refused work unless asked for it (swamp-club#6615)",
+  async (all) => {
+    const alices = await orphan(all);
+    assertEquals(
+      (await all.alice.prune()).left.map(({ modelId, reason }) => ({
+        modelId,
+        reason,
+      })),
+      [{ modelId: alices, reason: "refused_create" }],
+    );
+    assertEquals((await all.alice.run("job", "alice")).id, alices);
   },
 );

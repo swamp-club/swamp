@@ -194,8 +194,36 @@ export interface OrphanReclamationResult {
     dataNames: string[];
     versionCount: number;
     bytesReclaimed: number;
+    /** only where a team shares the datastore */
+    recordedBy?: string[];
   }>;
+  leftOut: OrphanLeftOut[];
 }
+
+/** orphaned data a prune did not take, being or maybe being another's */
+export interface OrphanLeftOut {
+  type: string;
+  modelId: string;
+  modelName?: string;
+  dataNames: string[];
+  versionCount: number;
+  reason: "recorded_by_others" | "refused_create";
+  recordedBy: string[];
+}
+
+/** who recorded an orphan's data, for a datastore a team shares */
+export interface OrphanRecorders {
+  /** "unknown" for data the datastore no longer knows the writer of */
+  readonly recordedBy: string[];
+  /** set unless all of it is known to be the caller's own */
+  readonly leaveOut?: OrphanLeftOut["reason"];
+}
+
+/** undefined where no team shares the datastore, so all of it is the caller's */
+export type RecordersOf = (
+  type: ModelType,
+  modelId: string,
+) => Promise<OrphanRecorders | undefined>;
 
 export interface DataLifecycleService {
   findExpiredData(): Promise<ExpiredDataInfo[]>;
@@ -259,6 +287,8 @@ export interface DataLifecycleService {
   deleteOrphanedData(options: {
     isModelLive: IsModelLive;
     dryRun?: boolean;
+    recordersOf?: RecordersOf;
+    includeOthers?: boolean;
   }): Promise<OrphanReclamationResult>;
 
   isExpired(data: Data): Promise<boolean>;
@@ -1081,9 +1111,15 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
   async deleteOrphanedData(options: {
     isModelLive: IsModelLive;
     dryRun?: boolean;
+    recordersOf?: RecordersOf;
+    includeOthers?: boolean;
   }): Promise<OrphanReclamationResult> {
     const dryRun = options.dryRun ?? false;
-    const orphans = await this.findOrphanedData(options.isModelLive);
+    const { taken: orphans, leftOut } = await splitByRecorder(
+      await this.findOrphanedData(options.isModelLive),
+      options.recordersOf,
+      options.includeOthers ?? false,
+    );
 
     let versionsDeleted = 0;
     let bytesReclaimed = 0;
@@ -1125,6 +1161,9 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
         dataNames: orphan.dataNames,
         versionCount: orphan.versionCount,
         bytesReclaimed: orphan.bytesReclaimed,
+        ...(orphan.recordedBy === undefined
+          ? {}
+          : { recordedBy: orphan.recordedBy }),
       });
     }
 
@@ -1135,6 +1174,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       bytesReclaimed,
       dryRun,
       reclaimedModels,
+      leftOut,
     };
   }
 }
@@ -1186,4 +1226,39 @@ export async function deleteExpiredVersions(
     dryRun: options.dryRun,
     ...(versions === undefined ? {} : { versions }),
   });
+}
+
+export async function splitByRecorder(
+  orphans: readonly OrphanedDataInfo[],
+  recordersOf: RecordersOf | undefined,
+  includeOthers: boolean,
+): Promise<{
+  taken: (OrphanedDataInfo & { recordedBy?: string[] })[];
+  leftOut: OrphanLeftOut[];
+}> {
+  const taken: (OrphanedDataInfo & { recordedBy?: string[] })[] = [];
+  const leftOut: OrphanLeftOut[] = [];
+  for (const orphan of orphans) {
+    const recorders = await recordersOf?.(orphan.type, orphan.modelId);
+    if (recorders === undefined) {
+      taken.push(orphan);
+      continue;
+    }
+    const { recordedBy, leaveOut } = recorders;
+    if (leaveOut === undefined || includeOthers) {
+      taken.push({ ...orphan, recordedBy });
+      continue;
+    }
+    const { type, modelId, modelName, dataNames, versionCount } = orphan;
+    leftOut.push({
+      type: type.toDirectoryPath(),
+      modelId,
+      modelName,
+      dataNames,
+      versionCount,
+      reason: leaveOut,
+      recordedBy,
+    });
+  }
+  return { taken, leftOut };
 }

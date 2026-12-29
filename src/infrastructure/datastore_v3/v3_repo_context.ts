@@ -23,6 +23,7 @@
  * the process's hold on the writer lock
  */
 
+import { dataRecordersOf } from "./data_recorders.ts";
 import { refusedCreateRecovery } from "./refused_create_recovery.ts";
 import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
 import { clearServeUnreachableLatches } from "./serve_datastore_client.ts";
@@ -135,10 +136,7 @@ import { isLineageBroken } from "../../domain/datastore_v3/replica_verification.
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import { catalogNamesOfCommit } from "../../domain/datastore_v3/name_history_replay.ts";
 import { OpenWorkElsewhereError } from "../../domain/datastore/datastore_sync_service.ts";
-import {
-  PartitionKey,
-  partitionOf,
-} from "../../domain/datastore_v3/partition_key.ts";
+import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { refreshRefusedDefinitions } from "./refused_definitions_refresh.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import type { DirtyNamePin } from "./v3_catalog.ts";
@@ -3091,6 +3089,7 @@ export async function v3RepositoryFactoryConfig(
     | "fetchForeignContent"
     | "hydrateFile"
     | "refusedCreates"
+    | "dataRecorders"
   >
 > {
   if (
@@ -3226,6 +3225,7 @@ export async function v3RepositoryFactoryConfig(
         heldByServe: () => repoState().serveHolds.has(resolve(config.path)),
       }),
     catalogStore: handle.catalogStore,
+    dataRecorders: dataRecordersOf(handle),
     refusedCreates: refusedCreateRecovery(handle, {
       offline: () => serveOfflineAt(config.path) !== undefined,
       refresh: () => refreshRefusedDefinitions(handle),

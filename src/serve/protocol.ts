@@ -1329,6 +1329,7 @@ export interface DataGcPayload {
 
 export interface DataPrunePayload {
   dryRun?: boolean;
+  includeOthers?: boolean;
 }
 
 export interface RunGcPayload {

@@ -4721,6 +4721,21 @@ export class SqliteReadModel implements ReadModel {
     );
   }
 
+  /** "" is a commit no member forwarded, null a writer nobody recorded */
+  writersOf(
+    namespace: string,
+    partition: PartitionKey,
+  ): Promise<readonly (string | null)[]> {
+    return this.#afterPage(() => {
+      const writers = this.#state.writersIfComplete(
+        namespace,
+        partition.toString(),
+      );
+      if (writers === undefined) throw new ReadModelIncompleteError();
+      return writers;
+    });
+  }
+
   holdsRecordsUnder(namespace: string, prefix: string): Promise<boolean> {
     return this.#afterPage(() =>
       this.#state.holdsRecordsUnder(namespace, prefix)
