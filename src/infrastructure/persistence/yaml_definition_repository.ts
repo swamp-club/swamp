@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
 import { ensureDir } from "@std/fs";
 import {
   basename,
@@ -28,6 +29,7 @@ import {
 } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import {
+  commitCreated,
   commitNowOrStage,
   removeSignalled,
   stageTyped,
@@ -35,6 +37,7 @@ import {
   withChangeSignalled,
 } from "./unit_of_work_scope.ts";
 import {
+  autoDefinitionCreate,
   definitionDeleteBatches,
   definitionSaveBatches,
   type PriorFile,
@@ -1433,6 +1436,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       type,
       definition,
       this.secondaryBaseDir ?? this.baseDir,
+      true,
     );
   }
 
@@ -1440,6 +1444,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     type: ModelType,
     definition: Definition,
     writeBaseDir: string,
+    creates = false,
   ): Promise<void> {
     const dir = this.getTypeDir(type, writeBaseDir);
     await assertSafePath(dir, writeBaseDir);
@@ -1502,6 +1507,42 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           string,
           unknown
         >;
+
+        const target = this.stagingTierOf(targetPath);
+        if (
+          creates && target?.tier === "auto" &&
+          typedStagingActive(this.markDirtyHook)
+        ) {
+          const prior = priors.get(targetPath);
+          if (
+            prior?.name === definition.name && prior.id !== undefined &&
+            prior.id !== definition.id
+          ) {
+            throw new DefinitionNameTakenError(definition.name);
+          }
+          const content = stringifyYaml(cleanData);
+          // the file follows the commit, so a refused create leaves none
+          await commitCreated(this.markDirtyHook, definition.name, [
+            autoDefinitionCreate(
+              definition.id,
+              target.key,
+              new TextEncoder().encode(content),
+            ),
+          ]);
+          // the commit applied other checkouts' deletes, which take an emptied
+          // directory with them
+          await ensureDir(dir);
+          await atomicWriteTextFile(targetPath, content);
+          this.idToActualPath.set(definition.id, targetPath);
+          await this.eventBus?.publish(
+            createDefinitionCreated(
+              type.normalized,
+              definition.id,
+              definition.name,
+            ),
+          );
+          return;
+        }
 
         // if the data is unchanged skip the write, or carry the text over
         // verbatim on a move; otherwise merge onto the existing AST so comments

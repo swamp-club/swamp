@@ -27,6 +27,10 @@ import {
   type HeadIdentity,
   outboxKeyOf,
 } from "../../domain/datastore_v3/commit_outbox.ts";
+import { createIntent } from "../../domain/datastore_v3/intent.ts";
+import { putOp } from "../../domain/datastore_v3/op.ts";
+import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import { WriterFencedError } from "../../domain/datastore_v3/writer_lease.ts";
 import {
   blobPut,
@@ -48,6 +52,10 @@ import {
   type RecoverCommitOutboxOptions,
   requeueRetryableRejections,
 } from "./commit_outbox_recovery.ts";
+import {
+  type DefinitionNames,
+  definitionNamesOf,
+} from "./definition_name_claim.ts";
 import { SqliteCommitOutbox } from "./sqlite_commit_outbox.ts";
 import { setLocalProcessForTesting } from "./process_identity.ts";
 import {
@@ -74,6 +82,7 @@ interface Fixture {
   recover(
     fence: number,
     writerAlive?: RecoverCommitOutboxOptions["writerAlive"] | "default",
+    definitionNames?: DefinitionNames,
   ): ReturnType<typeof recoverCommitOutbox>;
 }
 
@@ -99,11 +108,16 @@ async function withFixture(fn: (fixture: Fixture) => Promise<void>) {
           await store.headIdentity(commit.namespace, commit.partition),
       });
     },
-    async recover(fence, writerAlive = () => false) {
+    async recover(fence, writerAlive = () => false, definitionNames) {
       await store.raiseWriterFence(fence);
       await outbox.recordFence(fence);
       return await recoverCommitOutbox(
-        { outbox, commitStore: store, chunkStore },
+        {
+          outbox,
+          commitStore: store,
+          chunkStore,
+          ...(definitionNames === undefined ? {} : { definitionNames }),
+        },
         {
           fence,
           writer: RECOVERER,
@@ -162,6 +176,113 @@ Deno.test("recoverCommitOutbox: lands an entry whose head is unchanged once, und
     assertEquals((await commitsOf(store)).length, 1);
   });
 });
+
+for (const taken of [true, false]) {
+  Deno.test(`recoverCommitOutbox: ${taken ? "drops" : "lands"} the create of a writer that died, when its name is ${taken ? "held by another definition" : "free"}`, async () => {
+    await withFixture(async ({ store, prepare, recover }) => {
+      const id = crypto.randomUUID();
+      const partition = partitionOf({ kind: "definition", id });
+      await prepare(modelCommit(1, [
+        await putOp({
+          intent: createIntent({
+            kind: "auto-definition.save",
+            autoDefinition: { id },
+          }),
+          key: RecordKey.create("auto-definitions/test/shared.yaml"),
+          inline: btoa(`id: ${id}\nname: shared\n`),
+        }),
+      ], { partition, writer: DEAD, fence: 1, at: NOW.toISOString() }));
+      const asked: string[] = [];
+      const report = await recover(2, undefined, {
+        catchUp: () => Promise.resolve(),
+        exclusively: async (name, fn) => {
+          asked.push(`hold ${name}`);
+          const result = await fn();
+          const landed = (await commitsOf(store, partition)).length;
+          asked.push(`release with ${landed} landed`);
+          return result;
+        },
+        isTaken: (name, _partition, key) => {
+          asked.push(`ask ${name} for ${key}`);
+          return Promise.resolve(taken);
+        },
+      });
+      assertEquals(asked, [
+        "hold shared",
+        "ask shared for auto-definitions/test/shared.yaml",
+        `release with ${taken ? 0 : 1} landed`,
+      ]);
+      assertEquals(report.landed, taken ? 0 : 1);
+      assertEquals(
+        report.drops.map(({ reason, detail }) => ({ reason, detail })),
+        taken
+          ? [{
+            reason: "refused",
+            detail: "another definition already has the name shared",
+          }]
+          : [],
+      );
+      assertEquals((await commitsOf(store, partition)).length, taken ? 0 : 1);
+    });
+  });
+}
+
+for (
+  const [type, lands] of [
+    ["swamp/grant", true],
+    ["swamp/integration", true],
+    ["swamp/server-token", true],
+    ["acme/other", false],
+  ] as const
+) {
+  Deno.test(`recoverCommitOutbox: ${lands ? "lands" : "drops"} a dead writer's create of a ${type} whose name a behavior of another type has`, async () => {
+    await withFixture(async ({ store, prepare, recover }) => {
+      const create = async (dir: string) => {
+        const id = crypto.randomUUID();
+        const partition = partitionOf({ kind: "definition", id });
+        return modelCommit(1, [
+          await putOp({
+            intent: createIntent({
+              kind: "auto-definition.save",
+              autoDefinition: { id },
+            }),
+            key: RecordKey.create(`auto-definitions/${dir}/ops.yaml`),
+            inline: btoa(`id: ${id}\nname: ops\n`),
+          }),
+        ], {
+          partition,
+          txnId: id,
+          writer: DEAD,
+          fence: 1,
+          at: NOW.toISOString(),
+        });
+      };
+      const behavior = await create("acme/deploy");
+      await store.append(behavior);
+      const owner = behavior.partition.toString();
+      const names = definitionNamesOf("/ds", "", store, {
+        appliedDefinitionSeqs: () => Promise.resolve(new Map([[owner, 1]])),
+        catchUp: () => Promise.resolve({ applied: 0, cursor: 1 }),
+        catchUpPartition: () => Promise.resolve({ applied: 0, cursor: 1 }),
+        isComplete: () => true,
+        presentFilesUnder: () =>
+          Promise.resolve([{
+            key: "auto-definitions/acme/deploy/ops.yaml",
+            owner,
+          }]),
+        recordBytes: () => Promise.resolve(undefined),
+      });
+      const dead = await create(type);
+      await prepare(dead);
+      const report = await recover(2, undefined, names);
+      assertEquals(report.landed, lands ? 1 : 0);
+      assertEquals(
+        (await commitsOf(store, dead.partition)).length,
+        lands ? 1 : 0,
+      );
+    });
+  });
+}
 
 Deno.test("recoverCommitOutbox: settles an entry whose commit landed before its writer died", async () => {
   await withFixture(async ({ store, outbox, prepare, recover }) => {

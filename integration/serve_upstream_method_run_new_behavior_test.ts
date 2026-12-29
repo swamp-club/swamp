@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
-import { assert, assertEquals } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertInstanceOf,
+  assertRejects,
+} from "@std/assert";
 import { Command } from "@cliffy/command";
 import { z } from "zod";
 import {
@@ -32,7 +37,11 @@ import {
 } from "../src/cli/remote_run.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
-import type { ModelType } from "../src/domain/models/model_type.ts";
+import { ModelType } from "../src/domain/models/model_type.ts";
+import { SERVE_MEMBER_MODEL_TYPE } from "../src/domain/models/serve/serve_member_names.ts";
+import { SERVE_SHARE_MODEL_TYPE } from "../src/domain/models/serve/serve_share_names.ts";
+import { DefinitionNameTakenError } from "../src/domain/definitions/definition_name_taken.ts";
+import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import {
   type Client,
@@ -45,6 +54,7 @@ import {
   withClientEnv,
   withScratch,
   writeCommand,
+  writeInOpenCommand,
 } from "./serve_upstream_fixtures.ts";
 import type { GrantSpec } from "./serve_upstream_server.ts";
 
@@ -239,6 +249,32 @@ Deno.test({
   },
 });
 
+/** runs `land` once `fn` has looked its name up, just before it creates it */
+async function beforeCreate<T>(
+  land: (type: ModelType) => Promise<void>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const { saveCreated } = YamlDefinitionRepository.prototype;
+  let landed = false;
+  YamlDefinitionRepository.prototype.saveCreated = async function (
+    type,
+    definition,
+  ) {
+    if (!landed) {
+      landed = true;
+      await land(type);
+    }
+    return await saveCreated.call(this, type, definition);
+  };
+  try {
+    const result = await fn();
+    assert(landed, "the run reached its create");
+    return result;
+  } finally {
+    YamlDefinitionRepository.prototype.saveCreated = saveCreated;
+  }
+}
+
 async function newBehaviorRun(
   method: "write" | "look",
   options: { serveDown: boolean; sendAfter?: boolean },
@@ -384,6 +420,318 @@ Deno.test({
       assert(String(error).includes("could not reach serve"), String(error));
       assertEquals(ran, []);
       assertEquals(String(error).includes("lease acquire"), false);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: serve takes one auto-definition per name, whichever member's lands first",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      registerMethods(serve.modelType);
+      const env = serveEnv(serve, "alice-token");
+      const outcomes: string[] = [];
+      for (const member of ["first", "second"]) {
+        const client = await scratch.client(member, { managedConfig: true });
+        try {
+          await writeCommand(
+            scratch,
+            client,
+            env,
+            (repos) =>
+              repos.definitionRepo.saveCreated!(
+                serve.modelType,
+                Definition.create({ name: "shared", globalArguments: {} }),
+              ),
+          );
+          outcomes.push("landed");
+        } catch (error) {
+          outcomes.push(`refused: ${error}`);
+        }
+      }
+      const named = (await serve.log()).filter((entry) =>
+        entry.keys.some((key) => key.endsWith("/shared.yaml"))
+      );
+      assertEquals(named.length, 1, JSON.stringify({ outcomes, named }));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: a member whose create loses the name to another member's runs once, on the behavior that has it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      const ran: string[] = [];
+      registerMethods(serve.modelType, (method) => ran.push(method));
+      const winner = await scratch.client("winner", { managedConfig: true });
+      const loser = await scratch.client("loser", { managedConfig: true });
+      const saved = Definition.create({ name: "raced", globalArguments: {} });
+      assertEquals(
+        await beforeCreate(
+          (type) =>
+            writeInOpenCommand(
+              scratch,
+              winner,
+              serveEnv(serve, "alice-token"),
+              (repos) => repos.definitionRepo.saveCreated!(type, saved),
+            ),
+          () =>
+            run(scratch, loser, serve, [
+              `@${serve.modelType.normalized}`,
+              "write",
+              "raced",
+            ]),
+        ),
+        undefined,
+      );
+      assertEquals(ran, ["write"]);
+      const log = await serve.log();
+      const data = log.filter((e) => e.keys.some((k) => k.includes("/out/1/")));
+      assertEquals(data.length, 1, JSON.stringify(log));
+      assertEquals(
+        (await dataCommitsOf(serve, saved.id)).length,
+        1,
+        JSON.stringify(log),
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: serve refuses an auto-definition whose name another holds under another type",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      registerMethods(serve.modelType);
+      const env = serveEnv(serve, "alice-token");
+      const otherType = ModelType.create(`${serve.modelType.normalized}-other`);
+      registerMethods(otherType);
+      const first = await scratch.client("first", { managedConfig: true });
+      const second = await scratch.client("second", { managedConfig: true });
+      const shared = () =>
+        Definition.create({ name: "shared", globalArguments: {} });
+      // the second's copy is from before the first landed, so only serve knows
+      const refusal = await assertRejects(() =>
+        writeCommand(scratch, second, env, async (repos) => {
+          await writeInOpenCommand(
+            scratch,
+            first,
+            env,
+            (other) =>
+              other.definitionRepo.saveCreated!(serve.modelType, shared()),
+          );
+          await repos.definitionRepo.saveCreated!(otherType, shared());
+        })
+      );
+      assertInstanceOf(refusal, DefinitionNameTakenError, String(refusal));
+      const named = (await serve.log()).filter((entry) =>
+        entry.keys.some((key) => key.endsWith("/shared.yaml"))
+      );
+      assertEquals(named.length, 1, JSON.stringify(named));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode write: serve takes a member's and its shares' records of one name, and refuses a second of either type",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      const env = serveEnv(serve, "alice-token");
+      const first = await scratch.client("first", { managedConfig: true });
+      const second = await scratch.client("second", { managedConfig: true });
+      const save = (client: Client, type: ModelType) =>
+        writeCommand(
+          scratch,
+          client,
+          env,
+          (repos) =>
+            repos.definitionRepo.saveCreated!(
+              type,
+              Definition.create({ name: "edge-1", globalArguments: {} }),
+            ),
+        );
+      await save(first, SERVE_MEMBER_MODEL_TYPE);
+      await save(second, SERVE_SHARE_MODEL_TYPE);
+      const third = await scratch.client("third", { managedConfig: true });
+      for (const type of [SERVE_MEMBER_MODEL_TYPE, SERVE_SHARE_MODEL_TYPE]) {
+        const refusal = await assertRejects(() => save(third, type));
+        assertInstanceOf(refusal, DefinitionNameTakenError, String(refusal));
+      }
+      const named = (await serve.log()).filter((entry) =>
+        entry.keys.some((key) => key.endsWith("/edge-1.yaml"))
+      );
+      assertEquals(named.length, 2, JSON.stringify(named));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: a first run of a name held by a behavior the member may not read is told so, and runs nothing",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      const ran: string[] = [];
+      registerMethods(serve.modelType, (method) => ran.push(method));
+      const env = serveEnv(serve, "alice-token");
+      const owner = await scratch.client("owner", { managedConfig: true });
+      await writeCommand(
+        scratch,
+        owner,
+        env,
+        (repos) =>
+          repos.definitionRepo.saveCreated!(
+            serve.modelType,
+            Definition.create({ name: "hidden", globalArguments: {} }),
+          ),
+      );
+      await serve.setGrants([
+        { ...ALICE_ALL[0], actions: ["write", "run"] },
+        { ...ALICE_ALL[0], actions: ["read"], pattern: "own-*" },
+        ALICE_ALL[1],
+      ]);
+      const member = await scratch.client("member", { managedConfig: true });
+      const error = await run(scratch, member, serve, [
+        `@${serve.modelType.normalized}`,
+        "write",
+        "hidden",
+      ]);
+      assert(
+        String(error).includes("already has the name hidden") &&
+          String(error).includes("may not have read access"),
+        String(error),
+      );
+      assertEquals(ran, []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: a create serve refuses is reported as refused when serve is lost right after",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      registerMethods(serve.modelType);
+      const env = serveEnv(serve, "alice-token");
+      const first = await scratch.client("first", { managedConfig: true });
+      const second = await scratch.client("second", { managedConfig: true });
+      const shared = () =>
+        Definition.create({ name: "shared", globalArguments: {} });
+      const realFetch = globalThis.fetch;
+      let watching = false;
+      let lost = 0;
+      globalThis.fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!watching || new URL(url).origin !== serve.origin) {
+          return await realFetch(input, init);
+        }
+        if (lost > 0) {
+          lost++;
+          throw new Error("serve is lost");
+        }
+        const response = await realFetch(input, init);
+        if (url.includes("/commits") && response.status >= 400) lost = 1;
+        return response;
+      };
+      let refusal: unknown;
+      try {
+        await writeCommand(scratch, second, env, async (repos) => {
+          await writeInOpenCommand(
+            scratch,
+            first,
+            env,
+            (other) =>
+              other.definitionRepo.saveCreated!(serve.modelType, shared()),
+          );
+          watching = true;
+          await repos.definitionRepo.saveCreated!(serve.modelType, shared())
+            .catch((error) => refusal = error);
+          watching = false;
+        });
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+      assert(lost > 1, "the catch-up after the refusal asked serve");
+      assertInstanceOf(refusal, DefinitionNameTakenError, String(refusal));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: a first run whose name a behavior created by name takes runs nothing, and the next run uses that behavior",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      const ran: string[] = [];
+      registerMethods(serve.modelType, (method) => ran.push(method));
+      const creator = await scratch.client("creator", { managedConfig: true });
+      const runner = await scratch.client("runner", { managedConfig: true });
+      const saved = Definition.create({ name: "raced", globalArguments: {} });
+      const go = () =>
+        run(scratch, runner, serve, [
+          `@${serve.modelType.normalized}`,
+          "write",
+          "raced",
+        ]);
+      const error = await beforeCreate(
+        (type) =>
+          writeInOpenCommand(
+            scratch,
+            creator,
+            serveEnv(serve, "alice-token"),
+            (repos) => repos.definitionRepo.save(type, saved),
+          ),
+        go,
+      );
+      assert(String(error).includes("run it again"), String(error));
+      assertEquals(ran, []);
+      assertEquals(await go(), undefined);
+      assertEquals(ran, ["write"]);
+      assertEquals((await dataCommitsOf(serve, saved.id)).length, 1);
     });
   },
 });

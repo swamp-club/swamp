@@ -47,6 +47,7 @@ Deno.test("createWorkerModelRunDeps: createAndSaveDefinition calls markDirty hoo
     await deps.createAndSaveDefinition!(
       ModelType.create("swamp/enrollment-token"),
       definition,
+      true,
     );
 
     assert(

@@ -42,6 +42,7 @@ import type {
   ContentAuthority,
   ContentRefusal,
 } from "../domain/datastore_v3/commit_authorization.ts";
+import { NAME_TAKEN_REASON } from "../domain/datastore_v3/commit_authorization.ts";
 import { ADMIN_RESOURCE } from "../domain/datastore_v3/commit_authorization.ts";
 import {
   type DeclaredIdentity,
@@ -149,6 +150,8 @@ export interface ContentCheckContext {
    * are judged one at a time
    */
   judgedAcrossRuns(runId: string): void;
+  /** the check needs this auto-definition name free, so its creates queue */
+  claimsName(name: string): void;
   now(): Date;
 }
 
@@ -163,6 +166,7 @@ export class ForwardedContentAuthority implements ContentAuthority {
   >();
   readonly #rechecks: (() => Promise<boolean>)[] = [];
   readonly #runIds = new Set<string>();
+  readonly #names = new Set<string>();
   #predicate = false;
 
   constructor(deps: ForwardedContentDeps) {
@@ -277,6 +281,10 @@ export class ForwardedContentAuthority implements ContentAuthority {
     return [...seen.values()];
   }
 
+  namesClaimed(): readonly string[] {
+    return [...this.#names];
+  }
+
   /** a prefix or listing read: no partition lock covers what it saw */
   usedPredicate(): boolean {
     return this.#predicate;
@@ -374,6 +382,9 @@ export class ForwardedContentAuthority implements ContentAuthority {
       },
       judgedAcrossRuns: (runId) => {
         this.#runIds.add(runId);
+      },
+      claimsName: (name) => {
+        this.#names.add(name);
       },
       now: () => deps.now?.() ?? new Date(),
     };
@@ -1119,6 +1130,26 @@ async function checkAutoDefinition(
         `not authorized to run model:${namedHolder.definition.name}`,
       );
     }
+  }
+  // a copy keeps its named definition's id, and that definition shadows
+  // whichever auto-definition has the name
+  if (before === undefined && namedHolder === null) {
+    const { definitionNames } = context.deps.v3;
+    const nameFree = async () =>
+      !await definitionNames.isTaken(
+        after.name,
+        context.deps.partition,
+        op.key.toString(),
+        context.deps.signal,
+      );
+    if (!await nameFree()) {
+      return {
+        ...refused(op, "another behavior already has its name"),
+        reason: NAME_TAKEN_REASON,
+      };
+    }
+    context.claimsName(after.name);
+    context.recheckUnderLock(nameFree);
   }
   const directShape =
     withoutGlobals(after) === withoutGlobals(directlyCreated(after)) ||

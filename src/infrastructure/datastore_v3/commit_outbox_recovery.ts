@@ -55,6 +55,10 @@ import {
 import { localProcess } from "./process_identity.ts";
 import { ServeCommitRefusedError } from "./serve_upstream_errors.ts";
 import { carryOfLanded } from "../../domain/datastore_v3/offline_rebase.ts";
+import {
+  autoDefinitionIn,
+  type DefinitionNames,
+} from "./definition_name_claim.ts";
 import { flushOfflineEntries, type OfflineFlushPort } from "./offline_flush.ts";
 import type { SqliteCommitStore } from "./sqlite_commit_store.ts";
 
@@ -72,6 +76,7 @@ export interface OutboxRecoveryTarget {
     };
   readonly chunkStore: Pick<ChunkStore, "missing" | "syncStored">;
   readonly offline?: OfflineFlushPort;
+  readonly definitionNames?: DefinitionNames;
 }
 
 export interface RecoverCommitOutboxOptions {
@@ -288,7 +293,7 @@ export async function recoverCommitOutbox(
     const { commit } = entry;
     const outcome = deferredPartitions.has(commit.partition.toString())
       ? { kind: "deferred" as const }
-      : await recoverEntry(target, entry, options, clock, signal);
+      : await recoverNamed(target, entry, options, clock, signal);
     if (outcome.kind === "rejected") {
       // kept with its code, and its partition waits with it, as a deferred
       // entry's does
@@ -412,6 +417,20 @@ type EntryOutcome =
     readonly detail?: string;
   };
 
+/** a create's name check and its landing hold the name, as a new create's do */
+async function recoverNamed(
+  ...args: Parameters<typeof recoverEntry>
+): Promise<EntryOutcome> {
+  const [{ definitionNames }, { base, commit }] = args;
+  const creates = base.seq === 0 ? autoDefinitionIn(commit) : undefined;
+  return creates === undefined || definitionNames === undefined
+    ? await recoverEntry(...args)
+    : await definitionNames.exclusively(
+      creates.name,
+      () => recoverEntry(...args),
+    );
+}
+
 async function recoverEntry(
   target: OutboxRecoveryTarget,
   entry: OutboxEntry,
@@ -442,6 +461,25 @@ async function recoverEntry(
       kind: "dropped",
       reason: "head-moved",
       ...(options.forwarded === true ? { detail: FORWARDED_HEAD_MOVED } : {}),
+    };
+  }
+  // its writer died before it landed, and another checkout may have created the
+  // name since; a partition's first commit is the only one that creates
+  const creates = head.seq === 0 ? autoDefinitionIn(commit) : undefined;
+  if (
+    creates !== undefined &&
+    await target.definitionNames?.isTaken(
+        creates.name,
+        commit.partition,
+        creates.key,
+        signal,
+      ) ===
+      true
+  ) {
+    return {
+      kind: "dropped",
+      reason: "refused",
+      detail: `another definition already has the name ${creates.name}`,
     };
   }
   // its content cannot be stored again, so a commit naming a missing chunk

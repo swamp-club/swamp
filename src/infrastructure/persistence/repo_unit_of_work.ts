@@ -158,8 +158,8 @@ export function bindCommitLogEngine(
     throw new Error("a repository context's hook already has a commit log");
   }
   engines.set(markDirty, engine);
-  directAppenders.register(markDirty, async (changes) => {
-    const outcome = await engine.appendToOpenUnit?.(changes);
+  directAppenders.register(markDirty, async (changes, options) => {
+    const outcome = await engine.appendToOpenUnit?.(changes, options);
     return outcome === "committed" || outcome === "queued" ||
       outcome === "excluded";
   });

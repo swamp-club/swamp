@@ -20,7 +20,13 @@
 import { assert, assertEquals } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { partitionOf } from "../src/domain/datastore_v3/partition_key.ts";
-import { partitionLockKey } from "../src/infrastructure/datastore_v3/partition_locks.ts";
+import {
+  definitionNameLockKey,
+  partitionLockKey,
+} from "../src/infrastructure/datastore_v3/partition_locks.ts";
+import { createIntent } from "../src/domain/datastore_v3/intent.ts";
+import { putOp } from "../src/domain/datastore_v3/op.ts";
+import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
 import { forwardedCommitGateOf } from "../src/serve/forwarded_commit_gate.ts";
 import { setCommitStageBarrierForTesting } from "../src/serve/datastore_api.ts";
 import { stringify as stringifyYaml } from "@std/yaml";
@@ -487,5 +493,76 @@ Deno.test({
       undefined,
       { managedConfig: true },
     );
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded commits: of serve's own create of a name and a forwarded one at the same moment, one lands",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const mayRun = [
+      grant({
+        actions: ["read", "write", "run"],
+        resource: { kind: "model", pattern: "*" },
+      }),
+    ];
+    await withServer(mayRun, async (server) => {
+      const type = server.modelType;
+      const own = Definition.create({ name: "raced", globalArguments: {} });
+      const id = crypto.randomUUID();
+      const op = await putOp({
+        intent: createIntent({
+          kind: "auto-definition.save",
+          autoDefinition: { id },
+        }),
+        key: RecordKey.create(
+          `auto-definitions/${type.toDirectoryPath()}/raced.yaml`,
+        ),
+        inline: btoa(stringifyYaml(JSON.parse(JSON.stringify({
+          ...Definition.create({ name: "raced", globalArguments: {} }).toData(),
+          id,
+          type: type.normalized,
+        })))),
+      });
+      const gate = forwardedCommitGateOf(server.v3);
+      let forwarded: Promise<{ status: number }> | undefined;
+      let local: Promise<string> | undefined;
+      // both are judged with the name free, then wait for it
+      await server.v3.holdPartitions(
+        [definitionNameLockKey(server.v3.namespace, "raced")],
+        async () => {
+          forwarded = post(
+            `${server.url}/partitions/definition--${id}/commits`,
+            "alice-token",
+            commitBody({
+              expectedSeq: 0,
+              txnId: crypto.randomUUID(),
+              ops: [op.toJSON()],
+              chunks: [],
+            }, []),
+          );
+          await waitFor(() => gate.state.exclusive, "the forwarded section");
+          local = runInRootUnitOfWork(
+            server.ctx.repoContext,
+            { flush: undefined },
+            () => server.ctx.repoContext.definitionRepo.saveCreated!(type, own),
+          ).then(() => "landed", (error) => error.name);
+        },
+      );
+      const outcome = { forwarded: await forwarded!, local: await local! };
+      const landed = [
+        outcome.forwarded.status === 200,
+        outcome.local === "landed",
+      ];
+      assertEquals(
+        landed.filter(Boolean).length,
+        1,
+        JSON.stringify(outcome),
+      );
+      if (landed[0]) assertEquals(outcome.local, "DefinitionNameTakenError");
+      else assertEquals(outcome.forwarded.status, 403);
+    });
   },
 });

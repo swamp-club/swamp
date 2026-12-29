@@ -228,6 +228,10 @@ import {
   recoverCommitOutbox,
   registerOwnCommitWriter,
 } from "./commit_outbox_recovery.ts";
+import {
+  type DefinitionNames,
+  definitionNamesOf,
+} from "./definition_name_claim.ts";
 import { localProcess } from "./process_identity.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import {
@@ -780,6 +784,7 @@ export interface V3Datastore {
   readonly catalogStore: CatalogStore;
   readonly namespace: string;
   readonly writer: CommitWriter;
+  readonly definitionNames: DefinitionNames;
   catchUp(signal?: AbortSignal, options?: CatchUpOptions): Promise<void>;
   /**
    * a catch-up that first resets the read model to apply every commit again,
@@ -1439,6 +1444,12 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         .debug`Could not read what serve said of run initiators: ${readError}`;
     }
   }
+  const definitionNames = definitionNamesOf(
+    resolve(datastorePath),
+    namespace,
+    commitStore,
+    readModel,
+  );
   const serveCatchUp = serveClient !== undefined && serveState !== undefined
     ? new ServeCatchUp({
       client: serveClient,
@@ -1458,6 +1469,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             outbox,
             commitStore: serveSink.upstream,
             chunkStore,
+            definitionNames,
             ...(offlineFlushPort !== undefined
               ? { offline: offlineFlushPort }
               : {}),
@@ -2355,6 +2367,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     catalogStore,
     namespace,
     writer,
+    definitionNames,
     ...(serveSink !== undefined
       ? { serveUpstreamStore: serveSink.upstream }
       : {}),
@@ -2914,6 +2927,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         namespace: unitNamespace,
         writer,
         signal: lifetime.signal,
+        definitionNames,
         tracker,
         configEditBases,
         lastChangeOf: (partition: PartitionKey, key: string) =>
@@ -3074,6 +3088,23 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
                   setTimeout(resolve, DIRECT_APPEND_BACKOFF_MS * attempt)
                 );
                 continue;
+              }
+              if (
+                refused && appendOptions?.claimsName !== undefined &&
+                serveCatchUp !== undefined
+              ) {
+                // the caller looks up what holds the name at serve
+                try {
+                  await catchUpFromServe(lifetime.signal, "write");
+                  await definitionNames.catchUp(
+                    appendOptions.claimsName,
+                    lifetime.signal,
+                  );
+                } catch (catchUpError) {
+                  // the refusal is what the user needs to see
+                  logger
+                    .debug`Catching up after a refused create failed: ${catchUpError}`;
+                }
               }
               throw new AppendUnrecordedError(error, refused);
             }

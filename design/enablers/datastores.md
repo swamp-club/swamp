@@ -3970,13 +3970,67 @@ commit that data before the run's unit commits: the lifecycle intent
 (`saveNow`), and the recovery that commits a killed command's finished
 versions. Either one used to leave data under an id no definition held, so the
 name was refused as `behavior_orphaned` from then on. So the save of an
-auto-definition that did not exist goes through `commitNowOrStage`: its own
-commit at once, through the direct append `saveNow` uses. A first run makes as
-many commits as before, one of them earlier. If the append fails, the change is
-staged and commits with the unit, as every other definition write does. The
-early commit outlives its unit: a run that is killed before it writes, or whose
-unit discards its work, leaves a definition with no data, which the next run by
-that name uses.
+auto-definition that did not exist is its own commit at once, through the
+direct append `saveNow` uses. A first run makes as many commits as before, one
+of them earlier. The early commit outlives its unit: a run that is killed before
+it writes, or whose unit discards its work, leaves a definition with no data,
+which the next run by that name uses.
+
+A create (`saveCreated`, from a run by type or `context.runModel`) goes through
+`commitCreated`: it lands, is queued offline, or throws before the method runs.
+It is never staged after a failure, since the run would then commit data under
+an id whose definition never lands. The file is written after the commit. Any
+other save of an auto-definition that did not exist (a reconnect) goes through
+`commitNowOrStage`, which stages the change when the append fails.
+
+**The commit decides who owns a name.** The create lock is per checkout, so two
+checkouts of one datastore can both find a name free. Each definition has a
+partition of its own, so nothing about the partitions makes the two creates
+collide. The direct append of a create therefore names what it claims
+(`DirectAppendOptions.claimsName`), and `DefinitionNames`
+(`definition_name_claim.ts`) looks for another live auto-definition of that
+name, of any type, inside the commit section, where writers are ordered. If
+there is one, the commit is refused as `name-taken`, nothing is left behind, and
+both create paths look the name up again and use that definition; its type,
+access and global-argument checks are the ones any found definition gets. When
+the holder was deleted in between, the create is tried again, at most
+`MAX_CREATE_ATTEMPTS` times.
+
+The check reads the names in the definition commits this checkout has not
+applied and applies only those that bear on the name, once ahead of the commit
+section and again inside it. Creates in one process queue on the name
+(`definitionNameLockKey`), as do serve's own create and a forwarded one. Serve
+judges a forwarded create by the same rule and refuses it as `name-taken`, or as
+`key-owned-elsewhere` when the file key is the same; the refusal does not say
+which definition holds the name. Outbox recovery applies the rule as well: a
+create its writer prepared but did not land is dropped when the name was taken
+since. A definition committed twice under one name by an older swamp stays as it
+is.
+
+The rule has a closed list of exceptions, `TYPES_NAMED_WITHIN_TYPE`
+(`control_plane_types.ts`), which the commit, outbox recovery and serve all read
+through `isTaken`. Swamp creates records of these types through a lookup by type
+and name together, which never sees a definition of another type, so each is
+judged against its own type alone. A hub keeps a member and that member's shares
+under the member's name, a user's behavior may already be called `leases` or
+`pending`, and recovery after a crash must not drop a grant because a behavior
+has its name. Any other type, one added later included, is judged against every
+type. A rules test ties the list to the lookups in the source.
+
+A definition whose name cannot be a file name is stored under its id, so only
+its content says the name. The check reads the newest committed content of all of
+them at once, from the log and the compacted base (`definitionOpsAfter`,
+`baseDefinitionRecords`), since it holds the writer lease meanwhile; it opens a
+file only when the store does not hold its content inline.
+
+When a compaction folded a partition the check needs, applying it loads the
+whole base, which leaves the read model incomplete. The check then catches up in
+full: an incomplete index cannot show that a name is free, and a serve would
+answer 503 until something else caught up.
+
+A create commits through the unit staging would use (`boundTypedStager`): a use
+case may have opened an unbound unit inside the v3 one, and the direct append
+alone looks only at the innermost.
 
 **Preconditions.** Only authored managed-config definitions and workflows
 carry them, so a concurrent edit or create from another checkout is refused
@@ -9136,7 +9190,8 @@ to the same write. The checks the handlers share are one implementation
   behavior, which shadows it as it does on a direct repo, for a caller who
   could write that auto-definition: `write` on it, or `admin` when its type is
   admin-only or restricted, so shadowing never routes an admin-only type's
-  runs to another principal's behavior.
+  runs to another principal's behavior. An auto-definition's create is refused
+  while another auto-definition holds its name, checked again under the lock.
   The id checks run again under the lock; two creates of one name share the
   name's config partition, so its head orders them.
 - **Behavior and workflow edits**: `write` on the result, `tag` for a retag

@@ -78,6 +78,12 @@ export interface DirectAppendOptions {
    * of alone; a refusal of any of it refuses the append
    */
   readonly withStaged?: boolean;
+  /**
+   * the changes create an auto-definition of this name: refused as name-taken
+   * while another live auto-definition holds it, judged where writers are
+   * ordered
+   */
+  readonly claimsName?: string;
 }
 
 export interface CommitLogUnitOfWork extends UnitOfWork {

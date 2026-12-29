@@ -25,7 +25,14 @@ import type {
 } from "../../domain/datastore/unit_of_work.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { resourceRootUrl } from "../runtime/resource_root.ts";
-import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import {
+  AppendUnrecordedError,
+  type TypedChange,
+} from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import {
+  DefinitionNameTakenError,
+  isNameRefusal,
+} from "../../domain/definitions/definition_name_taken.ts";
 import { legacyUnitOfWorkTarget } from "./legacy_unit_of_work.ts";
 import {
   directAppenders,
@@ -200,6 +207,35 @@ export async function stageTyped(
   unitWrites.signal(bound.unit);
   const changes = await build();
   if (changes.length > 0) await bound.stage(changes);
+}
+
+/**
+ * commits a new auto-definition or throws, never staging it past a failure: a
+ * run would otherwise commit data under an id whose definition never lands
+ */
+export async function commitCreated(
+  markDirty: MarkDirtyHook | undefined,
+  name: string,
+  changes: readonly TypedChange[],
+): Promise<void> {
+  // the unit staging would use, which one a use case opened may hide
+  const unit = markDirty && boundTypedStager(markDirty)?.unit;
+  const append = markDirty && directAppenders.of(markDirty);
+  try {
+    if (
+      unit !== undefined && append !== undefined &&
+      await runInUnitOfWork(unit, () => append(changes, { claimsName: name }))
+    ) return;
+  } catch (error) {
+    const cause = error instanceof AppendUnrecordedError ? error.cause : error;
+    if (isNameRefusal(cause)) {
+      throw new DefinitionNameTakenError(name);
+    }
+    throw cause;
+  }
+  throw new Error(
+    `The new definition ${name} could not be committed on its own, so nothing was run`,
+  );
 }
 
 /**

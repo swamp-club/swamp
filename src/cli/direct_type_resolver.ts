@@ -120,7 +120,10 @@ export function createDirectTypeResolver(
       {
         lookupDefinition,
         getModelDef: (type) => resolveModelType(type, getAutoResolver()),
-        saveDefinition: (type, def) => autoDefRepo.save(type, def),
+        saveDefinition: (type, def, creates) =>
+          creates
+            ? autoDefRepo.saveCreated(type, def)
+            : autoDefRepo.save(type, def),
         getDefinitionPath: (type, id) =>
           autoDefRepo.getPath(type, id as DefinitionId),
         isAutoDefinition: (definition, type) =>

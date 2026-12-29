@@ -23,7 +23,10 @@ import type {
   UnitOfWork,
   UnitOfWorkBinding,
 } from "../../domain/datastore/unit_of_work.ts";
-import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import type {
+  DirectAppendOptions,
+  TypedChange,
+} from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 
 const hooks = new WeakMap<UnitOfWork, MarkDirtyHook>();
 const required = new WeakSet<MarkDirtyHook>();
@@ -125,6 +128,7 @@ export const typedStagers = {
 /** resolves false when the changes were not taken and still need staging */
 export type DirectAppender = (
   changes: readonly TypedChange[],
+  options?: DirectAppendOptions,
 ) => Promise<boolean>;
 
 const appenders = new WeakMap<MarkDirtyHook, DirectAppender>();

@@ -64,6 +64,7 @@ function context(stored: Record<string, string>): ContentCheckContext {
     holdsRecordsUnder: () => Promise.resolve(false),
     keysIn: () => Promise.resolve([]),
     recheckUnderLock: () => {},
+    claimsName: () => {},
     judgedAcrossRuns: () => {},
     now: () => new Date(),
   };

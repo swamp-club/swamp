@@ -79,6 +79,11 @@ import {
   jsonSuffixHint,
 } from "../../domain/inputs/input_validation_service.ts";
 import type { SwampError } from "../errors.ts";
+import {
+  DEFINITION_NAME_TAKEN_CODE,
+  DefinitionNameTakenError,
+  MAX_CREATE_ATTEMPTS,
+} from "../../domain/definitions/definition_name_taken.ts";
 import type { UnreadableDefinitionsLookup } from "../unreadable_definitions.ts";
 import {
   behaviorOrphaned,
@@ -105,7 +110,16 @@ export interface DirectExecutionDeps {
   getModelDef: (
     type: ModelType,
   ) => ModelDefinition | undefined | Promise<ModelDefinition | undefined>;
-  saveDefinition: (type: ModelType, definition: Definition) => Promise<void>;
+  /**
+   * `creates` is true for a definition no lookup found: it goes to the
+   * repository's saveCreated, which throws DefinitionNameTakenError when
+   * another checkout's create won
+   */
+  saveDefinition: (
+    type: ModelType,
+    definition: Definition,
+    creates: boolean,
+  ) => Promise<void>;
   getDefinitionPath: (type: ModelType, id: string) => string;
   /** absent, a global argument the run leaves out keeps its stored value */
   isAutoDefinition?: (
@@ -455,7 +469,7 @@ async function adoptDefinition(
     };
   }
   if (globalArgsDiffer) {
-    await deps.saveDefinition(existing.type, existing.definition);
+    await deps.saveDefinition(existing.type, existing.definition, false);
   }
 
   return {
@@ -746,7 +760,7 @@ export async function resolveOrCreateDefinition(
     });
     await observeDiagnosticPhase("definition_save", {
       "swamp.diagnostic.definition_outcome": "created",
-    }, () => deps.saveDefinition(resolvedType, definition));
+    }, () => deps.saveDefinition(resolvedType, definition, true));
     return {
       ok: true,
       definition: withRealGlobals(definition, routed.globalArguments),
@@ -759,41 +773,63 @@ export async function resolveOrCreateDefinition(
     };
   };
 
+  const adoptRaceWinner = async (): Promise<DirectExecutionResult | null> => {
+    // Re-check under lock — race losers adopt the winner's definition,
+    // then apply their own global arguments to it: forEach iterations
+    // sharing one modelName can each pass different globalArgs, so a
+    // loser must not run with the winner's.
+    const raceWinner = await withDiagnosticAttributes(
+      { "swamp.diagnostic.lookup_attempt": "recheck" },
+      () => deps.lookupDefinition(definitionName),
+    );
+    if (raceWinner) {
+      return await adoptExistingDefinition(
+        deps,
+        raceWinner,
+        typeArg,
+        definitionName,
+        resolvedType,
+        modelDef,
+        routed,
+        hiddenKeys,
+        // Compared and stored in persisted form, as on the fast path, so
+        // the occurrences dataRangeCheck finds are positions in the value
+        // that is stored.
+        vouched,
+        persistedGlobal,
+        dataRangeCheck,
+        creation,
+      );
+    }
+    return null;
+  };
+
+  // the lock orders this checkout's creates; another checkout's commit can
+  // still come first, and its definition is then the one to run
+  const adoptOrCreate = async (): Promise<DirectExecutionResult> => {
+    for (let attempt = 1;; attempt++) {
+      const adopted = await adoptRaceWinner();
+      if (adopted !== null) return adopted;
+      try {
+        return await createResult();
+      } catch (error) {
+        if (!(error instanceof DefinitionNameTakenError)) throw error;
+        if (attempt === MAX_CREATE_ATTEMPTS) {
+          return {
+            ok: false,
+            error: { code: DEFINITION_NAME_TAKEN_CODE, message: error.message },
+          };
+        }
+      }
+    }
+  };
+
   // Serialize auto-creation with a name-based file lock so concurrent
   // processes converge on a single definition instead of creating duplicates.
   if (lockDir) {
     const lock = createAutoDefinitionLock(lockDir, definitionName);
     try {
-      return await lock.withLock(async () => {
-        // Re-check under lock — race losers adopt the winner's definition,
-        // then apply their own global arguments to it: forEach iterations
-        // sharing one modelName can each pass different globalArgs, so a
-        // loser must not run with the winner's.
-        const raceWinner = await withDiagnosticAttributes(
-          { "swamp.diagnostic.lookup_attempt": "recheck" },
-          () => deps.lookupDefinition(definitionName),
-        );
-        if (raceWinner) {
-          return await adoptExistingDefinition(
-            deps,
-            raceWinner,
-            typeArg,
-            definitionName,
-            resolvedType,
-            modelDef,
-            routed,
-            hiddenKeys,
-            // Compared and stored in persisted form, as on the fast path, so
-            // the occurrences dataRangeCheck finds are positions in the value
-            // that is stored.
-            vouched,
-            persistedGlobal,
-            dataRangeCheck,
-            creation,
-          );
-        }
-        return await createResult();
-      });
+      return await lock.withLock(adoptOrCreate);
     } catch (e) {
       if (e instanceof LockTimeoutError) {
         return {
@@ -810,5 +846,5 @@ export async function resolveOrCreateDefinition(
     }
   }
 
-  return await createResult();
+  return await adoptOrCreate();
 }

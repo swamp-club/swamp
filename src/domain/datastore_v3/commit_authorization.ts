@@ -59,6 +59,9 @@ import type { RecordKey } from "./record_key.ts";
 
 export const RUN_INITIATOR_MISMATCH_REASON = "run-initiator-mismatch";
 
+/** a create of an auto-definition whose name another one holds */
+export const NAME_TAKEN_REASON = "name-taken";
+
 export const RUN_INITIATOR_MISMATCH_CODE = "run_initiator_mismatch";
 
 export type CommitRefusalReason =
@@ -73,6 +76,7 @@ export type CommitRefusalReason =
   | "forbidden"
   | "content-refused"
   | "version-out-of-range"
+  | typeof NAME_TAKEN_REASON
   | typeof RUN_INITIATOR_MISMATCH_REASON;
 
 export interface CommitRefusal {
@@ -156,7 +160,9 @@ export function isContentChecked(op: Op): op is PutOp {
 
 export interface ContentRefusal {
   readonly message: string;
-  readonly reason?: typeof RUN_INITIATOR_MISMATCH_REASON;
+  readonly reason?:
+    | typeof NAME_TAKEN_REASON
+    | typeof RUN_INITIATOR_MISMATCH_REASON;
 }
 
 /**

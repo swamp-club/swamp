@@ -879,6 +879,32 @@ export class ReadModelState {
       : { owner: row.owner, mark: row.mark, present: row.present === 1 };
   }
 
+  appliedSeqsIn(
+    namespace: string,
+    range: { readonly from: string; readonly to: string },
+  ): ReadonlyMap<string, number> {
+    this.#requireOpen();
+    const rows = this.#db.prepare(
+      "SELECT partition, applied_seq FROM partition_progress " +
+        "WHERE namespace = ? AND partition >= ? AND partition < ?",
+    ).all(namespace, range.from, range.to) as {
+      partition: string;
+      applied_seq: number;
+    }[];
+    return new Map(rows.map((row) => [row.partition, row.applied_seq]));
+  }
+
+  presentFilesUnder(
+    namespace: string,
+    dir: string,
+  ): { readonly key: string; readonly owner: string }[] {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT record_key AS key, owner FROM materialised_keys " +
+        "WHERE namespace = ? AND record_key > ? AND record_key < ? AND present = 1",
+    ).all(namespace, `${dir}/`, `${dir}0`) as { key: string; owner: string }[];
+  }
+
   liveRecords(namespace: string, partition: string): LiveRecord[] {
     this.#requireOpen();
     return (this.#selectRecords.all(namespace, partition) as {
