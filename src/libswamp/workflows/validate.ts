@@ -40,7 +40,11 @@ import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_erro
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import type { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
-import { routeInputsBySchema } from "../models/direct_execution.ts";
+import {
+  globalArgsHiddenByMethod,
+  leftOutGlobalArgs,
+  routeInputsBySchema,
+} from "../models/direct_execution.ts";
 import type { ModelDefinition } from "../../domain/models/model.ts";
 import type { Definition } from "../../domain/definitions/definition.ts";
 import { containsExpression } from "../../domain/expressions/expression_parser.ts";
@@ -307,7 +311,13 @@ async function resolveByType(
     status: "resolved",
     requiredArgs,
     instanceProvidedArgs: existing
-      ? adoptedInstanceArgs(existing.definition, methodName, modelDef, step)
+      ? await adoptedInstanceArgs(
+        definitionRepo,
+        existing,
+        methodName,
+        modelDef,
+        step,
+      )
       : undefined,
     reservedTagRefusal,
     modelType: type.normalized,
@@ -316,15 +326,17 @@ async function resolveByType(
 
 // follows adoptDefinition's keep-or-replace rule on authored values, not its
 // persisted forms, so a value it could match counts as replacing, never kept
-function adoptedInstanceArgs(
-  definition: Definition,
+async function adoptedInstanceArgs(
+  definitionRepo: YamlDefinitionRepository,
+  { definition, type }: { definition: Definition; type: ModelType },
   methodName: string,
   modelDef: ModelDefinition,
   step: Parameters<ModelMethodResolver["resolve"]>[3],
-): string[] {
+): Promise<string[]> {
   const methodArgs = Object.keys(definition.getMethodArguments(methodName));
   const stored = definition.globalArguments as Record<string, unknown>;
   let routed: Record<string, unknown>;
+  let hiddenKeys: ReadonlySet<string> = new Set();
   if (step?.globalArgs !== undefined) {
     if (step.globalArgs === "unknown") return methodArgs;
     routed = step.globalArgs;
@@ -337,11 +349,15 @@ function adoptedInstanceArgs(
     );
     if ("error" in result) return methodArgs;
     routed = result.globalArguments;
+    hiddenKeys = globalArgsHiddenByMethod(modelDef, methodName);
   }
-  const keepsStored = Object.entries(routed).every(([key, value]) =>
+  const valuesMatch = Object.entries(routed).every(([key, value]) =>
     !containsExpression(JSON.stringify(value) ?? "") &&
     JSON.stringify(stored[key]) === JSON.stringify(value)
   );
+  const keepsStored = valuesMatch &&
+    (leftOutGlobalArgs(stored, routed, hiddenKeys).length === 0 ||
+      !await definitionRepo.isAutoDefinition(definition, type));
   return keepsStored ? [...methodArgs, ...Object.keys(stored)] : methodArgs;
 }
 

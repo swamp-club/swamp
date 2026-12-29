@@ -704,6 +704,8 @@ export async function* modelMethodRun(
                         await input.definitionSaved?.(type, definition);
                       },
                     getDefinitionPath: deps.getDefinitionPath,
+                    isAutoDefinition: (definition, type) =>
+                      deps.definitionRepo.isAutoDefinition(definition, type),
                     findOrphanedOwners: deps.findOrphanedOwners,
                     orphansReconnectable: deps.orphansReconnectable,
                     datastoreUnchecked: deps.datastoreUnchecked,

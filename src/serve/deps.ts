@@ -249,6 +249,8 @@ export async function createWorkflowRunDeps(
             },
             getDefinitionPath: (type, id) =>
               autoDefRepo.getPath(type, id as DefinitionId),
+            isAutoDefinition: (definition, type) =>
+              repoContext.definitionRepo.isAutoDefinition(definition, type),
             orphansReconnectable: repoContext.commitLog === undefined,
             unreadableDefinitions: unreadableDefinitionsLookup(
               repoContext.definitionRepo,

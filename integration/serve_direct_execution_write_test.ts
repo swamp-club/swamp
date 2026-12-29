@@ -24,6 +24,10 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
+import { Job } from "../src/domain/workflows/job.ts";
+import { Step } from "../src/domain/workflows/step.ts";
+import { StepTask } from "../src/domain/workflows/step_task.ts";
+import { Workflow } from "../src/domain/workflows/workflow.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import {
   createServeCtx,
@@ -49,7 +53,10 @@ async function withRegionType(
   modelRegistry.register({
     type,
     version: "2026.01.01.1",
-    globalArguments: z.object({ region: z.string() }),
+    globalArguments: z.object({
+      region: z.string(),
+      zone: z.string().optional(),
+    }),
     methods: {
       ping: {
         description: "records that it ran",
@@ -89,7 +96,7 @@ function grants(type: ModelType, writable: boolean): Grant[] {
   ];
 }
 
-function directRun(type: ModelType, region: string) {
+function directRun(type: ModelType, region: string, zone?: string) {
   return {
     type: "model.method.run",
     id: crypto.randomUUID(),
@@ -98,7 +105,7 @@ function directRun(type: ModelType, region: string) {
       methodName: "ping",
       typeArg: type.normalized,
       definitionName: NAME,
-      inputs: { region },
+      inputs: { region, ...(zone === undefined ? {} : { zone }) },
     },
   };
 }
@@ -112,6 +119,11 @@ function runErrorCode(frames: Frame[]): string | undefined {
     if (event?.kind === "error") return event.error?.code;
   }
   return errorFrame(frames)?.error?.code;
+}
+
+async function storedGlobals(repo: ServeRepo): Promise<unknown> {
+  const found = await repo.repoContext.definitionRepo.findByNameGlobal(NAME);
+  return found?.definition.globalArguments;
 }
 
 async function storedRegion(repo: ServeRepo): Promise<unknown> {
@@ -188,7 +200,75 @@ for (const detached of [false, true]) {
       });
     });
   });
+
+  Deno.test(`serve direct execution (${path}): leaving out a global argument an earlier run gave drops it, and needs write`, async () => {
+    await withRegionType(async (type, ran) => {
+      await withServeRepo(async (repo) => {
+        const send = async (writable: boolean, region: string, zone?: string) =>
+          runErrorCode(
+            await sendRequest(
+              createServeCtx(repo, grants(type, writable), { detached }),
+              directRun(type, region, zone),
+              undefined,
+              { awaitRuns: detached },
+            ),
+          );
+        assertEquals(await send(true, "eu", "a"), undefined);
+
+        assertEquals(await send(false, "eu"), "unauthorized");
+        assertEquals(await storedGlobals(repo), { region: "eu", zone: "a" });
+        assertEquals(ran, ["ping"]);
+
+        assertEquals(await send(false, "eu", "a"), undefined);
+        assertEquals(await send(true, "eu"), undefined);
+        assertEquals(await storedGlobals(repo), { region: "eu" });
+        assertEquals(ran, ["ping", "ping", "ping"]);
+      });
+    });
+  });
 }
+
+Deno.test("serve workflow run: a direct step leaving out a global argument an earlier run gave drops it", async () => {
+  await withRegionType(async (type, ran) => {
+    await withServeRepo(async (repo) => {
+      const ctx = createServeCtx(repo, [
+        grant({}),
+        grant({ resource: { kind: "workflow", pattern: "*" } }),
+      ]);
+      for (
+        const [name, globals] of [
+          ["both", { region: "eu", zone: "a" }],
+          ["one", { region: "eu" }],
+        ] as const
+      ) {
+        await repo.repoContext.workflowRepo.save(Workflow.create({
+          name,
+          jobs: [Job.create({
+            name: "main",
+            steps: [Step.create({
+              name: "ping",
+              task: StepTask.directExecution(
+                type.normalized,
+                NAME,
+                "ping",
+                {},
+                globals,
+              ),
+            })],
+          })],
+        }));
+        const frames = await sendRequest(ctx, {
+          type: "workflow.run",
+          id: crypto.randomUUID(),
+          payload: { workflowIdOrName: name },
+        });
+        assertEquals(runErrorCode(frames), undefined);
+        assertEquals(await storedGlobals(repo), globals);
+      }
+      assertEquals(ran, ["ping", "ping"]);
+    });
+  });
+});
 
 Deno.test("serve direct execution: a restricted type's definition is saved only for an admin", async () => {
   await withRegionType(async (type, ran) => {

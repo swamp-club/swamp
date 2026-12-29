@@ -32,6 +32,10 @@ import { Job } from "../../domain/workflows/job.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
+import {
+  SWAMP_SUBDIRS,
+  swampPath,
+} from "../../infrastructure/persistence/paths.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
 import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_error.ts";
@@ -1025,6 +1029,7 @@ Deno.test("createWorkflowValidateDeps: a type-referenced step's global arguments
 async function withCredentialType(
   fn: (ctx: {
     modelType: ModelType;
+    dir: string;
     repo: YamlDefinitionRepository;
     stepInputs: (
       task: StepTask,
@@ -1060,6 +1065,7 @@ async function withCredentialType(
     );
     await fn({
       modelType,
+      dir,
       repo,
       stepInputs: async (task, inputs) => {
         const results = await deps.validate(Workflow.create({
@@ -1132,6 +1138,35 @@ Deno.test("createWorkflowValidateDeps: a type step naming an existing instance t
       }),
     );
     assertEquals(sameValue?.passed, true, sameValue?.error);
+  });
+});
+
+Deno.test("createWorkflowValidateDeps: a type step leaving out a global argument of an auto-created instance must supply the required ones", async () => {
+  await withCredentialType(async ({ modelType, dir, stepInputs }) => {
+    const autoRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      swampPath(dir, SWAMP_SUBDIRS.autoDefinitions),
+      false,
+    );
+    await saveInstance(autoRepo, modelType, "yt", {
+      clientId: "abc",
+      clientSecret: "${{ vault.get('v', 'secret') }}",
+    });
+    const step = (globals: Record<string, unknown>) =>
+      stepInputs(
+        StepTask.directExecution(modelType.normalized, "yt", "publish", {
+          videoId: "v1",
+          slug: "s1",
+          ...globals,
+        }),
+      );
+
+    const none = await step({});
+    assertEquals(none?.passed, true, none?.error);
+
+    const some = await step({ clientId: "abc" });
+    assertEquals(some?.error, "Missing required inputs: clientSecret");
   });
 });
 

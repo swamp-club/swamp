@@ -107,6 +107,11 @@ export interface DirectExecutionDeps {
   ) => ModelDefinition | undefined | Promise<ModelDefinition | undefined>;
   saveDefinition: (type: ModelType, definition: Definition) => Promise<void>;
   getDefinitionPath: (type: ModelType, id: string) => string;
+  /** absent, a global argument the run leaves out keeps its stored value */
+  isAutoDefinition?: (
+    definition: Definition,
+    type: ModelType,
+  ) => Promise<boolean>;
   /** false on a v3 datastore, where reconnect refuses */
   orphansReconnectable?: boolean;
   /** true once the lookup could not reach the datastore */
@@ -326,6 +331,27 @@ function unvouchedGlobalArgsMessage(
   }\nA global argument stores another system's expression text as text, and refuses swamp's own expressions and any expression text in a sensitive field. Write the expression into the definition itself, or pass the value as a method argument instead of a global argument.`;
 }
 
+/** a run that gives no global arguments leaves none out: it keeps the stored set */
+export function leftOutGlobalArgs(
+  stored: Record<string, unknown>,
+  routed: Record<string, unknown>,
+  hiddenKeys: ReadonlySet<string>,
+): string[] {
+  if (Object.keys(routed).length === 0) return [];
+  return Object.keys(stored).filter((key) =>
+    !Object.hasOwn(routed, key) && !hiddenKeys.has(key)
+  );
+}
+
+/** global argument names an input cannot reach, since the method has its own */
+export function globalArgsHiddenByMethod(
+  modelDef: ModelDefinition,
+  methodName: string,
+): ReadonlySet<string> {
+  const shape = getObjectShape(modelDef.methods[methodName].arguments);
+  return new Set(Object.keys(shape ?? {}));
+}
+
 /**
  * shared by the lookup fast path and the locked re-check, where a caller that
  * lost the auto-creation race adopts the winner's definition and applies its
@@ -347,6 +373,7 @@ async function adoptDefinition(
   resolvedType: ModelType,
   modelDef: ModelDefinition,
   routed: RoutedInputs,
+  hiddenKeys: ReadonlySet<string>,
   authoredExpressions: AuthoredExpressions,
   persistedGlobal: Record<string, unknown> = routed.globalArguments,
   dataRangeCheck: () => ExpressionLocation[] = () => [],
@@ -384,10 +411,15 @@ async function adoptDefinition(
     ],
     sensitiveGlobalArgPaths(modelDef.globalArguments, persistedGlobal),
   );
-  const globalArgsDiffer = Object.keys(routedGlobal).length > 0 &&
-    !Object.entries(routedGlobal).every(([k, v]) =>
-      JSON.stringify(storedGlobal?.[k]) === JSON.stringify(v)
-    );
+  const valuesDiffer = Object.entries(routedGlobal).some(([k, v]) =>
+    JSON.stringify(storedGlobal?.[k]) !== JSON.stringify(v)
+  );
+  // a models/ file still supplies what the run leaves out: someone wrote it
+  const globalArgsDiffer = valuesDiffer ||
+    (leftOutGlobalArgs(storedGlobal ?? {}, routedGlobal, hiddenKeys).length >
+        0 &&
+      await deps.isAutoDefinition?.(existing.definition, existing.type) ===
+        true);
 
   if (globalArgsDiffer) {
     if (unvouched.length > 0) {
@@ -472,6 +504,7 @@ export async function resolveOrCreateDefinition(
     };
   }
   let routed: RoutedInputs;
+  let hiddenKeys: ReadonlySet<string> = new Set();
   if (explicitGlobalArgs) {
     const method = modelDef.methods[methodName];
     if (!method) {
@@ -503,6 +536,7 @@ export async function resolveOrCreateDefinition(
       return { ok: false, error: routeResult.error };
     }
     routed = routeResult;
+    hiddenKeys = globalArgsHiddenByMethod(modelDef, methodName);
   }
 
   // A parent-scoped runtime expression only resolves against the run that
@@ -567,6 +601,7 @@ export async function resolveOrCreateDefinition(
       resolvedType,
       modelDef,
       routed,
+      hiddenKeys,
       vouched,
       persistedGlobal,
       dataRangeCheck,
@@ -745,6 +780,7 @@ export async function resolveOrCreateDefinition(
             resolvedType,
             modelDef,
             routed,
+            hiddenKeys,
             // Compared and stored in persisted form, as on the fast path, so
             // the occurrences dataRangeCheck finds are positions in the value
             // that is stored.
