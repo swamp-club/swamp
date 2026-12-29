@@ -293,8 +293,8 @@ async function executeCommand(
     ? undefined
     : OutputMask.of(nestedGatePassSecrets(passValue));
   const redact = (text: string) => {
-    const redacted = context.redactor?.hasSecrets
-      ? context.redactor.redact(text)
+    const redacted = context.redactor?.hasStoredSecrets
+      ? context.redactor.redactStored(text)
       : text;
     return outputMask ? outputMask.mask(redacted) : redacted;
   };
@@ -364,7 +364,7 @@ async function executeCommand(
 
   // redaction needs the whole string, and only the in-process writer stores a
   // spool; a remote worker's or a wrapped writeResource never carries the mark
-  const spoolStdout = !context.redactor?.hasSecrets &&
+  const spoolStdout = !context.redactor?.hasStoredSecrets &&
       streamsLongText(context.writeResource)
     ? {
       dir: stdoutSpoolDir(context.repoDir),
@@ -407,7 +407,7 @@ async function executeCommand(
     // a secret registered while the command ran is redacted from the whole string
     stdout = result.stdoutSpool === undefined
       ? redact(result.stdout)
-      : context.redactor?.hasSecrets || result.stdoutSpoolNeedsMask
+      : context.redactor?.hasStoredSecrets || result.stdoutSpoolNeedsMask
       ? redact(readLongText(result.stdoutSpool))
       : result.stdoutSpool;
     stderr = redact(result.stderr);
@@ -518,7 +518,7 @@ async function referencingLog(
 ): Promise<Uint8Array | undefined> {
   if (!stampsContentRef(writer)) return undefined;
   // the writer redacts the result's JSON text again, so its stdout can differ
-  if (context.redactor?.hasSecrets) return undefined;
+  if (context.redactor?.hasStoredSecrets) return undefined;
   if (Object.hasOwn(result.tags, SENSITIVE_FIELDS_TAG)) return undefined;
   if (!utf8LengthExceeds(stdout, STORED_LOG_PAST_BYTES)) return undefined;
   const sha256 = await referencedChecksum(

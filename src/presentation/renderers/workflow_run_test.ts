@@ -443,6 +443,29 @@ Deno.test("ConsoleWorkflowRunRenderer: data name portability warning shows as a 
   assertStringIncludes(output, "Data name 'a:b' contains ':'");
 });
 
+Deno.test("ConsoleWorkflowRunRenderer: a stored vault value shows as a warning line", async () => {
+  const renderer = createWorkflowRunRenderer("log", {
+    workflowName: "test-pipeline",
+  });
+  const events = simpleEvents(makeRunView("succeeded"));
+  const outputAt = events.findIndex((e) => e.kind === "method_output");
+  events.splice(outputAt + 1, 0, {
+    kind: "method_event",
+    jobId: "extract",
+    stepId: "fetch",
+    modelName: "my-api",
+    methodName: "extract",
+    event: {
+      type: "vault_value_stored_warning",
+      message: "Resource 'cfg' stores text",
+    },
+  });
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(toStream(events), renderer.handlers());
+  });
+  assertStringIncludes(lines.join("\n"), "Resource 'cfg' stores text");
+});
+
 Deno.test("ConsoleWorkflowRunRenderer: data spec change warning shows as a warning line", async () => {
   const renderer = createWorkflowRunRenderer("log", {
     workflowName: "test-pipeline",
@@ -1528,6 +1551,17 @@ Deno.test("JsonWorkflowRunRenderer: superseded_runs and vault warning go to stde
       modelName: "deploy-shell",
       methodName: "execute",
       event: {
+        type: "vault_value_stored_warning",
+        message: "Resource 'cfg' stores text",
+      },
+    });
+    handlers.method_event({
+      kind: "method_event",
+      jobId: "main",
+      stepId: "deploy",
+      modelName: "deploy-shell",
+      methodName: "execute",
+      event: {
         type: "data_spec_change_warning",
         message:
           "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
@@ -1550,6 +1584,11 @@ Deno.test("JsonWorkflowRunRenderer: superseded_runs and vault warning go to stde
         warning: "data_name_portability",
         modelName: "deploy-shell",
         message: "Data name 'a:b' contains ':'",
+      },
+      {
+        warning: "vault_value_stored",
+        modelName: "deploy-shell",
+        message: "Resource 'cfg' stores text",
       },
       {
         warning: "data_spec_change",

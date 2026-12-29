@@ -26,6 +26,7 @@ import {
 export class SecretRedactor {
   private secrets: Set<string> = new Set();
   private logOnly?: SecretRedactor;
+  private shownOnly?: SecretRedactor;
   private readonly containers = new WeakSet<object>();
   private readonly scalars = new Set<number | boolean | string>();
 
@@ -64,7 +65,45 @@ export class SecretRedactor {
   }
 
   redactLog(text: string): string {
-    return this.maskText(text, this.logOnly);
+    return this.maskText(text, this.shownOnly, this.logOnly);
+  }
+
+  /**
+   * for a value a method read itself: masked in all a run shows, but left in
+   * stored data, whose names and identifiers later runs act on
+   */
+  addShownSecret(value: string): void {
+    (this.shownOnly ??= new SecretRedactor()).addSecret(value);
+  }
+
+  redactStored(text: string): string {
+    return this.maskText(text);
+  }
+
+  isStoredSecret(text: string): boolean {
+    return this.secrets.has(text);
+  }
+
+  get hasStoredSecrets(): boolean {
+    return this.secrets.size > 0 || this.masksSentinels;
+  }
+
+  get hasShownSecrets(): boolean {
+    return this.shownOnly !== undefined;
+  }
+
+  /** a number is matched whole, as its digits can sit in an unrelated one */
+  leavesShownSecretIn(value: string | number): boolean {
+    const shown = this.shownOnly?.secrets;
+    if (!shown) return false;
+    if (typeof value === "number") {
+      return shown.has(String(value)) && !this.secrets.has(String(value));
+    }
+    const holds = (text: string) => {
+      for (const form of shown) if (text.includes(form)) return true;
+      return false;
+    };
+    return holds(value) && holds(this.redactStored(value));
   }
 
   private readonly indentedSecrets = new Map<string, RegExp>();
@@ -150,10 +189,13 @@ export class SecretRedactor {
    * it apart; longer secrets go first to handle substring overlap
    */
   redact(text: string): string {
-    return this.maskText(text);
+    return this.maskText(text, this.shownOnly);
   }
 
-  private maskText(text: string, extra?: SecretRedactor): string {
+  private maskText(
+    text: string,
+    ...extras: (SecretRedactor | undefined)[]
+  ): string {
     let result = text;
     if (this.masksSentinels && result.includes(SENTINEL_MARK)) {
       result = result.replace(
@@ -161,15 +203,17 @@ export class SecretRedactor {
         (sentinel) => this.isMaskedSentinel(sentinel) ? "***" : sentinel,
       );
     }
-    if (this.secrets.size > 0 || extra?.secrets.size) {
+    if (this.secrets.size > 0 || extras.some((extra) => extra?.secrets.size)) {
       const sorted = Array.from(this.secrets);
-      if (extra) {
-        for (const form of extra.secrets) sorted.push(form);
+      for (const extra of extras) {
+        for (const form of extra?.secrets ?? []) sorted.push(form);
       }
       sorted.sort((a, b) => b.length - a.length);
       for (const secret of sorted) {
-        const indented = this.indentedSecrets.get(secret) ??
-          extra?.indentedSecrets.get(secret);
+        let indented = this.indentedSecrets.get(secret);
+        for (const extra of extras) {
+          indented ??= extra?.indentedSecrets.get(secret);
+        }
         if (indented) result = result.replace(indented, "***");
         result = result.split(secret).join("***");
       }
@@ -182,7 +226,8 @@ export class SecretRedactor {
    * where masking a substring would break the syntax
    */
   isSecret(text: string): boolean {
-    return this.secrets.has(text);
+    return this.secrets.has(text) ||
+      this.shownOnly?.secrets.has(text) === true;
   }
 
   /**
@@ -190,7 +235,7 @@ export class SecretRedactor {
    * is loaded in a typed run
    */
   get hasSecrets(): boolean {
-    return this.secrets.size > 0 || this.masksSentinels;
+    return this.hasStoredSecrets || this.shownOnly?.hasSecrets === true;
   }
 }
 

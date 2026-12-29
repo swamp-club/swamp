@@ -397,6 +397,15 @@ Deno.test("ConsoleModelMethodRunRenderer: handles method_event types", () => {
       modelName: "test-model",
       methodName: "run",
       event: {
+        type: "vault_value_stored_warning",
+        message: "Resource 'cfg' stores text",
+      },
+    });
+    handlers.method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: {
         type: "data_spec_change_warning",
         message:
           "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
@@ -407,6 +416,7 @@ Deno.test("ConsoleModelMethodRunRenderer: handles method_event types", () => {
   assertStringIncludes(output, "password");
   assertStringIncludes(output, "Warning");
   assertStringIncludes(output, "field required");
+  assertStringIncludes(output, "Resource 'cfg' stores text");
   assertStringIncludes(output, "Data name 'a:b' contains ':'");
   assertStringIncludes(
     output,
@@ -513,6 +523,15 @@ Deno.test("JsonModelMethodRunRenderer: vault single-quote warning goes to stderr
       modelName: "test-model",
       methodName: "run",
       event: {
+        type: "vault_value_stored_warning",
+        message: "Resource 'cfg' stores text",
+      },
+    });
+    renderer.handlers().method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: {
         type: "data_spec_change_warning",
         message:
           "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
@@ -534,6 +553,11 @@ Deno.test("JsonModelMethodRunRenderer: vault single-quote warning goes to stderr
         warning: "data_name_portability",
         modelName: "test-model",
         message: "Data name 'a:b' contains ':'",
+      },
+      {
+        warning: "vault_value_stored",
+        modelName: "test-model",
+        message: "Resource 'cfg' stores text",
       },
       {
         warning: "data_spec_change",

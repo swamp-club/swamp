@@ -2544,6 +2544,31 @@ Deno.test("ModelInvocationService: a definitionTags value that holds a secret is
   assertEquals(saved, []);
 });
 
+Deno.test("ModelInvocationService: a definitionTags value matching one a method read from a vault is kept", async () => {
+  const saved: Definition[] = [];
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {},
+    captureContext: () => {},
+    targetDefName: "__no_match__",
+    targetDef: Definition.create({ name: "unused", type: "test/x" }),
+    saveDefinition: (_type, def) => {
+      saved.push(def);
+      return Promise.resolve();
+    },
+  });
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("prod");
+  const result = await svc.invoke({
+    modelType: "test/arg-routing-target",
+    name: "item-1",
+    method: "greet",
+    arguments: { name: "World" },
+    definitionTags: { env: "production" },
+  }, { ...makeStubContext(), redactor });
+  assertEquals(result.ok, true, JSON.stringify(result));
+  assertEquals(saved[0].tags.env, "production");
+});
+
 Deno.test("ModelInvocationService: a behavior created after the access check is judged on its own tags", async () => {
   const other = Definition.create({
     name: "item-1",

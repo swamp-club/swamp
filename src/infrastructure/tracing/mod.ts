@@ -37,6 +37,7 @@ export {
   runDetached,
   type ServerSpanOptions,
   setActiveSpanAttributes,
+  setSpanError,
   type Span,
   SpanStatusCode,
   withActiveSpan,

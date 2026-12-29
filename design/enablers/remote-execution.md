@@ -2606,6 +2606,12 @@ credentials and extensions onto workers:
   Both layers use the same `SecretRedactor` class and
   `extractSensitiveFieldValues` utility that local execution has always used;
   the invariant is the same, extended across the dispatch boundary.
+  A method's own `context.vaultService.get` is registered on both sides of it, by
+  the worker's vault proxy and, for a local method, by the view of the vault
+  service that `buildMethodContext` (`src/domain/models/method_context.ts`)
+  gives it. The two differ in stored resource data, which a worker masks and a
+  local run keeps as written; see **Expression Security** in
+  [vaults](../primitives/vaults.md).
 
 - The **enrollment token** binds up to `maxEnrollments` machines by their
   durable `machineId`. The `{token, machineId}` pair is a bearer reconnection

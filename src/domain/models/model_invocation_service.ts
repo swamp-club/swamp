@@ -227,7 +227,7 @@ function secretTagRefusal(
   redactor: SecretRedactor | undefined,
 ): WordedText | undefined {
   const key = Object.entries(tags ?? {}).find(([, value]) =>
-    redactor !== undefined && redactor.redact(value) !== value
+    redactor !== undefined && redactor.redactStored(value) !== value
   )?.[0];
   return key === undefined
     ? undefined

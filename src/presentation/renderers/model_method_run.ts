@@ -201,6 +201,7 @@ class ConsoleModelMethodRunRenderer implements ModelMethodRunRenderer {
           case "sensitive_value_in_command_line":
           case "data_name_portability_warning":
           case "data_spec_change_warning":
+          case "vault_value_stored_warning":
           case "stamped_tag_ignored":
             writeGutterLine(
               "Warning",
@@ -429,6 +430,12 @@ class JsonModelMethodRunRenderer implements ModelMethodRunRenderer {
         } else if (e.event.type === "data_spec_change_warning") {
           unguardedConsole.error(JSON.stringify({
             warning: "data_spec_change",
+            modelName: e.modelName,
+            message: e.event.message,
+          }));
+        } else if (e.event.type === "vault_value_stored_warning") {
+          unguardedConsole.error(JSON.stringify({
+            warning: "vault_value_stored",
             modelName: e.modelName,
             message: e.event.message,
           }));

@@ -1525,6 +1525,21 @@ Implementation: `src/domain/vaults/run_vault_access.ts`,
 - The `SecretRedactor` replaces secret values with `***`.
 - The redactor is passed through `MethodContext`, so every behavior
   implementation can use it.
+- A value a method reads itself with `context.vaultService.get` is masked in
+  what a run shows: its output, logs, errors, run records and exported traces.
+  It is registered with the redactor before the method receives it, and the
+  redactor lasts for the run, so a workflow's later steps mask the value too.
+- On a local run the resource data the method writes keeps such a value
+  (`SecretRedactor.addShownSecret`), on disk and where the run reports the data
+  it produced. A method reads settings as well as secrets
+  from a vault, and a mask there would rewrite field names, numbers and
+  identifiers that later runs act on. A plain field that holds one raises
+  `vault_value_stored_warning` once per spec and method run, naming the field;
+  marking the field `sensitive` moves the value into a vault. A value that also
+  reaches the run through an expression is still masked in stored data, and a
+  worker still masks every value it reads in the data it sends.
+- The redactor ignores values under three characters, and does not recognise a
+  value the method has transformed, such as its base64 form.
 - Expression evaluation errors do not expose secret values.
 
 ## Vault Migration

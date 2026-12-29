@@ -217,3 +217,44 @@ Deno.test("SecretRedactor: log masking preserves siblings and handles cycles and
     "***",
   );
 });
+
+Deno.test("SecretRedactor.addShownSecret: masks the value in everything shown and leaves stored text as written", () => {
+  const redactor = new SecretRedactor();
+  redactor.addSecret("argument-1");
+  redactor.addShownSecret("5432");
+  const text = "argument-1 on 5432";
+
+  assertEquals(redactor.redact(text), "*** on ***");
+  assertEquals(redactor.redactLog(text), "*** on ***");
+  assertEquals(redactor.redactStored(text), "*** on 5432");
+  assertEquals(redactor.isSecret("5432"), true);
+  assertEquals(redactor.isStoredSecret("5432"), false);
+  assertEquals(redactor.isStoredSecret("argument-1"), true);
+});
+
+Deno.test("SecretRedactor.addShownSecret: a value alone turns on hasSecrets but not hasStoredSecrets", () => {
+  const redactor = new SecretRedactor();
+  assertEquals(redactor.hasSecrets, false);
+  redactor.addShownSecret("read-value");
+  assertEquals(redactor.hasSecrets, true);
+  assertEquals(redactor.hasStoredSecrets, false);
+});
+
+Deno.test("SecretRedactor.addShownSecret: a multi-line value is masked where a nested error indents it", () => {
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("first\nsecond");
+  assertEquals(redactor.redact("cause: first\n    second"), "cause: ***");
+});
+
+Deno.test("SecretRedactor.leavesShownSecretIn: answers for a read value stored text keeps, not for one the stored mask covers", () => {
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("5432");
+  redactor.addShownSecret("both-ways");
+  redactor.addSecret("both-ways");
+
+  assertEquals(redactor.leavesShownSecretIn("host:5432"), true);
+  assertEquals(redactor.leavesShownSecretIn(5432), true);
+  assertEquals(redactor.leavesShownSecretIn(154320), false);
+  assertEquals(redactor.leavesShownSecretIn("both-ways"), false);
+  assertEquals(redactor.leavesShownSecretIn("other"), false);
+});
