@@ -11,6 +11,7 @@ factory's prefix and `/srv/change-review` with your repository's path.
 - Files
 - The process
 - Stage methods
+- What comes next
 - Opening a request
 - The checking stage
 - The deciding stage
@@ -27,6 +28,7 @@ factory's prefix and `/srv/change-review` with your repository's path.
 ```text
 extensions/models/change_process.ts   the lifecycle on @swamp/factory/item
 extensions/models/change_stages.ts    the stage methods
+extensions/models/change_next.ts      what comes next, for running without serve
 extensions/models/fake_runner.ts      optional: a lens runner with no model
 workflows/                            one file per workflow below
 requests/<item>.yaml                  the thing under review
@@ -145,7 +147,10 @@ export const extension = {
         from: workingStates,
         to: "needs_attention",
         requires: {
-          when: '${{ !("state" in args) || args.state == lifecycle.state }}',
+          when: "${{ " + [
+            '(!("state" in args) || args.state == lifecycle.state)',
+            '(!("since" in args) || args.since == lifecycle.since)',
+          ].join(" && ") + " }}",
         },
       },
       change_resume: { from: ["needs_attention", "approving"], to: "checking" },
@@ -173,7 +178,10 @@ interface StageContext {
 }
 const stage = (description: string) => ({
   description,
-  arguments: z.object({ state: z.string().optional() }),
+  arguments: z.object({
+    state: z.string().optional(),
+    since: z.string().optional(),
+  }),
   execute: (_args: unknown, context: StageContext) => {
     if (!context.lifecycle) {
       throw new Error(`No process applies to "${context.definition.name}"`);
@@ -191,6 +199,107 @@ export const extension = {
     change_reject: stage("A person rejected it"),
     change_stalled: stage("A stage failed or went quiet"),
     change_resume: stage("A person looked at it"),
+  }],
+};
+```
+
+## What comes next
+
+`@swamp/factory/drive` runs the factory without serve, and asks this method what
+to start. It reads the triggers and timers above, so there is no second list to
+keep. For your own factory change only the import and the method's name, which
+must end in `_next`.
+
+```ts
+import { z } from "npm:zod@4.6.7";
+import { extension as process } from "./change_process.ts";
+
+interface Declared {
+  final?: string[];
+  timers?: { in: string; after: string; run: string; maxLate?: string }[];
+  triggers?: {
+    on: { transition?: { to: string; type?: string } };
+    run?: string;
+    signal?: { workflow: string };
+  }[];
+}
+interface NextContext {
+  definition: { name: string };
+  lifecycle?: { state: string };
+  readModelData(behavior: string): Promise<
+    {
+      name: string;
+      version: number;
+      attributes: { transitionedAt?: string };
+    }[]
+  >;
+  writeResource(spec: string, name: string, data: unknown): Promise<unknown>;
+}
+
+const UNITS: Record<string, number> = {
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+};
+const ms = (time: string) => {
+  const [, count, unit] = time.match(/^(\d+)([mhd])$/) ?? [];
+  if (!unit) throw new Error(`A timer's "${time}" is not like 30m, 2h or 1d`);
+  return Number(count) * UNITS[unit];
+};
+
+export const extension = {
+  type: "@swamp/factory/item",
+  methods: [{
+    change_next: {
+      description: "What comes next: a stage's workflow, a method, or nothing",
+      kind: "read" as const,
+      arguments: z.object({ after: z.string().default("") }),
+      execute: async ({ after }: { after: string }, context: NextContext) => {
+        const { name } = context.definition;
+        if (!context.lifecycle) {
+          throw new Error(`No process applies to "${name}"`);
+        }
+        const { state } = context.lifecycle;
+        const { final, timers, triggers }: Declared = process.lifecycle;
+        const entered = (await context.readModelData(name))
+          .find((record) => record.name === "_lifecycle");
+        const entry = String(entered?.version ?? 0);
+        const since = entered?.attributes.transitionedAt;
+        const waited = since ? Date.now() - Date.parse(since) : 0;
+        // A timer that is overdue goes before the stage it watches.
+        const due = timers?.find((timer) =>
+          timer.in === state && waited >= ms(timer.after) &&
+          (!timer.maxLate || waited <= ms(timer.after) + ms(timer.maxLate))
+        );
+        const trigger = triggers?.find(({ on }) =>
+          on.transition?.to === state && !on.transition.type
+        );
+        const method = due?.run ?? trigger?.run ?? "";
+        const workflow = method ? "" : trigger?.signal?.workflow ?? "";
+        const action = final?.includes(state)
+          ? "ended"
+          : !method && !workflow
+          ? "wait"
+          : entry === after
+          ? "stopped"
+          : method
+          ? "method"
+          : "workflow";
+        const answer = {
+          state,
+          entry,
+          since: since ?? "",
+          action,
+          method,
+          workflow,
+        };
+        return {
+          dataHandles: [
+            await context.writeResource("view", "view-next", answer),
+          ],
+        };
+      },
+    },
   }],
 };
 ```
@@ -252,13 +361,15 @@ swamp workflow run change-request --input item=change-1 \
 ## The checking stage
 
 Started by the lifecycle's signal on entering `checking`. The trigger has no
-`inputs`: swamp fills the scope input (`item`) from the signal. Every step's
-`guard` skips it once the item has left the state, so a run repeated after a
-crash does nothing twice. The `version` step makes the subject from the item's
-`digest` with `advance`; `verify` checks that subject. The checkers'
-`expectedFiles` compare the file with that digest, so a file changed after
-`measure` fails the check instead of passing on an old line count. A run that
-fails reports itself through the `failed` job.
+`inputs`: swamp fills the scope input (`item`) from the signal. `claim` takes
+the stage's turn, and every step's guard asks `keep` whether this run still has
+it, so two runs at once, or one repeated after a crash, do the work once. The
+`version` step makes the subject from the item's `digest` with `advance`;
+`verify` checks that subject. The checkers' `expectedFiles` compare the file
+with that digest, so a file changed after `measure` fails the check instead of
+passing on an old line count. A run that fails reports itself in its `failed`
+step, and `end` gives the claim back. The lens has no `workingDir`: it needs no
+files, only the request's text.
 
 ```yaml
 name: change-checking
@@ -275,8 +386,33 @@ trigger:
 jobs:
   - name: stage
     steps:
+      - name: claim
+        labels: {}
+        guard: ${{ false }}
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/lease",
+          "behaviorName": "lease-${{ inputs.item }}-stage-checking",
+          "methodName": "claim",
+          "inputs": {
+            "item": "${{ inputs.item }}",
+            "state": "checking",
+            "minutes": 60,
+          },
+        }
+      - name: stuck
+        dependsOn: [{ step: claim, condition: { type: succeeded } }]
+        guard: ${{ !steps.claim.outputs.exhausted }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_stalled",
+          "inputs": { "state": "checking" },
+        }
       - name: open-findings
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        dependsOn: [{ step: claim, condition: { type: succeeded } }]
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behaviorType": "@swamp/factory/findings",
@@ -302,7 +438,9 @@ jobs:
           },
         }
       - name: open-evidence
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        dependsOn: [{ step: claim, condition: { type: succeeded } }]
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behaviorType": "@swamp/factory/evidence",
@@ -324,7 +462,9 @@ jobs:
           },
         }
       - name: open-decision
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        dependsOn: [{ step: claim, condition: { type: succeeded } }]
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behaviorType": "@swamp/factory/decision",
@@ -355,7 +495,9 @@ jobs:
           },
         }
       - name: open-words
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        dependsOn: [{ step: claim, condition: { type: succeeded } }]
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behaviorType": "@swamp/factory/checker-command",
@@ -369,11 +511,15 @@ jobs:
               "if grep -Hn FORBIDDEN requests/${{ inputs.item }}.yaml; then exit 1; fi",
             ],
             "workingDir": "/srv/change-review",
-            "expectedFiles": { "request": "requests/${{ inputs.item }}.yaml" },
+            "expectedFiles": {
+              "request": "requests/${{ inputs.item }}.yaml",
+            },
           },
         }
       - name: open-risk
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        dependsOn: [{ step: claim, condition: { type: succeeded } }]
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behaviorType": "@swamp/factory/checker-lens",
@@ -384,9 +530,9 @@ jobs:
             "runner": { "type": "@local/fake-runner", "settings": {} },
             "model": "none",
             "prompt": "Would this change be hard to undo?",
-            "files": ["requests/${{ inputs.item }}.yaml"],
-            "workingDir": "/srv/change-review",
-            "expectedFiles": { "request": "requests/${{ inputs.item }}.yaml" },
+            "expectedFiles": {
+              "request": "requests/${{ inputs.item }}.yaml",
+            },
           },
         }
       - name: item
@@ -397,7 +543,8 @@ jobs:
           { step: open-words, condition: { type: succeeded } },
           { step: open-risk, condition: { type: succeeded } },
         ]
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
@@ -406,7 +553,8 @@ jobs:
         }
       - name: version
         dependsOn: [{ step: item, condition: { type: succeeded } }]
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
@@ -418,19 +566,27 @@ jobs:
         }
       - name: verify
         dependsOn: [{ step: version, condition: { type: succeeded } }]
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "workflow",
           "workflowIdOrName": "@swamp/factory/verify",
           "inputs": {
             "item": "${{ inputs.item }}",
             "kind": "request",
-            "checkers": ["${{ inputs.item }}-words", "${{ inputs.item }}-risk"],
+            "checkers": [
+              "${{ inputs.item }}-words",
+              "${{ inputs.item }}-risk",
+            ],
+            "since": "${{ steps.claim.outputs.entered }}",
+            "lease": "lease-${{ inputs.item }}-stage-checking",
+            "turn": "${{ steps.claim.outputs.turn }}",
           },
         }
       - name: checked
         dependsOn: [{ step: verify, condition: { type: succeeded } }]
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' || steps.verify.outputs.result.result != 'pass' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork || steps.verify.outputs.result.result != 'pass' }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
@@ -439,23 +595,41 @@ jobs:
         }
       - name: not-clean
         dependsOn: [{ step: verify, condition: { type: succeeded } }]
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' || steps.verify.outputs.result.result == 'pass' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps.claim.outputs.turn}).mayWork || steps.verify.outputs.result.result == 'pass' }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
           "methodName": "change_stalled",
           "inputs": { "state": "checking" },
         }
-  - name: failed
-    dependsOn: [{ job: stage, condition: { type: failed } }]
-    steps:
-      - name: stalled
-        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+      - name: failed
+        dependsOn: [
+          { step: stuck, condition: { type: always } },
+          { step: checked, condition: { type: always } },
+          { step: not-clean, condition: { type: always } },
+        ]
+        guard: >-
+          ${{ model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps[?'claim'].outputs.turn.orValue(0)}).lost || data.lifecycleState(inputs.item) != 'checking' }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
           "methodName": "change_stalled",
           "inputs": { "state": "checking" },
+        }
+      - name: end
+        labels: {}
+        dependsOn: [{ step: failed, condition: { type: always } }]
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-checking', 'keep', {'turn': steps[?'claim'].outputs.turn.orValue(0)}).mine }}
+        task: {
+          "type": "behavior",
+          "behavior": "lease-${{ inputs.item }}-stage-checking",
+          "methodName": "release",
+          "inputs": {
+            "subject": "${{ steps.claim.outputs.subject }}",
+            "turn": "${{ steps.claim.outputs.turn }}",
+          },
         }
 ```
 
@@ -479,8 +653,33 @@ trigger:
 jobs:
   - name: stage
     steps:
+      - name: claim
+        labels: {}
+        guard: ${{ false }}
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/lease",
+          "behaviorName": "lease-${{ inputs.item }}-stage-deciding",
+          "methodName": "claim",
+          "inputs": {
+            "item": "${{ inputs.item }}",
+            "state": "deciding",
+            "minutes": 60,
+          },
+        }
+      - name: stuck
+        dependsOn: [{ step: claim, condition: { type: succeeded } }]
+        guard: ${{ !steps.claim.outputs.exhausted }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_stalled",
+          "inputs": { "state": "deciding" },
+        }
       - name: open-decision
-        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        dependsOn: [{ step: claim, condition: { type: succeeded } }]
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-deciding', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behaviorType": "@swamp/factory/decision",
@@ -511,7 +710,9 @@ jobs:
           },
         }
       - name: open-rules
-        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        dependsOn: [{ step: claim, condition: { type: succeeded } }]
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-deciding', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behaviorType": "@swamp/factory/decider-rules",
@@ -544,7 +745,8 @@ jobs:
           { step: open-decision, condition: { type: succeeded } },
           { step: open-rules, condition: { type: succeeded } },
         ]
-        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-deciding', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
@@ -553,7 +755,8 @@ jobs:
         }
       - name: ask
         dependsOn: [{ step: now, condition: { type: succeeded } }]
-        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-deciding', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}-rules",
@@ -565,7 +768,8 @@ jobs:
         }
       - name: read
         dependsOn: [{ step: ask, condition: { type: succeeded } }]
-        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-deciding', 'keep', {'turn': steps.claim.outputs.turn}).mayWork }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}-decision",
@@ -577,7 +781,8 @@ jobs:
         }
       - name: pass
         dependsOn: [{ step: read, condition: { type: succeeded } }]
-        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' || steps.read.outputs.outcome != 'not_needed' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-deciding', 'keep', {'turn': steps.claim.outputs.turn}).mayWork || steps.read.outputs.outcome != 'not_needed' }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
@@ -586,23 +791,41 @@ jobs:
         }
       - name: review
         dependsOn: [{ step: read, condition: { type: succeeded } }]
-        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' || steps.read.outputs.outcome != 'needed' }}
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-deciding', 'keep', {'turn': steps.claim.outputs.turn}).mayWork || steps.read.outputs.outcome != 'needed' }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
           "methodName": "change_ask",
           "inputs": {},
         }
-  - name: failed
-    dependsOn: [{ job: stage, condition: { type: failed } }]
-    steps:
-      - name: stalled
-        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+      - name: failed
+        dependsOn: [
+          { step: stuck, condition: { type: always } },
+          { step: pass, condition: { type: always } },
+          { step: review, condition: { type: always } },
+        ]
+        guard: >-
+          ${{ model.method('lease-' + inputs.item + '-stage-deciding', 'keep', {'turn': steps[?'claim'].outputs.turn.orValue(0)}).lost || data.lifecycleState(inputs.item) != 'deciding' }}
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
           "methodName": "change_stalled",
           "inputs": { "state": "deciding" },
+        }
+      - name: end
+        labels: {}
+        dependsOn: [{ step: failed, condition: { type: always } }]
+        guard: >-
+          ${{ !model.method('lease-' + inputs.item + '-stage-deciding', 'keep', {'turn': steps[?'claim'].outputs.turn.orValue(0)}).mine }}
+        task: {
+          "type": "behavior",
+          "behavior": "lease-${{ inputs.item }}-stage-deciding",
+          "methodName": "release",
+          "inputs": {
+            "subject": "${{ steps.claim.outputs.subject }}",
+            "turn": "${{ steps.claim.outputs.turn }}",
+          },
         }
 ```
 
@@ -992,10 +1215,12 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
 
 ## Running it
 
-- By hand, without serve: open a request, then run each stage yourself, as
-  `swamp workflow run change-checking --input item=change-1` and then
-  `change-deciding`. Watch the moves with
-  `swamp behavior lifecycle history change-1`.
+- By hand, without serve: open a request, then let `drive` run its stages:
+  `swamp workflow run @swamp/factory/drive --input item=change-1 --input next=change_next`.
+  Watch the moves with `swamp behavior lifecycle history change-1`. Without
+  serve, nobody is `user:ann`: name your own login in `overrideWhen` to answer.
+- Two runs at once: start `drive` twice together on a new request. Both succeed,
+  and `change-1-risk-runner` holds one answer.
 - Answering: read the request and its version first, then answer for that
   version.
   `swamp data query 'modelName == "change-1" && name == "subject-request"' --json`
@@ -1009,10 +1234,9 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
   One run must fail, and the decision ledger must hold one override, the one
   that agrees with the item's state.
 - A request that grows must wait for a person: open a 3-line request that
-  contains `FORBIDDEN` and run `change-checking` (it stops in
-  `needs_attention`); replace the file with a clean 900-line one, run
-  `change-again`, then `change-checking` and `change-deciding`. The item must go
-  to `approving`, not `done`.
+  contains `FORBIDDEN` and `drive` it (it stops in `needs_attention`); replace
+  the file with a clean 900-line one, run `change-again` and `drive` it again.
+  The item must go to `approving`, not `done`.
 - Under serve: open the request through serve and the stages start themselves.
   Then kill serve during a check, restart it, and see the run go on.
 

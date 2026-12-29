@@ -8,6 +8,8 @@ workflows that do each state's work.
 - The process
 - Gates
 - Stages
+- One run per stage
+- Running without serve
 - Asking a decider
 - Guards and crashes
 - The watcher
@@ -78,12 +80,16 @@ export const extension = {
         requires: needsCleanPlan,
       },
       acme_ship: { from: ["building"], to: "done" },
-      // A failed stage passes its own state; timers pass nothing.
+      // A failed stage passes its own state, `drive` since when the item was
+      // in it; serve's timers pass nothing.
       acme_stalled: {
         from: workingStates,
         to: "needs_attention",
         requires: {
-          when: '${{ !("state" in args) || args.state == lifecycle.state }}',
+          when: "${{ " + [
+            '(!("state" in args) || args.state == lifecycle.state)',
+            '(!("since" in args) || args.since == lifecycle.since)',
+          ].join(" && ") + " }}",
         },
       },
       acme_resume: { from: ["needs_attention"], to: "planning" },
@@ -108,7 +114,10 @@ interface StageContext {
 
 const stage = (description: string) => ({
   description,
-  arguments: z.object({ state: z.string().optional() }),
+  arguments: z.object({
+    state: z.string().optional(),
+    since: z.string().optional(),
+  }),
   execute: (_args: unknown, context: StageContext) => {
     if (!context.lifecycle) {
       throw new Error(`No process applies to "${context.definition.name}"`);
@@ -195,7 +204,7 @@ trigger:
 Give the trigger no `inputs`: swamp fills the scope input (`item`) from the
 signal, and refuses a trigger that maps it.
 
-Inside every stage:
+Inside every stage, after its `claim` (see One run per stage):
 
 1. **Open what the stage uses**, in every stage that uses it, with the same
    settings each time (generate them from one place). If an `open` answers
@@ -225,24 +234,92 @@ Inside every stage:
    when its verdict is `error`.
 6. **Move the item** with your stage method. The gate (`requires`) is the real
    check.
-7. **Report a failed run** with a second job that runs only when the stage job
-   fails, and moves the item to `needs_attention`:
-
-   ```yaml
-   - name: failed
-     dependsOn: [{ job: stage, condition: { type: failed } }]
-     steps:
-       - name: stalled
-         guard: ${{ data.lifecycleState(inputs.item) != 'planning' }}
-         task:
-           type: behavior
-           behavior: ${{ inputs.item }}
-           methodName: acme_stalled
-           inputs: { state: planning }
-   ```
+7. **Report a failed run** in the stage's last steps, which move the item to
+   `needs_attention` and give the claim back.
 
 A complete, tested factory with every stage is in
 [example-change-review.md](example-change-review.md).
+
+## One run per stage
+
+Serve, `drive`, cron and a person can all start a stage, two of them at the same
+moment. A guard on the item's state doesn't stop the second: it looked before
+the first was done. So every stage claims its turn first, on a lease of its own
+named after the item and the state (`lease-<item>-stage-<state>`):
+
+1. `claim`, with `item`, `state` and `minutes`, `guard: ${{ false }}` and
+   `labels: {}`. It needs no `open`.
+2. `stuck`: when the claim's `exhausted` is true (`maxClaims`, 3 by default),
+   move the item to `needs_attention`.
+3. The work. Every step that works or moves the item has the guard
+   `!model.method('lease-' + inputs.item + '-stage-<state>', 'keep', {'turn': steps.claim.outputs.turn}).mayWork`,
+   written under `guard: >-`, since it has a `:` in it. Give `verify` the
+   claim's `entered` as `since`, and its `lease` and `turn`: a finished review
+   isn't paid for twice, and nothing is repaired once the claim is lost.
+4. `failed`, after the last steps with `condition: { type: always }`: when
+   `keep` doesn't say `lost` and the item is still in the state, move it to
+   `needs_attention`. A run that didn't win the claim reads `lost`, so it
+   doesn't stop the one at work.
+5. `end`, after `failed` with `always`: `release`, with the claim's `subject`
+   and `turn`, when `keep` says `mine`.
+
+Steps 4 and 5 also run when `claim` itself failed, so their guards give `keep`
+`steps[?'claim'].outputs.turn.orValue(0)`, not the `turn` of step 3.
+
+[example-change-review.md](example-change-review.md) has both of its stages
+written this way. The
+[lease README](https://github.com/swamp-club/swamp-extensions/blob/main/factory/ledgers/lease/README.md#one-run-per-stage)
+has the reasons, and a stage that holds a workspace.
+
+- **Start an item's stages from one checkout only.** Two checkouts that share a
+  datastore can both do the same stage's work if they start it at the same
+  moment, however they start it. Two runs in one checkout are safe. On S3 or
+  GCS, use team mode ([operations.md](operations.md)).
+- Set `minutes` longer than the stage can take (without it, the lease's `term`
+  counts, 10 minutes). After that, a run on another computer, in another
+  container or after a restart may start the work a second time. On the same
+  computer a process that still runs keeps its claim for `maxHold`, or `minutes`
+  when that is longer.
+- Keep these steps in one job, since they read each other's outputs, and call no
+  workflow of your own from a stage but `@swamp/factory/verify`: after a restart
+  swamp can go on with a called workflow while another run has the stage.
+- On swamp before 20261228.195002.0, which the kit still accepts (it needs
+  20261224.003533.0 or later), a guard that calls a method hides the item from a
+  `forEach` step's task. There, put a plain step that runs `keep` before the
+  loop. From that release on, guard the loop's step like any other.
+- A stage that is cancelled goes to a person too.
+- A run can be killed after its work and before the item moves, so do work that
+  can be repeated.
+
+## Running without serve
+
+`@swamp/factory/drive` starts the workflow of the item's stage, then the next
+one's, until a person is needed. Run it by hand, from an agent, from cron or in
+CI:
+
+```sh
+swamp workflow run @swamp/factory/drive --input item=acme-42 --input next=acme_next
+swamp data get acme-42 view-next
+```
+
+It needs stages that `claim`, and a method ending in `_next` that says what
+comes next: copy "What comes next" from
+[example-change-review.md](example-change-review.md). `action` in `view-next` is
+`wait` (a person), `ended`, `stopped` (the stage failed, waits, or another run
+has it), or `workflow` or `method` (there is more: run it again).
+
+- Drive an item from one checkout only (see One run per stage).
+- What needs serve: webhooks, a rule that tells named people apart, and timers
+  and stages that start with nobody running anything. Without it, everybody is
+  this computer's user, a timer fires on the next `drive`, and a trigger's
+  `schedule` doesn't fire.
+- While a serve runs on the datastore, add `--server <url>`. Without it swamp
+  refuses, and changes nothing.
+- It fails (exit code 1) when a stage failed.
+- After a crash, run it again: the stage that was cut off starts anew, at once
+  on the same computer, elsewhere when the claim's `minutes` are up. After three
+  starts (`maxClaims`) the item goes to a person.
+- Under serve, a grant to run `drive` is a grant to move items.
 
 ## Asking a decider
 
@@ -306,6 +383,9 @@ while open), `by`, `blockers` and `attempts`.
   after a crash. In a stage, the guard skips the step once the item has left the
   stage's state: `${{ data.lifecycleState(inputs.item) != 'planning' }}`. A
   workflow that takes a person's answer needs a guard that never skips.
+- A workflow that waits on another continues only once that one has settled. One
+  with `autoContinue: false` settles only when a person recovers it, so it holds
+  up every parent.
 - A crash inside a transition leaves `lifecycle_transition_lost`. A person fixes
   it: `swamp behavior lifecycle set <item> <state>`.
 

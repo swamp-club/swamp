@@ -27,6 +27,11 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
   workspace-git 2026.12.27.2, `push` refuses a rule that reads the findings and
   leaves out a count that isn't 0; a workspace keeps the rule it was opened
   with, so change it with `repin`.
+- `blocking` counts only findings whose severity is in the findings ledger's
+  `blocking` setting (`critical` and `high` by default). A review can say `fail`
+  with lower findings while all three counts are 0. To stop on those, add their
+  severities to `blocking`, or also require
+  `summary.verifiers["<name>"] == "pass"`, which stops on any `fail`.
 - Name the outcome a gate needs (`== "yes"`); never `!= "no"`, which lets
   `needs_person` through.
 - A person's answer names the version they read: take the subject as the answer
@@ -82,6 +87,12 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
   on every open.
 - Choose the next step from the stage's own step outputs. A checker step
   succeeds even when its verdict is `error`.
+- Begin every stage with a `claim` and end it with `release`, so that its work
+  runs once however it is started (see process-and-stages.md). Give `minutes`
+  more than the stage can take.
+- Leave `autoContinue` on in every workflow a stage calls. With
+  `autoContinue: false`, a run that serve's stop cut off waits for a person, and
+  so does every workflow waiting on it.
 - Give every step that is safe to repeat a `guard`. A workflow that takes a
   person's answer needs a guard that never skips.
 - Every working state has a timer to `needs_attention`, and people can resume
@@ -108,6 +119,9 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
   checker-lens 2026.12.27.3, a lens couldn't read an `expectedFiles` file
   outside its `workingDir`, so such a review failed; from that version the
   file's text is sent, checked against its digest.
+- What a lens reviews can try to steer it, and what it can read it can repeat in
+  a finding. Keep secrets out of its `workingDir`, and set `reads: machine` only
+  when you trust everybody who can write what it reviews.
 - One workspace path per item, held through a lease whose `term` is longer than
   the worker's `budget.minutes` plus 2.
 - The worker commits; the agent never does. Its `setupInputs` can't overlap its

@@ -49,6 +49,9 @@ on every machine that runs serve or pulls extensions.
      it.
    - **Volume:** how many items, and how fast? Each stage takes seconds to tens
      of seconds under serve.
+   - **Serve or not:** must stages start by themselves, webhooks arrive, or
+     named people approve? Then `swamp serve`. Otherwise `drive` runs it on one
+     machine, by hand or from cron.
    - **For items that come back (alerts):** which events belong together, how
      often one may return before a person looks, when it is over, and where a
      waiting person is told.
@@ -67,20 +70,22 @@ on every machine that runs serve or pulls extensions.
 4. **Write the process and stages** following
    [references/process-and-stages.md](references/process-and-stages.md): the
    lifecycle with its gates, timers and `needs_attention`; a stage workflow per
-   working state that opens its ledgers and slots, does the work, runs
-   `@swamp/factory/verify`, and moves the item; the ask-once decider pattern;
-   guards; a watcher.
+   working state that claims its turn, opens its ledgers and slots, does the
+   work, runs `@swamp/factory/verify`, and moves the item; the ask-once decider
+   pattern; guards; a watcher.
 5. **Apply the rules** in [references/rules.md](references/rules.md) while
    writing. Each one closes a real failure: false passes, lost updates,
    duplicate actions, stuck items.
-6. **Set up serve, grants and the datastore** with
-   [references/operations.md](references/operations.md).
+6. **Set up how it runs:** serve, grants and the datastore with
+   [references/operations.md](references/operations.md), or `drive` without a
+   server (Running without serve in
+   [references/process-and-stages.md](references/process-and-stages.md)).
 7. **Verify before trusting it:** run `assertProcessConformance` (`process@1`)
    on the process; take one item through by hand (run each stage's workflow with
    `swamp workflow run <stage> --input item=<item>`, no serve needed) as far as
    the first person's decision, since an `overrideWhen` names a signed-in user
-   and needs serve; then one through serve; then kill serve mid-stage and watch
-   it recover.
+   and needs serve; then one through serve or `drive`; then kill it mid-stage
+   and watch the item go on.
 8. **Give the team a view of the factory.** A factory is many workflows and
    behaviors, which the dashboard lists flat, so always build a swamp app for it
    with [../app/guide.md](../app/guide.md). Offer it; don't wait to be asked.
@@ -112,12 +117,12 @@ When something is stuck or refused, go straight to the troubleshooting table in
 
 | Need                                       | Pull                                                   | Notes                                                                                                                                          |
 | ------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Every factory                              | `item`                                                 | The thing moving through. Your process attaches to it                                                                                          |
+| Every factory                              | `item`, `lease`, `workflows`                           | The thing moving through, one run per stage (`claim`), and `verify` and `drive`                                                                |
 | Items from a webhook or feed               | `source-payload`, `signals`                            | Map payloads by CEL; dedupe; correlate into items                                                                                              |
 | A plan before work                         | `plan`                                                 | Versioned by content; checkers review its file                                                                                                 |
 | Agent does the work                        | `worker-agent`, `lease`                                | Claude Code or Codex in a sandbox, a fresh clone per attempt; the worker commits. Another agent or sandbox: your own worker passing `worker@1` |
 | Command checks (tests, lint, grep)         | `checker-command`, `findings`, `evidence`, `workflows` | `verify` runs checkers, and can repair                                                                                                         |
-| AI review from one angle                   | `checker-lens`, `findings`, `evidence`, `workflows`    | Sandboxed; on a remote worker from 2026.12.27.1 (absolute `workingDir`, `documents: [plan]`)                                                   |
+| AI review from one angle                   | `checker-lens`, `findings`, `evidence`, `workflows`    | Reads only its `workingDir`; on a remote worker from 2026.12.27.1 (absolute `workingDir`, `documents: [plan]`)                                 |
 | Rule decisions                             | `decision`, `decider-rules`                            | CEL rules over facts in ledgers                                                                                                                |
 | AI or classifier decisions                 | `decision`, `decider-method`                           | Calls any behavior's method; fails closed to `needs_person`                                                                                    |
 | Rules before AI                            | `decision`, `decider-rules`, `decider-method`          | `precedence` and `ranked` caps                                                                                                                 |
