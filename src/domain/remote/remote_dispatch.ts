@@ -88,8 +88,8 @@ export interface RemoteStepRequest {
    */
   secretReferences?: readonly SecretReference[];
   /**
-   * the ones stored data must not hold, by secretReadKey; serve reads this from
-   * its own schemas, never from the worker, and masks all when it is absent
+   * the ones stored data must not hold, by secretReadKey; computed from this
+   * side's schemas and never taken from the worker, which could turn masking off
    */
   markedReferences?: ReadonlySet<string>;
   /**

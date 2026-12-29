@@ -17,11 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * what a vault.get argument's value does to the data a behavior stores, over
- * every way a method can run
- */
-
 import {
   assert,
   assertEquals,

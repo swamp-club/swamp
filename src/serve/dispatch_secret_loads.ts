@@ -317,6 +317,7 @@ export class DispatchSecretLoads {
     );
     for (const { vaultName, key, value } of loaded) {
       const id = bagReferenceId(vaultName, key);
+      // without a marked set, every loaded value counts as marked
       registerDeliveredSecret(
         dispatch,
         value,

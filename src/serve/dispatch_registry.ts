@@ -54,7 +54,7 @@ export interface ActiveDispatch {
    * set admits nothing
    */
   bagReferences?: ReadonlySet<string>;
-  /** the bag references stored data must not hold; absent marks all of them */
+  /** the bag references whose values stored data must not hold */
   markedReferences?: ReadonlySet<string>;
   // Authored sensitive literals seed the redactor before the first secret load.
   redactor?: SecretRedactor;

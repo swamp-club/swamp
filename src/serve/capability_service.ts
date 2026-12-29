@@ -640,7 +640,8 @@ export class CapabilityService {
       );
       // the dispatch's redactor must know the value before the reply leaves,
       // since the data plane scrubs resource writes with it; a step with no
-      // pre-dispatch secrets gets its redactor here
+      // pre-dispatch secrets gets its redactor here; a value the method reads
+      // itself is marked only when a marked argument carries it too
       if (dispatch) {
         registerDeliveredSecret(
           dispatch,

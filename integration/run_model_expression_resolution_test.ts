@@ -66,7 +66,10 @@ async function withRepo(fn: (fx: Fixture) => Promise<void>): Promise<void> {
   modelRegistry.register({
     type: targetType,
     version: "2026.10.11.1",
-    globalArguments: z.object({ url: z.string(), label: z.string() }),
+    globalArguments: z.object({
+      url: z.string().meta({ sensitive: true }),
+      label: z.string(),
+    }),
     resources: {
       echo: {
         description: "What the method received",

@@ -76,7 +76,7 @@ export class SecretRedactor {
     (this.shownOnly ??= new SecretRedactor()).addSecret(value);
   }
 
-  /** also is masked in the same pass, so overlapping values never split */
+  /** also's values are masked in the same pass, so an overlap never splits */
   redactStored(text: string, also?: SecretRedactor): string {
     return this.maskText(text, also);
   }
