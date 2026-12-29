@@ -74,6 +74,7 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
+import { AssignedRunIdError } from "./accepted_run.ts";
 import { dirname, join, relative } from "@std/path";
 import { walk } from "@std/fs/walk";
 import { hostname } from "node:os";
@@ -27680,6 +27681,7 @@ async function runWithAssignedId(
     workflow: Workflow,
   ) => Promise<void>,
   runRepoOverride?: InMemoryWorkflowRunRepository,
+  options: { runIdRequired?: boolean; onStep?: () => void } = {},
 ): Promise<{ run: WorkflowRun; runRepo: InMemoryWorkflowRunRepository }> {
   let result:
     | { run: WorkflowRun; runRepo: InMemoryWorkflowRunRepository }
@@ -27688,7 +27690,10 @@ async function runWithAssignedId(
     const workflowRepo = new InMemoryWorkflowRepository();
     const runRepo = runRepoOverride ?? new InMemoryWorkflowRunRepository();
     const executor: StepExecutor = {
-      execute: () => Promise.resolve({ executed: true }),
+      execute: () => {
+        options.onStep?.();
+        return Promise.resolve({ executed: true });
+      },
     };
     const workflow = Workflow.create({
       name: `assigned-id-${crypto.randomUUID()}`,
@@ -27711,7 +27716,10 @@ async function runWithAssignedId(
     );
     let completed: WorkflowRun | undefined;
     for await (
-      const event of service.run(workflow.name, { runId: assigned })
+      const event of service.run(workflow.name, {
+        runId: assigned,
+        runIdRequired: options.runIdRequired,
+      })
     ) {
       if (event.kind === "completed") completed = event.run;
     }
@@ -27778,6 +27786,63 @@ Deno.test("WorkflowExecutionService.run: a store error checking an assigned id s
   );
   assertNotEquals(run.id as string, assigned);
   assertEquals(run.status, "succeeded");
+});
+
+Deno.test("WorkflowExecutionService.run: a required id that is already recorded is refused, and nothing is started or saved", async () => {
+  const assigned = crypto.randomUUID();
+  const runRepo = new InMemoryWorkflowRunRepository();
+  let steps = 0;
+  const error = await assertRejects(
+    () =>
+      runWithAssignedId(
+        assigned,
+        (repo, workflow) =>
+          repo.save(
+            workflow.id,
+            WorkflowRun.create(
+              workflow,
+              {},
+              undefined,
+              undefined,
+              undefined,
+              assigned,
+            ),
+          ),
+        runRepo,
+        { runIdRequired: true, onStep: () => steps++ },
+      ),
+    AssignedRunIdError,
+  );
+  assertEquals(error.code, "workflow_run_id_unavailable");
+  assertEquals(steps, 0);
+  assertEquals(
+    (await runRepo.findAllGlobal()).map(({ run }) => [run.id, run.status]),
+    [[assigned, "pending"]],
+  );
+});
+
+Deno.test("WorkflowExecutionService.run: a required id whose record cannot be read is refused, and nothing is started or saved", async () => {
+  const assigned = crypto.randomUUID();
+  const unreadable = new Error("datastore unavailable");
+  class FailingLookupRepository extends InMemoryWorkflowRunRepository {
+    override findById(): Promise<WorkflowRun | null> {
+      return Promise.reject(unreadable);
+    }
+  }
+  const runRepo = new FailingLookupRepository();
+  let steps = 0;
+  const error = await assertRejects(
+    () =>
+      runWithAssignedId(assigned, undefined, runRepo, {
+        runIdRequired: true,
+        onStep: () => steps++,
+      }),
+    AssignedRunIdError,
+  );
+  assertEquals(error.code, "workflow_run_id_unavailable");
+  assertEquals(error.cause, unreadable);
+  assertEquals(steps, 0);
+  assertEquals(await runRepo.findAllGlobal(), []);
 });
 
 function reportLockHook(
