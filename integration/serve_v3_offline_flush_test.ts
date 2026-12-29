@@ -46,7 +46,10 @@ import {
   OfflineLeaseRequiredError,
 } from "../src/domain/datastore_v3/offline_write_policy.ts";
 import { ServeNotLeaderError } from "../src/domain/datastore_v3/serve_leader.ts";
-import { setServeReadRefusalBudgetForTesting } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
+import {
+  setServeLockRefusalBudgetForTesting,
+  setServeReadRefusalBudgetForTesting,
+} from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import { setLockCatchUpMaxCommitsForTesting } from "../src/infrastructure/datastore_v3/serve_lock.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { captureLogs } from "./remote_secrets_baseline_harness.ts";
@@ -655,12 +658,14 @@ Deno.test({
         // The commit lands, but the client hears a follower that lost its
         // leader in flight, and cannot read whether it landed.
         let forwarded = false;
+        let sends = 0;
         proxy.answer = async (request, forward) => {
           const path = new URL(request.url).pathname;
           const write = request.method === "POST" && /\/commits$/.test(path);
           const read = request.method === "GET" &&
             /\/partitions\/.*\/commits$/.test(path);
           if (!write && !read) return undefined;
+          if (write) sends++;
           if (write && !forwarded) {
             forwarded = true;
             await forward();
@@ -675,6 +680,8 @@ Deno.test({
           );
         };
         setServeReadRefusalBudgetForTesting(300);
+        // not 0, which would skip sending the commit again
+        setServeTakeoverRideOutForTesting(300);
         try {
           await assertRejects(() =>
             lockedSave(scratch, serve, alice, env, "may land", {
@@ -683,7 +690,9 @@ Deno.test({
           );
         } finally {
           setServeReadRefusalBudgetForTesting(undefined);
+          setServeTakeoverRideOutForTesting(undefined);
         }
+        assert(sends > 1, `the commit was sent ${sends} time(s)`);
         assertEquals(await servedVersions(serve), [1, 2]);
 
         // Allocated above the unconfirmed version, not on it.
@@ -1813,8 +1822,9 @@ Deno.test({
           env,
           (ctx) => saveOut(ctx, serve, "online"),
         );
-        refuseWritesWithoutLeader(proxy);
+        const refused = refuseWritesWithoutLeader(proxy);
         setServeReadRefusalBudgetForTesting(300);
+        setServeLockRefusalBudgetForTesting(300);
         let error: Error;
         try {
           error = await assertRejects(
@@ -1826,7 +1836,12 @@ Deno.test({
           );
         } finally {
           setServeReadRefusalBudgetForTesting(undefined);
+          setServeLockRefusalBudgetForTesting(undefined);
         }
+        assert(
+          refused.filter((call) => /^POST .*\/locks$/.test(call)).length > 1,
+          refused.join(", "),
+        );
         assertEquals(exitCodeForError(error), 75);
         proxy.answer = undefined;
         await command(scratch, alice, env, () => Promise.resolve());
@@ -1911,8 +1926,10 @@ Deno.test({
           env,
           (ctx) => saveOut(ctx, serve, "online"),
         );
-        refuseWritesWithoutLeader(proxy, { inFlight: true });
+        const refused = refuseWritesWithoutLeader(proxy, { inFlight: true });
         setServeReadRefusalBudgetForTesting(300);
+        // this budget starts before the first cancel, so a slow host needs room
+        setServeLockRefusalBudgetForTesting(2_000);
         let error: ServeNotLeaderError;
         try {
           error = await assertRejects(
@@ -1924,7 +1941,13 @@ Deno.test({
           );
         } finally {
           setServeReadRefusalBudgetForTesting(undefined);
+          setServeLockRefusalBudgetForTesting(undefined);
         }
+        assert(
+          refused.filter((call) => /^DELETE .*\/locks\/requests\//.test(call))
+            .length > 1,
+          refused.join(", "),
+        );
         assert(error.inFlight);
         assertEquals(exitCodeForError(error), 75);
         proxy.answer = undefined;
