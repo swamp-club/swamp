@@ -134,7 +134,11 @@ import { isLineageBroken } from "../../domain/datastore_v3/replica_verification.
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import { catalogNamesOfCommit } from "../../domain/datastore_v3/name_history_replay.ts";
 import { OpenWorkElsewhereError } from "../../domain/datastore/datastore_sync_service.ts";
-import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
+import {
+  PartitionKey,
+  partitionOf,
+} from "../../domain/datastore_v3/partition_key.ts";
+import { setRefusedDefinitions } from "../persistence/refused_definitions.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import type { DirtyNamePin } from "./v3_catalog.ts";
 import {
@@ -2859,6 +2863,35 @@ async function recoverV3Outbox(
     throw error;
   }
   repoState().outboxRecoveredAt.set(store, fence);
+  await refreshRefusedDefinitions(handle);
+}
+
+/**
+ * which creates were refused for good, and whether data of theirs landed, by
+ * this checkout's own copy: serve is never asked. A definition the log has had
+ * is not refused, so one deleted since is never taken for one
+ */
+async function refreshRefusedDefinitions(handle: V3Datastore): Promise<void> {
+  const { namespace, commitStore, outbox } = handle;
+  const ids = new Set<string>();
+  const withoutData = new Set<string>();
+  const known: string[] = [];
+  for (const { id, kind, type } of await outbox.refusedCreates(namespace)) {
+    if (kind !== "refused") continue;
+    const landed = async (partition: PartitionKey) =>
+      (await commitStore.head(namespace, partition)).seq > 0;
+    if (await landed(partitionOf({ kind: "definition", id }))) {
+      known.push(id);
+      continue;
+    }
+    ids.add(id);
+    // without its type its data cannot be looked for, and is left out too
+    if (
+      type === undefined || !await landed(PartitionKey.forModel(type, id))
+    ) withoutData.add(id);
+  }
+  setRefusedDefinitions(handle.repoDir, { ids, withoutData });
+  if (known.length > 0) await outbox.forgetRefusedCreates(namespace, known);
 }
 
 function errorMessage(error: unknown): string {
@@ -3205,6 +3238,8 @@ export async function v3RepositoryFactoryConfig(
       otherWriter.pid,
     );
   }
+  // after the recovery and catch-up, which change what is refused and what landed
+  await refreshRefusedDefinitions(handle);
   const unreadableContent = unreadableContentLookup(repoDir, handle.readModel);
   const lazy = repoState().lazyCheckouts.get(handleKey(repoDir, config))?.lazy;
   const hydrateOwed = lazy !== undefined ? v3OwedFileHook(lazy) : undefined;

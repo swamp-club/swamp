@@ -64,6 +64,10 @@ import {
   type YAMLMap,
 } from "yaml";
 import { assertSafePath } from "./safe_path.ts";
+import {
+  isRefusedLeftover,
+  refusedDefinitionsOf,
+} from "./refused_definitions.ts";
 import { parseDefinitionText } from "./definition_file_parse.ts";
 import {
   resolveEffectiveDefinitionsDir,
@@ -196,7 +200,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       const data = parseYaml(content) as DefinitionData | null;
       if (data) {
         const definition = Definition.fromData(data);
-        if (definition.id === id) {
+        if (definition.id === id && !this.isLeftover(legacyPath, id)) {
           this.idToActualPath.set(id, legacyPath);
           return definition;
         }
@@ -245,6 +249,26 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     return null;
   }
 
+  /** what a create refused for good left here: no lookup may find it */
+  private isLeftover(path: string, id: unknown): boolean {
+    return isRefusedLeftover(this.repoDir, path, id);
+  }
+
+  /** a leftover reads as a file that lacks what is looked for */
+  private async readFound(
+    path: string,
+    mustContain?: string,
+  ): Promise<DefinitionData | null | undefined> {
+    const data = await readDefinitionData(path, mustContain);
+    return data && this.isLeftover(path, data.id) ? undefined : data;
+  }
+
+  private async holdsLeftover(path: string): Promise<boolean> {
+    if (refusedDefinitionsOf(this.repoDir) === undefined) return false;
+    const data = await readDefinitionData(path).catch(() => null);
+    return this.isLeftover(path, data?.id);
+  }
+
   private async locateAutoDefinitionById(
     secondaryBaseDir: string,
     type: ModelType,
@@ -255,7 +279,10 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     }
     const typeDir = join(secondaryBaseDir, type.toDirectoryPath());
     const inTypeDir = (all: NamedDefinitionMatch[]) =>
-      all.find((found) => !found.primary && dirname(found.path) === typeDir);
+      all.find((found) =>
+        !found.primary && dirname(found.path) === typeDir &&
+        !this.isLeftover(found.path, id)
+      );
     const all = await this.idIndex.findAllById(id);
     // a copy elsewhere answers the index without the new file in this type's
     // directory, which a lookup may not have relisted; an empty answer is fresh
@@ -279,7 +306,9 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       const data = parseYaml(content) as DefinitionData | null;
       if (data) {
         const definition = Definition.fromData(data);
-        if (definition.id === id) return { definition, path };
+        if (definition.id === id && !this.isLeftover(path, id)) {
+          return { definition, path };
+        }
       }
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) {
@@ -293,7 +322,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         if (entry.isFile && entry.name.endsWith(".yaml")) {
           const entryPath = join(typeDir, entry.name);
           try {
-            const data = await readDefinitionData(entryPath, id);
+            const data = await this.readFound(entryPath, id);
             if (!data) continue;
             const definition = Definition.fromData(data);
             if (definition.id === id) {
@@ -403,8 +432,9 @@ export class YamlDefinitionRepository implements DefinitionRepository {
             if (entry.isSymlink) {
               await assertSafePath(path, this.repoDir);
             }
-            const data = await readDefinitionData(path);
-            if (!data) {
+            const data = await this.readFound(path);
+            if (data === undefined) continue;
+            if (data === null) {
               warnEmptyDefinitionFile(path);
               continue;
             }
@@ -482,7 +512,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     if (isFilenameSafeDefinitionName(name)) {
       const namePath = this.getNamePath(type, name);
       try {
-        const data = await readDefinitionData(namePath);
+        const data = await this.readFound(namePath);
         if (data) {
           const definition = Definition.fromData(data);
           if (definition.name !== name) {
@@ -676,7 +706,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       if ((await Deno.lstat(path)).isSymlink) {
         await assertSafePath(path, this.repoDir);
       }
-      const data = await readDefinitionData(path);
+      const data = await this.readFound(path);
       if (!data) return null;
       const definition = Definition.fromData(data);
       return definition.name === name ? definition : null;
@@ -718,7 +748,9 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     id: DefinitionId,
   ): Promise<{ definition: Definition; type: ModelType } | null | undefined> {
     if (!this.idIndex) return undefined;
-    const [first] = await this.idIndex.findAllById(id);
+    const [first] = (await this.idIndex.findAllById(id)).filter(({ path }) =>
+      !this.isLeftover(path, id)
+    );
     if (!first) {
       await this.failIfUnreadableById(id);
       return null;
@@ -824,6 +856,18 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     try {
       const found = await lookup.run(async () => {
         const match = await index.findByName(name);
+        if (match && this.isLeftover(match.path, match.definition.id)) {
+          // the index answers with one file, and the name's holder may have
+          // another
+          const held = await this.findByNameGlobal(name);
+          const at = this.globalNameToActualPath.get(name);
+          return held === null || at === undefined ? null : {
+            ...held,
+            path: at.path,
+            segments: at.pathSegments,
+            primary: at.primary,
+          };
+        }
         if (match) {
           this.idToActualPath.set(
             match.definition.id as DefinitionId,
@@ -1017,7 +1061,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
             if (entry.isSymlink) {
               await assertSafePath(fullPath, this.repoDir);
             }
-            const data = await readDefinitionData(fullPath, mustContain);
+            const data = await this.readFound(fullPath, mustContain);
             if (data === null) warnEmptyDefinitionFile(fullPath);
             if (!data) continue;
             if (visit(Definition.fromData(data), fullPath, pathSegments)) {
@@ -1263,7 +1307,8 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       let read: SnapshotFile["read"];
       try {
         if (entry.isSymlink) await assertSafePath(path, this.repoDir);
-        const data = await readDefinitionData(path);
+        const data = await this.readFound(path);
+        if (data === undefined) continue;
         if (!data && warn) warnEmptyDefinitionFile(path);
         read = { definition: data ? Definition.fromData(data) : null };
       } catch (error) {
@@ -1390,6 +1435,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       }
       if (parsed.kind === "broken") throw parsed.error;
       const { definition, type } = parsed;
+      if (this.isLeftover(fullPath, definition.id)) return null;
 
       if (recordPaths) {
         this.idToActualPath.set(
@@ -1485,7 +1531,12 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         const priors = typedStagingActive(this.markDirtyHook)
           ? await readPriors([targetPath, previousPath, legacyPath])
           : new Map<string, PriorFile>();
-        const isNew = !(await this.exists(targetPath)) &&
+        // a refused create's file is replaced as if it were not there; its
+        // content is kept with the refused change
+        const overLeftover = definition.id !== priors.get(targetPath)?.id &&
+          await this.holdsLeftover(targetPath);
+        if (overLeftover) priors.delete(targetPath);
+        const isNew = (overLeftover || !(await this.exists(targetPath))) &&
           !(previousPath && await this.exists(previousPath)) &&
           !(await this.exists(legacyPath));
 
@@ -1944,7 +1995,9 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       const data = parseYaml(await Deno.readTextFile(path)) as
         | DefinitionData
         | null;
-      return data ? Definition.fromData(data) : null;
+      return data && !this.isLeftover(path, data.id)
+        ? Definition.fromData(data)
+        : null;
     } catch {
       return null;
     }

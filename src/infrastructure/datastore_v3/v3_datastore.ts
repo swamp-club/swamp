@@ -784,6 +784,8 @@ function randomShardPrefix(): string {
 }
 
 export interface V3Datastore {
+  /** the checkout, by its real path */
+  readonly repoDir: string;
   readonly datastorePath: string;
   readonly commitsDbPath: string;
   readonly commitStore: SqliteCommitStore;
@@ -2397,6 +2399,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   return {
     // The path as configured: the writer lock and callers key on it.
     datastorePath: options.datastorePath,
+    repoDir,
     commitsDbPath,
     commitStore,
     outbox,
