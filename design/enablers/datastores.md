@@ -709,6 +709,9 @@ serve counts before serve reloads. These reports, and only these, are held back
 by an empty or broken workflow file in any of those places, by a workflow file
 the extension lockfile records that is not on disk, by a lockfile that does not
 parse, and by a listed source whose path is gone (`workflow_report_owners.ts`).
+So does anything that vanishes while the pass reads it, as when an install
+replaces an extension. In a source loaded whole, damaged files in dot-folders
+and build output, such as CI workflows, are left out.
 An extension this checkout has not installed may own reports a teammate
 wrote.
 

@@ -841,6 +841,7 @@ Deno.test("findMissingPulledWorkflowFiles: every missing workflow file in any la
             pulled("@a/one", "workflows/here.yaml"),
             pulled("@a/one", "models/m.ts"),
             pulled("@a/one", "workflows/README.md"),
+            pulled("@a/one", "workflows/manifest.yaml"),
             pulled("@a/one", "files/workflows/data.yaml"),
             "../outside/extensions/workflows/x.yaml",
           ],
@@ -854,7 +855,20 @@ Deno.test("findMissingPulledWorkflowFiles: every missing workflow file in any la
       localOnly: new Set<string>(),
     };
 
-    assertEquals(await findMissingPulledWorkflowFiles(repo, installed), gone);
+    const here = pulled("@a/one", "workflows/here.yaml");
+    assertEquals(
+      await findMissingPulledWorkflowFiles(
+        repo,
+        installed,
+        new Set([join(repo, here)]),
+      ),
+      gone,
+    );
+    assertEquals(
+      await findMissingPulledWorkflowFiles(repo, installed, new Set()),
+      [...gone, here],
+      "a file written after the walk was not read",
+    );
   } finally {
     await removeTempDir(repo);
   }

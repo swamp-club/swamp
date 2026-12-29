@@ -1127,6 +1127,15 @@ Deno.test("Data Prune: refuses while an extension's workflow file is unreadable 
       damage: (dir) => writeSource(dir, join(dirname(dir), "gone-source")),
     },
     {
+      name: "source is a file",
+      named: "source-file (cannot be parsed or read)",
+      damage: async (dir) => {
+        const path = join(dirname(dir), "source-file");
+        await Deno.writeTextFile(path, "");
+        await writeSource(dir, path);
+      },
+    },
+    {
       name: "lockfile broken",
       named: "upstream_extensions.json",
       damage: (dir) => writeFileAt(lockfileOf(dir), "{"),
@@ -1158,6 +1167,35 @@ Deno.test("Data Prune: refuses while an extension's workflow file is unreadable 
       );
     });
   }
+});
+
+Deno.test("Data Prune: a CI file in a source loaded whole does not stop the prune, a broken workflow beside it does", async () => {
+  await withTempDir(async (root) => {
+    const repoDir = join(root, "repo");
+    const source = join(root, "flat");
+    await ensureDir(repoDir);
+    const keptId = crypto.randomUUID();
+    const goneId = crypto.randomUUID();
+    await writeFileAt(join(source, "w.yaml"), workflowText(keptId, "w"));
+    await writeFileAt(
+      join(source, ".github", "workflows", "ci.yml"),
+      "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+    );
+    await writeSource(repoDir, source);
+    const dataRepo = openDataRepo(repoDir);
+    for (const id of [keptId, goneId]) {
+      await writeData(dataRepo, WORKFLOW_TYPE, id, "report", 1);
+    }
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
+
+    assertEquals(
+      (await deps.findOrphanedData()).map((o) => o.modelId),
+      [goneId],
+    );
+
+    await writeFileAt(join(source, "other.yaml"), CONFLICTED);
+    await assertPruneRefuses(deps, [join("flat", "other.yaml")]);
+  });
 });
 
 Deno.test("Data Prune: a missing source that supplies no workflows does not stop the prune", async () => {

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { dirname, join } from "@std/path";
+import { dirname, join, relative, SEPARATOR } from "@std/path";
 import { CorruptLockfileError } from "../../domain/extensions/corrupt_lockfile_error.ts";
 import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
 import {
@@ -28,9 +28,13 @@ import {
 } from "../../infrastructure/persistence/extension_workflow_repository.ts";
 import {
   findMissingPulledWorkflowFiles,
+  type InstalledEntries,
   readInstalledEntriesWithRetry,
 } from "../../infrastructure/persistence/installed_entries.ts";
-import { resolveRepoSources } from "../../infrastructure/persistence/swamp_sources_repository.ts";
+import {
+  isPreScanExcluded,
+  resolveRepoSources,
+} from "../../infrastructure/persistence/swamp_sources_repository.ts";
 import { enumeratePulledExtensionDirs } from "../extensions/enumerate_pulled.ts";
 
 export interface ExtensionWorkflowSources {
@@ -44,6 +48,10 @@ export interface ExtensionWorkflowSources {
 interface ListedDirs {
   dirs: ExtensionWorkflowDir[];
   unreadable: UnreadableConfigFile[];
+}
+
+interface PulledDirs extends ListedDirs {
+  installed?: InstalledEntries;
 }
 
 /**
@@ -69,14 +77,31 @@ export async function findExtensionWorkflowOwners(
     if (!byDir.has(entry.dir)) byDir.set(entry.dir, entry);
   }
   const scanned = await scanExtensionWorkflowOwners([...byDir.values()]);
+  const missing = pulled.installed === undefined
+    ? []
+    : await findMissingPulledWorkflowFiles(
+      repoDir,
+      pulled.installed,
+      scanned.walked,
+    );
   return {
     ids: scanned.ids,
     unreadable: [
       ...scanned.unreadable,
+      ...missing.map((file): UnreadableConfigFile => ({
+        path: join(repoDir, file),
+        root: repoDir,
+        reason: "missing",
+      })),
       ...pulled.unreadable,
       ...source.unreadable,
     ],
   };
+}
+
+function isRepoTooling(sourcePath: string, path: string): boolean {
+  return isPreScanExcluded(sourcePath, path) ||
+    relative(sourcePath, path).split(SEPARATOR).some((s) => s.startsWith("."));
 }
 
 async function sourceWorkflowDirs(repoDir: string): Promise<ListedDirs> {
@@ -86,14 +111,20 @@ async function sourceWorkflowDirs(repoDir: string): Promise<ListedDirs> {
   });
   return {
     dirs: resolved.flatMap(({ workflowsDir, sourcePath }) =>
-      workflowsDir === undefined
-        ? []
-        : [{ dir: workflowsDir, root: sourcePath }]
+      workflowsDir === undefined ? [] : [{
+        dir: workflowsDir,
+        root: sourcePath,
+        listedNow: true,
+        // a source loaded whole also holds CI files and the like
+        ...(workflowsDir === sourcePath
+          ? { isIgnored: (path) => isRepoTooling(sourcePath, path) }
+          : {}),
+      }]
     ),
-    unreadable: warnings.map(({ sourcePath }) => ({
+    unreadable: warnings.map(({ sourcePath, reason }) => ({
       path: sourcePath,
       root: sourcePath,
-      reason: "missing",
+      reason: reason === "not_found" ? "missing" : "broken",
     })),
   };
 }
@@ -101,7 +132,7 @@ async function sourceWorkflowDirs(repoDir: string): Promise<ListedDirs> {
 async function pulledWorkflowDirs(
   repoDir: string,
   lockfilePath: string,
-): Promise<ListedDirs> {
+): Promise<PulledDirs> {
   try {
     const installed = await readInstalledEntriesWithRetry(lockfilePath);
     const dirs = await enumeratePulledExtensionDirs(
@@ -109,14 +140,10 @@ async function pulledWorkflowDirs(
       repoDir,
       "workflows",
     );
-    const missing = await findMissingPulledWorkflowFiles(repoDir, installed);
     return {
-      dirs: dirs.map((dir) => ({ dir, root: dir })),
-      unreadable: missing.map((file) => ({
-        path: join(repoDir, file),
-        root: repoDir,
-        reason: "missing",
-      })),
+      dirs: dirs.map((dir) => ({ dir, root: dir, listedNow: true })),
+      unreadable: [],
+      installed,
     };
   } catch (error) {
     if (!(error instanceof CorruptLockfileError)) throw error;

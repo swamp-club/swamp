@@ -17,7 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { isAbsolute, join, relative, resolve, SEPARATOR } from "@std/path";
+import {
+  basename,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+} from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import {
   readUpstreamExtensions,
@@ -34,6 +41,7 @@ import {
 } from "./paths.ts";
 import { LOCKFILE_NAME } from "./extension_lockfile_paths.ts";
 import { readManifestIdentityAt } from "./local_manifest_reader.ts";
+import { MANIFEST_FILENAMES } from "../../domain/extensions/manifest_cross_kind_discovery.ts";
 import { isVersionConstraint } from "../../domain/extensions/extension_version_argument.ts";
 import type { CheckoutInstallDirs } from "../../domain/extensions/own_copy_paths.ts";
 import { hasOwnCopies, sharedLockfileInstallDirs } from "./own_copies.ts";
@@ -244,9 +252,11 @@ function missingFilesLookup(
   };
 }
 
-// the per-extension layout and the two before it, which old entries still record
+// includes legacy layouts that older lockfile entries still record
 function isPulledWorkflowFile(name: string, file: string): boolean {
-  if (!/\.ya?ml$/.test(file)) return false;
+  if (!/\.ya?ml$/.test(file) || MANIFEST_FILENAMES.has(basename(file))) {
+    return false;
+  }
   const path = toForwardSlashes(file);
   return [
     "extensions/",
@@ -257,20 +267,32 @@ function isPulledWorkflowFile(name: string, file: string): boolean {
   ].some((dir) => path.startsWith(`${dir}workflows/`));
 }
 
-/** repo-relative with forward slashes; containment as in findMissingPulledExtensions */
+/**
+ * repo-relative with forward slashes; containment as in
+ * findMissingPulledExtensions. A file in the directory swamp loads counts as
+ * present only if walked holds it: an install may have written it since.
+ */
 export async function findMissingPulledWorkflowFiles(
   repoDir: string,
   installed: InstalledEntries,
+  walked: ReadonlySet<string>,
 ): Promise<string[]> {
   const pulledRoot = resolvePulledExtensionsRoot(repoDir);
   const missingOf = missingFilesLookup(repoDir);
   const missing: string[] = [];
   for (const [name, entry] of Object.entries(installed.entries)) {
     if (!isContained(name, pulledRoot)) continue;
-    const workflowFiles = trackedFiles(entry).filter((file) =>
-      isPulledWorkflowFile(name, file)
-    );
-    for (const file of await missingOf(workflowFiles)) missing.push(file);
+    const loadedDir = join(pulledRoot, name, "workflows") + SEPARATOR;
+    for (const file of trackedFiles(entry)) {
+      if (!isPulledWorkflowFile(name, file) || !isContained(file, repoDir)) {
+        continue;
+      }
+      const path = join(repoDir, file);
+      if (walked.has(path)) continue;
+      if (path.startsWith(loadedDir) || (await missingOf([file])).length > 0) {
+        missing.push(toForwardSlashes(file));
+      }
+    }
   }
   return missing;
 }

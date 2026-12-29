@@ -1361,6 +1361,48 @@ Deno.test("ExtensionWorkflowRepository: unchanged files are built once across fi
   );
 });
 
+Deno.test("scanExtensionWorkflowOwners: reports what vanishes during the walk, and a listed directory that is gone", async () => {
+  await withTempDir(async (dir) => {
+    const file = join(dir, "a.yaml");
+    const sub = join(dir, "b");
+    await Deno.writeTextFile(file, stringifyYaml(createWorkflowYaml("a")));
+    await ensureDir(sub);
+    const read = Deno.readTextFile;
+    Deno.readTextFile = async (path, options) => {
+      if (String(path) === file) await Deno.remove(sub);
+      return await read(path, options);
+    };
+    try {
+      const { unreadable } = await scanExtensionWorkflowOwners([
+        { dir, root: dir },
+      ]);
+      assertEquals(unreadable, [{ path: dir, root: dir, reason: "missing" }]);
+    } finally {
+      Deno.readTextFile = read;
+    }
+
+    Deno.readTextFile = async (path, options) => {
+      if (String(path) === file) await Deno.remove(file);
+      return await read(path, options);
+    };
+    try {
+      const { ids, unreadable } = await scanExtensionWorkflowOwners([
+        { dir, root: dir },
+      ]);
+      assertEquals(ids.size, 0);
+      assertEquals(unreadable, [{ path: file, root: dir, reason: "missing" }]);
+    } finally {
+      Deno.readTextFile = read;
+    }
+
+    const gone = join(dir, "gone");
+    const { unreadable } = await scanExtensionWorkflowOwners([
+      { dir: gone, root: gone, listedNow: true },
+    ]);
+    assertEquals(unreadable, [{ path: gone, root: gone, reason: "missing" }]);
+  });
+});
+
 Deno.test("scanExtensionWorkflowOwners: every declared id, each unreadable file, and no data files", async () => {
   await withTempDir(async (dir) => {
     const first = crypto.randomUUID();

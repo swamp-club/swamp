@@ -353,7 +353,7 @@ const PRE_SCAN_YAML_MAX_BYTES = 64 * 1024;
  * /actions-runner/_work/ or ~/build/ is still scanned; splits on both
  * separators for Windows
  */
-function isPreScanExcluded(sourceDir: string, path: string): boolean {
+export function isPreScanExcluded(sourceDir: string, path: string): boolean {
   return relative(sourceDir, path).split(/[\\/]/).some((segment) =>
     segment.startsWith("_") || PRE_SCAN_SKIP_DIRS.has(segment)
   );
