@@ -1315,8 +1315,12 @@ reference. Serve remembers each verified record's references for the dispatch,
 so a read of several tagged fields parses the record once.
 
 Before the reply leaves, the value joins the dispatch's `SecretRedactor` on
-its `ActiveDispatch` registration, so the data plane scrubs it from resource
-writes alongside sensitive literals in the arguments (swamp-club#3527).
+its `ActiveDispatch` registration. The data plane scrubs it from resource writes,
+alongside sensitive literals in the arguments (swamp-club#3527), when it is
+marked: a resource claim's value always is, and a value of the dispatch's own bag
+is when `ActiveDispatch.markedReferences` names it. Serve computes that set from
+its own schemas, never from the worker's request. A value a method reads with
+`context.vaultService.get` is masked in output only, unless the set names it.
 
 `putSecret` checks only the denylist, because write targets are not declared
 in vault expressions. The denylist (`src/serve/dispatch_secret_authorization.ts`)
@@ -1426,7 +1430,8 @@ depth, cycle and call-count limits.
   them, before redaction, or an error message, masked and with the repository
   path removed. No stack is sent. Every value serve delivers to the worker joins
   the run's redactor as well as the dispatch's, so one passed on as an argument
-  is masked in the nested run's log and records.
+  is masked in the nested run's log and run records, and in the data it stores
+  when the value is marked secret.
 - **Versions.** Serve offers `run.model` at enrollment. A worker enrolled with
   an older serve returns `{ ok: false }` naming the upgrade, and an older worker
   never asks.
@@ -2625,9 +2630,10 @@ credentials and extensions onto workers:
   dispatch ends gets 410 and no value. Every reply is `no-store`, and serve
   audit records one metadata-only event per request.
 
-  **Secret redaction.** Vault-derived values must be scrubbed from all persisted
-  output (log resources, result resources and workflow-run records) before they
-  reach durable storage or the WS event stream. Two layers enforce this:
+  **Secret redaction.** Vault-derived values must be scrubbed from logs, errors
+  and workflow-run records before they reach durable storage or the WS event
+  stream, and the ones marked secret from resource data too (**Expression
+  Security** in [vaults](../primitives/vaults.md)). Two layers enforce this:
 
   1. **Worker-side (source redaction):** the runner keeps one
      `SecretRedactor` per dispatch, registered as an active process redactor
@@ -2636,7 +2642,7 @@ credentials and extensions onto workers:
      It starts empty and grows with each value returned by the load route
      or `resolveSecret` before the method receives it. The
      method's parse adds the sensitive values it delivers, so
-     `writeResource` data, the streamed output events,
+     the streamed output events,
      the result frame (the console capture, swamp-club#3080, and the error
      message, swamp-club#3525) and the runner's own stderr (its LogTape sink
      and both console writers) are all masked before they leave the
@@ -2650,10 +2656,12 @@ credentials and extensions onto workers:
      dispatched without secrets gets its redactor on the first delivery
      (swamp-club#3527). When the data plane persists a worker's
      `writeResource` call, it passes this redactor to `createResourceWriter`,
-     catching any value the worker side missed. A failed dispatch's
-     `result.error` goes through the same redactor before the step-lease fail
-     record and the step's error (swamp-club#3525), so a worker that predates
-     the runner-side scrub cannot put a value in a durable lease record.
+     which masks the marked values. The writer's `vault_value_stored_warning`
+     returns in the reply (`vaultValueWarnings`) for the worker to raise. A
+     failed dispatch's `result.error` goes through the same redactor before the
+     step-lease fail record and the step's error (swamp-club#3525), so a worker
+     that predates the runner-side scrub cannot put a value in a durable lease
+     record.
      The output lines of streamed `method_event` events and the result's
      console capture go through it too before they reach the run log and the
      WS stream, with each event's type, stream and level left as sent. It is
@@ -2671,9 +2679,7 @@ credentials and extensions onto workers:
   A method's own `context.vaultService.get` is registered on both sides of it, by
   the worker's vault proxy and, for a local method, by the view of the vault
   service that `buildMethodContext` (`src/domain/models/method_context.ts`)
-  gives it. The two differ in stored resource data, which a worker masks and a
-  local run keeps as written; see **Expression Security** in
-  [vaults](../primitives/vaults.md).
+  gives it. Stored resource data keeps such a value on both.
 
 - The **enrollment token** binds up to `maxEnrollments` machines by their
   durable `machineId`. The `{token, machineId}` pair is a bearer reconnection

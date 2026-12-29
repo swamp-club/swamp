@@ -310,7 +310,19 @@ export class DispatchSecretLoads {
     }
     // the redactor must know these values before the reply leaves, as for
     // resolveSecret
-    for (const { value } of loaded) registerDeliveredSecret(dispatch, value);
+    // a resource claim reads a stored sensitive field, so it is always marked
+    const claimed = new Set(
+      references.filter((reference) => reference.resource !== undefined)
+        .map(({ vaultName, key }) => bagReferenceId(vaultName, key)),
+    );
+    for (const { vaultName, key, value } of loaded) {
+      const id = bagReferenceId(vaultName, key);
+      registerDeliveredSecret(
+        dispatch,
+        value,
+        claimed.has(id) || dispatch.markedReferences?.has(id) !== false,
+      );
+    }
     const response: DispatchSecretLoadResponse = { values: loaded };
     return { response: noStore(response, 200), outcome: "success", count };
   }

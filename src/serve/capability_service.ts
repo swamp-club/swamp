@@ -86,6 +86,7 @@ import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { jsonSafeClone } from "./serializer.ts";
 import {
   type ActiveDispatch,
+  bagReferenceId,
   type DispatchRegistry,
   registerDeliveredSecret,
 } from "./dispatch_registry.ts";
@@ -641,7 +642,13 @@ export class CapabilityService {
       // since the data plane scrubs resource writes with it; a step with no
       // pre-dispatch secrets gets its redactor here
       if (dispatch) {
-        registerDeliveredSecret(dispatch, value);
+        registerDeliveredSecret(
+          dispatch,
+          value,
+          dispatch.markedReferences?.has(
+            bagReferenceId(params.vaultName, params.secretKey),
+          ) === true,
+        );
       }
       return { value };
     });

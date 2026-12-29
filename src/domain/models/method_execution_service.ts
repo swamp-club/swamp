@@ -53,6 +53,10 @@ import type { WrittenVersion } from "../datastore/datastore_sync_service.ts";
 import { markErrorPaths, UserError } from "../errors.ts";
 import type { DataArtifactRef } from "./model_output.ts";
 import { executionErrorFrom, ModelOutput } from "./model_output.ts";
+import {
+  type MarkedSecretReferences,
+  markedSecretReferences,
+} from "./marked_secret_references.ts";
 import { refuseSecretDestinations } from "./secret_destinations.ts";
 import { orderEnrollmentTokenWrite } from "./worker/enrollment_token_write_ordering.ts";
 import { isEnrollmentTokenType } from "./worker/enrollment_token_model.ts";
@@ -177,6 +181,7 @@ import {
 } from "./sensitive_field_extractor.ts";
 import { type SecretLoader, secretReadKey } from "../vaults/secret_loader.ts";
 import {
+  type SecretBagRegistry,
   type SecretReference,
   SENTINEL_MARK,
 } from "../vaults/secret_bag_registry.ts";
@@ -627,6 +632,23 @@ function withStepArguments(
   return copy;
 }
 
+/** a global is checked against its own schema and where the method receives it */
+function markedInStep(
+  modelDef: ModelDefinition,
+  method: MethodDefinition | undefined,
+  globalArgs: Record<string, unknown>,
+  methodArgs: Record<string, unknown>,
+  registry: SecretBagRegistry,
+): MarkedSecretReferences {
+  const received = method && isRecordSchema(method.arguments)
+    ? methodArgs
+    : { ...globalArgs, ...methodArgs };
+  return markedSecretReferences([
+    { schema: modelDef.globalArguments, args: globalArgs },
+    { schema: method?.arguments, args: received },
+  ], registry);
+}
+
 export interface StepSecretDelivery {
   vaultSecrets: VaultSecretBag | undefined;
   sentinelArguments: Record<string, unknown> | undefined;
@@ -677,10 +699,20 @@ export async function deliverStepSecrets(input: {
     });
   }
   const loaded = vaultSecrets?.resolvesAny && input.secretLoader
-    ? await input.secretLoader.load(vaultSecrets, {
-      globalArguments: definition.globalArguments,
-      methodArguments: definition.getMethodArguments(methodName),
-    })
+    ? await input.secretLoader.load(
+      vaultSecrets,
+      {
+        globalArguments: definition.globalArguments,
+        methodArguments: definition.getMethodArguments(methodName),
+      },
+      markedInStep(
+        input.modelDef,
+        input.method,
+        definition.globalArguments,
+        definition.getMethodArguments(methodName),
+        vaultSecrets.registry,
+      ),
+    )
     : vaultSecrets;
   return { vaultSecrets: loaded, sentinelArguments, secrets };
 }
@@ -1880,6 +1912,13 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         secretReferences: secretReferences.length > 0
           ? secretReferences
           : undefined,
+        markedReferences: secretBag && markedInStep(
+          modelDef,
+          modelDef.methods[methodName],
+          globalArgs,
+          methodArgs,
+          secretBag.registry,
+        ),
         redactorSeeds: redactorSeeds.length > 0 ? redactorSeeds : undefined,
         runRedactor: context.redactor,
         runModel: this.#remoteRunModel(context, methodName),

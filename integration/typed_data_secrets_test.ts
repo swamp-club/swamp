@@ -23,6 +23,7 @@ import {
   assertInstanceOf,
   assertRejects,
   assertStringIncludes,
+  unreachable,
 } from "@std/assert";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
@@ -315,13 +316,17 @@ async function withFixture(
       secretBag: bag,
       vault: {
         service: vaultService,
-        redactor: { addSecret: (value) => redacted.push(value) },
+        redactor: {
+          addSecret: () => unreachable(),
+          addShownSecret: (value) => redacted.push(value),
+        },
         location: "inputs.cmd",
       },
     };
     const evaluator = new CelEvaluator();
     const loader = new SecretLoader(() => Promise.resolve(vaultService), {
       addSecret: (value) => redacted.push(value),
+      addShownSecret: () => unreachable(),
     });
     const fixture: Fixture = {
       repoDir,

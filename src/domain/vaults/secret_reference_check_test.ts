@@ -22,6 +22,7 @@ import {
   assertInstanceOf,
   assertRejects,
   assertStringIncludes,
+  unreachable,
 } from "@std/assert";
 import {
   createVaultTestContext,
@@ -82,7 +83,10 @@ function check(
 ): Promise<void> {
   return checkSecretReference(service, { vaultName: "erp", key }, {
     registry,
-    redactor: { addSecret: (value) => redacted.push(value) },
+    redactor: {
+      addSecret: () => unreachable(),
+      addShownSecret: (value) => redacted.push(value),
+    },
     call: CALL,
     location: LOCATION,
   });

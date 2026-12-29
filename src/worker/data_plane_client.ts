@@ -101,6 +101,8 @@ export interface RemoteDataHandle {
   tags: Record<string, string>;
   /** absent from an orchestrator that predates it */
   specChangeWarnings?: string[];
+  /** absent from an orchestrator that predates it */
+  vaultValueWarnings?: string[];
 }
 
 /**

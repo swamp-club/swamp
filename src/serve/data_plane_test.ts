@@ -1416,6 +1416,41 @@ Deno.test("DataPlane: per-dispatch redactor scrubs secrets from written resource
   });
 });
 
+Deno.test("DataPlane: a stored vault value is kept as written, and warned about on the first write of its spec only", async () => {
+  await withHarness(async (h) => {
+    const { SecretRedactor } = await import(
+      "../domain/secrets/secret_redactor.ts"
+    );
+    const d = activeDispatch();
+    d.redactor = new SecretRedactor();
+    d.redactor.addShownSecret("us-east-1");
+    h.dispatches.register(d);
+    const write = async () => {
+      const resp = await h.plane.handle(
+        request("/data/resource", {
+          method: "POST",
+          body: JSON.stringify({
+            specName: "result",
+            name: "result",
+            data: { value: "in us-east-1" },
+          }),
+        }),
+      );
+      assertEquals(resp?.status, 200);
+      return (await resp!.json()).vaultValueWarnings;
+    };
+
+    const [warning] = await write();
+    assertStringIncludes(warning, "unmasked, in value.");
+    assertEquals(warning.includes("us-east-1"), false);
+    assertEquals(await write(), undefined);
+
+    const entry = h.stored.get(`${MODEL_TYPE.normalized}/m-1/result`);
+    const content = JSON.parse(new TextDecoder().decode(entry!.content!));
+    assertEquals(content.value, "in us-east-1");
+  });
+});
+
 Deno.test("DataPlane: dataOutputOverrides on dispatch override resource lifetime", async () => {
   const ephemeralModelDef: ModelDefinition = {
     type: MODEL_TYPE,

@@ -20,7 +20,7 @@
 import { assertRejects } from "@std/assert";
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { CapabilityService, sanitizeRpcError } from "./capability_service.ts";
-import { DispatchRegistry } from "./dispatch_registry.ts";
+import { bagReferenceId, DispatchRegistry } from "./dispatch_registry.ts";
 import type { ActiveDispatch } from "./dispatch_registry.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { Definition } from "../domain/definitions/definition.ts";
@@ -686,6 +686,35 @@ Deno.test("resolveSecret: registers the delivered value with the dispatch redact
     redactor.redact("shipped-value then learned-value"),
     "*** then ***",
   );
+});
+
+Deno.test("resolveSecret: a value the method reads is kept in stored data unless the step also takes it as a marked argument", async () => {
+  for (const isMarked of [false, true]) {
+    const dispatches = new DispatchRegistry();
+    withDispatchAndSecrets(dispatches, {
+      staticRefs: [{ vaultName: "default", secretKey: "api-key" }],
+      hasDynamicRefs: false,
+    });
+    const dispatch = dispatches.forDispatch("worker-1", "d-1")!;
+    dispatch.runRedactor = new SecretRedactor();
+    dispatch.markedReferences = new Set(
+      isMarked ? [bagReferenceId("default", "api-key")] : [],
+    );
+    const service = createServiceWithVault(dispatches, {
+      "api-key": "learned-value",
+    });
+    await service.resolveSecret("worker-1", {
+      vaultName: "default",
+      secretKey: "api-key",
+    });
+    for (const redactor of [dispatch.redactor!, dispatch.runRedactor]) {
+      assertEquals(redactor.redact("learned-value"), "***");
+      assertEquals(
+        redactor.redactStored("learned-value"),
+        isMarked ? "***" : "learned-value",
+      );
+    }
+  }
 });
 
 Deno.test("resolveSecret: creates the dispatch redactor when the step shipped no secrets", async () => {

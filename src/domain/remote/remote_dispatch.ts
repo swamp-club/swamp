@@ -88,6 +88,11 @@ export interface RemoteStepRequest {
    */
   secretReferences?: readonly SecretReference[];
   /**
+   * the ones stored data must not hold, by secretReadKey; serve reads this from
+   * its own schemas, never from the worker, and masks all when it is absent
+   */
+  markedReferences?: ReadonlySet<string>;
+  /**
    * sensitive literal values the arguments hold as authored, for serve's
    * dispatch redactor; not secrets the typed-secrets contract covers
    */

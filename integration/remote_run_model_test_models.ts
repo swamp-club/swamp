@@ -115,19 +115,21 @@ defineModel({
       arguments: z.object({
         request: z.record(z.string(), z.unknown()),
         text: z.string().default("a note"),
+        secret: z.string().meta({ sensitive: true }).optional(),
         relayed: z.record(z.string(), z.unknown()).optional(),
         awaited: z.boolean().default(true),
       }),
       execute: async (args, context) => {
-        const { request, text, relayed, awaited } = args as {
+        const { request, text, secret, relayed, awaited } = args as {
           request: Record<string, unknown>;
           text: string;
+          secret?: string;
           relayed?: Record<string, unknown>;
           awaited: boolean;
         };
         const running = context.runModel!({
           ...request,
-          arguments: relayed ? { request: relayed } : { text },
+          arguments: relayed ? { request: relayed } : { text: secret ?? text },
         } as unknown as RunModelOptions);
         const handle = await context.writeResource!("outcome", "outcome", {
           result: awaited ? JSON.stringify(await running) : "not awaited",

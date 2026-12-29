@@ -151,21 +151,30 @@ interface WriterSession {
   writer: DataWriter;
   workerName: string;
   dispatchId: string;
-  specChanges: SpecChangeWarnings;
+  warnings: WriteWarnings;
 }
 
 /** the worker raises these itself: a served writer has no run to report to */
-class SpecChangeWarnings {
-  readonly #messages: string[] = [];
+class WriteWarnings {
+  readonly #specChanges: string[] = [];
+  readonly #vaultValues: string[] = [];
   readonly onEvent = (event: MethodExecutionEvent): void => {
     if (event.type === "data_spec_change_warning") {
-      this.#messages.push(event.message);
+      this.#specChanges.push(event.message);
+    } else if (event.type === "vault_value_stored_warning") {
+      this.#vaultValues.push(event.message);
     }
   };
   reply(body: Record<string, unknown>): Record<string, unknown> {
-    return this.#messages.length === 0
-      ? body
-      : { ...body, specChangeWarnings: [...this.#messages] };
+    return {
+      ...body,
+      ...(this.#specChanges.length > 0
+        ? { specChangeWarnings: [...this.#specChanges] }
+        : {}),
+      ...(this.#vaultValues.length > 0
+        ? { vaultValueWarnings: [...this.#vaultValues] }
+        : {}),
+    };
   }
 }
 
@@ -1125,7 +1134,7 @@ export class DataPlane {
     }
 
     const repo = this.#repoForWorker(workerName, dispatchId);
-    const specChanges = new SpecChangeWarnings();
+    const warnings = new WriteWarnings();
     const { writeResource } = createResourceWriter(
       repo,
       dispatch.modelType,
@@ -1138,13 +1147,14 @@ export class DataPlane {
       dispatch.definitionName,
       await this.#vault(),
       dispatch.methodName,
-      specChanges.onEvent,
+      warnings.onEvent,
       dispatch.redactor,
       false,
       Deno.build.os,
       this.#outputNames(dispatch),
       undefined,
       repoResourceSizePolicy(repo),
+      dispatch.readValueWarned ??= new Set(),
     );
     // Mark the lease BEFORE persisting: a lease may over-report writes
     // (safe, conservative) but must never under-report them.
@@ -1189,7 +1199,7 @@ export class DataPlane {
       handle,
     );
     return json(
-      specChanges.reply(
+      warnings.reply(
         handleToJson(sha256 === undefined ? handle : { ...handle, sha256 }),
       ),
     );
@@ -1297,7 +1307,7 @@ export class DataPlane {
     }
 
     const repo = this.#repoForWorker(workerName, dispatchId);
-    const specChanges = new SpecChangeWarnings();
+    const warnings = new WriteWarnings();
     const { createFileWriter } = createFileWriterFactory(
       repo,
       dispatch.modelType,
@@ -1305,7 +1315,7 @@ export class DataPlane {
       dispatch.modelDef.files ?? {},
       dispatch.tagOverrides,
       dispatch.dataOutputOverrides,
-      { onEvent: specChanges.onEvent },
+      { onEvent: warnings.onEvent },
       dispatch.definitionTags,
       dispatch.runtimeTags,
       dispatch.definitionName,
@@ -1334,7 +1344,7 @@ export class DataPlane {
       writer,
       workerName,
       dispatchId: dispatch.dispatchId,
-      specChanges,
+      warnings,
     });
     return json({
       writerId,
@@ -1415,7 +1425,7 @@ export class DataPlane {
       );
       this.#recordVersion(dispatch, handle);
       this.#writers.delete(writerId);
-      return json(session.specChanges.reply(handleToJson(handle)));
+      return json(session.warnings.reply(handleToJson(handle)));
     } finally {
       done();
     }

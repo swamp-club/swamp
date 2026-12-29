@@ -184,10 +184,15 @@ function harness(
     [];
   let writerCounter = 0;
   const replyWarnings: string[] = [];
-  const warned = () =>
-    replyWarnings.length === 0
+  const replyVaultWarnings: string[] = [];
+  const warned = () => ({
+    ...(replyWarnings.length === 0
       ? {}
-      : { specChangeWarnings: [...replyWarnings] };
+      : { specChangeWarnings: [...replyWarnings] }),
+    ...(replyVaultWarnings.length === 0
+      ? {}
+      : { vaultValueWarnings: [...replyVaultWarnings] }),
+  });
   const client = {
     queryData: (params: { predicate: string }) => {
       calls.push({ method: "queryData", params });
@@ -331,6 +336,7 @@ function harness(
     contents,
     writeBodies,
     replyWarnings,
+    replyVaultWarnings,
   };
 }
 
@@ -1188,6 +1194,10 @@ Deno.test("remote context: on a version 6 dispatch a readResource claim goes thr
       [{ vaultName: "v", secretKey: "api-key" }],
     );
     assertEquals(h.redact("s3cret refresh-tok-loaded"), "*** ***");
+    assertEquals(
+      h.context.redactor!.redactStored("s3cret refresh-tok-loaded"),
+      "s3cret ***",
+    );
   });
 });
 
@@ -1446,6 +1456,24 @@ Deno.test("remote context: a spec-change warning the orchestrator returns is rai
     await writer.writeLine("line");
     await writer.finalize();
     assertEquals(warnings(), ["resource replaced", "file replaced"]);
+  });
+});
+
+Deno.test("remote context: a stored vault value warning the orchestrator returns is raised as the event a local run raises", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    h.replyVaultWarnings.push("stores a value");
+    await h.context.writeResource!("out", "x", { a: 1 });
+    assertEquals(events, [
+      { type: "vault_value_stored_warning", message: "stores a value" },
+    ]);
   });
 });
 

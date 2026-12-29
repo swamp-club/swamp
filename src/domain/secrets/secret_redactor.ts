@@ -76,8 +76,16 @@ export class SecretRedactor {
     (this.shownOnly ??= new SecretRedactor()).addSecret(value);
   }
 
-  redactStored(text: string): string {
-    return this.maskText(text);
+  /** also is masked in the same pass, so overlapping values never split */
+  redactStored(text: string, also?: SecretRedactor): string {
+    return this.maskText(text, also);
+  }
+
+  /** the shown-only values that text holds, for one writer to mask itself */
+  shownSecretsIn(text: string): string[] {
+    return [...this.shownOnly?.secrets ?? []].filter((form) =>
+      text.includes(form)
+    );
   }
 
   isStoredSecret(text: string): boolean {

@@ -959,6 +959,7 @@ export class DispatchService {
         request.secretReferences,
       ),
       bagReferences: bagReferenceSet(request.secretReferences),
+      markedReferences: request.markedReferences,
       redactor: this.#buildDispatchRedactor(request.redactorSeeds),
       traceHeaders: request.traceHeaders,
       // the dispatching run's vault scope, so the worker's secret reads and

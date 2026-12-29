@@ -1291,7 +1291,9 @@ arguments. For a sensitive argument field, the framework:
 1. Registers every resolved value of the field with `SecretRedactor` before the
    method runs, which scrubs them from the per-run log file.
 2. Applies the redactor when writing result resource attributes, so the values
-   are scrubbed even if the extension behavior writes them there. The vault
+   are scrubbed even if the extension behavior writes them there. A vault value
+   passed to an unmarked argument is not (see
+   [Expression Security](#expression-security)). The vault
    references swamp writes for the resource's own sensitive fields are left as
    written, since their keys can embed such a value through the instance name.
    Redaction works node by node on the resource's JSON structure, so the stored
@@ -1520,24 +1522,38 @@ Implementation: `src/domain/vaults/run_vault_access.ts`,
 
 ### Expression Security
 
-- Secrets resolved via `vault.get()` are redacted from stdout/stderr, log files
-  and saved data artifacts.
 - The `SecretRedactor` replaces secret values with `***`.
+- Every value resolved via `vault.get()` is masked in what a run shows:
+  stdout/stderr, logs, errors, run records and exported traces.
+- The resource data a method writes masks only the values that are marked
+  secret (`SecretRedactor.addSecret`): one passed to an argument whose schema
+  marks it `sensitive`, and one read from a stored sensitive field. A vault holds
+  settings as well as secrets, and a mask in stored data would rewrite field
+  names, numbers and identifiers that later runs act on. So a value at an
+  unmarked position is stored as the method wrote it
+  (`SecretRedactor.addShownSecret`). `markedSecretReferences`
+  (`src/domain/models/marked_secret_references.ts`) decides this from the
+  sentinels, before any value is read. A reference at both a marked and an
+  unmarked position is marked, and so is one that supplies a whole value whose
+  schema has a sensitive field somewhere inside.
+- A marked value is masked in all stored data for the rest of the run, in names
+  and numbers too, so a marked user name such as `admin` can still change other
+  data or fail a write.
+- `command/shell` arguments are not marked, but a command prints what it is
+  given. It masks every vault value in its own `run` and `env` in the result and
+  log it stores, and nowhere else.
 - The redactor is passed through `MethodContext`, so every behavior
   implementation can use it.
-- A value a method reads itself with `context.vaultService.get` is masked in
-  what a run shows: its output, logs, errors, run records and exported traces.
-  It is registered with the redactor before the method receives it, and the
-  redactor lasts for the run, so a workflow's later steps mask the value too.
-- On a local run the resource data the method writes keeps such a value
-  (`SecretRedactor.addShownSecret`), on disk and where the run reports the data
-  it produced. A method reads settings as well as secrets
-  from a vault, and a mask there would rewrite field names, numbers and
-  identifiers that later runs act on. A plain field that holds one raises
-  `vault_value_stored_warning` once per spec and method run, naming the field;
-  marking the field `sensitive` moves the value into a vault. A value that also
-  reaches the run through an expression is still masked in stored data, and a
-  worker still masks every value it reads in the data it sends.
+- A value a method reads itself with `context.vaultService.get` is treated as an
+  unmarked argument is: masked in what the run shows, kept in stored data. It is
+  registered with the redactor before the method receives it, and the redactor
+  lasts for the run, so a workflow's later steps show it masked too.
+- A plain field or map key that stores an unmarked vault value raises
+  `vault_value_stored_warning` once per spec and method run, naming the field.
+  Marking the field `sensitive` moves the value into a vault; marking the
+  argument `sensitive` masks it.
+- A worker follows the same rules. Serve decides which references are marked,
+  from its own schemas.
 - The redactor ignores values under three characters, and does not recognise a
   value the method has transformed, such as its base64 form.
 - Expression evaluation errors do not expose secret values.

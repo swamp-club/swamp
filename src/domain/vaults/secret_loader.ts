@@ -134,9 +134,13 @@ export class SecretLoader {
 
   /**
    * a failed read throws before anything is delivered, naming the vault, key
-   * and location, never a value
+   * and location, never a value; without marked, stored data masks every value
    */
-  async load(bag: VaultSecretBag, data: unknown): Promise<VaultSecretBag> {
+  async load(
+    bag: VaultSecretBag,
+    data: unknown,
+    marked?: ReadonlySet<string>,
+  ): Promise<VaultSecretBag> {
     const references = new Map<string, ReferenceOnlyEntry>();
     const unscoped = new Set<string>();
     const approved = new Set<string>();
@@ -199,7 +203,11 @@ export class SecretLoader {
           `Failed to load secret '${reference.key}' from vault '${reference.vaultName}' (at ${where}): no value was returned`,
         );
       }
-      this.#redactor?.addSecret(value);
+      if (marked === undefined || marked.has(id)) {
+        this.#redactor?.addSecret(value);
+      } else {
+        this.#redactor?.addShownSecret(value);
+      }
     }
     for (const [sentinel, { reference }] of references) {
       values.set(sentinel, read.get(secretReadKey(reference))!);

@@ -419,7 +419,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "remote secrets baseline: output protection: serve's dispatch redactor learns the values resolveSecret delivers, and only the resource route uses it",
+    "remote secrets baseline: output protection: serve's dispatch redactor masks the values resolveSecret delivers in output, and stored resources mask only shipped secrets",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -521,7 +521,7 @@ Deno.test({
           return decoder.decode(bytes);
         };
         assertEquals(JSON.parse(await read(observed.resource)), {
-          note: "shipped=*** learned=***",
+          note: `shipped=*** learned=${learned}`,
         });
         // the file-writer routes have no redactor, a documented known limit
         assertEquals(await read(observed.lines), `line ${shipped}\n`);
