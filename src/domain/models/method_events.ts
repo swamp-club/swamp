@@ -65,6 +65,11 @@ export type MethodExecutionEvent =
     message: string;
   }
   | {
+    /** a plain field was stored holding a value the run read from a vault */
+    type: "vault_value_stored_warning";
+    message: string;
+  }
+  | {
     /** a tag source set a key the writer stamps itself, so its value was dropped */
     type: "stamped_tag_ignored";
     message: string;

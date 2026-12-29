@@ -234,7 +234,7 @@ const PRIMITIVE_SCANS: readonly PrimitiveScan[] = [
   },
   {
     family: "span-status",
-    pattern: /\.setStatus\s*\(|\brecordSpanError\s*\(/,
+    pattern: /\.setStatus\s*\(|\b(?:recordSpanError|setSpanError)\s*\(/,
     floor: 3,
   },
   {

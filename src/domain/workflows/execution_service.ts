@@ -490,6 +490,7 @@ import type { ReportFilterOptions } from "../reports/report_execution_service.ts
 import {
   bindGeneratorToSpan,
   getTracer,
+  setSpanError,
   type Span,
   SpanStatusCode,
 } from "../../infrastructure/tracing/mod.ts";
@@ -4894,10 +4895,7 @@ export class WorkflowExecutionService {
         );
         yield { kind: "completed" as const, run: workflowRun };
       }
-      runSpan.setStatus({
-        code: SpanStatusCode.ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      setSpanError(runSpan, error);
       throw workflowRun === undefined
         ? error
         : this.#stoppedRunError(error, workflowRun);
@@ -6382,10 +6380,7 @@ export class WorkflowExecutionService {
         yield { kind: "job_completed", jobId: jobName, status: jobRun.status };
       }
     } catch (error) {
-      jobSpan.setStatus({
-        code: SpanStatusCode.ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      setSpanError(jobSpan, error);
       throw error;
     } finally {
       // A concurrency-limited generator may never start. Its wait still ends
@@ -6521,7 +6516,7 @@ export class WorkflowExecutionService {
       }
       jobRun.fail();
       jobSpan.setAttribute("job.status", jobRun.status);
-      jobSpan.setStatus({ code: SpanStatusCode.ERROR, message: refusal });
+      setSpanError(jobSpan, refusal);
       yield { kind: "job_completed", jobId: job.name, status: jobRun.status };
       return;
     }
@@ -7984,10 +7979,7 @@ export class WorkflowExecutionService {
             if (isAllowed) {
               stepRun.markAllowedFailure();
             }
-            stepSpan.setStatus({
-              code: SpanStatusCode.ERROR,
-              message: resolvedMessage,
-            });
+            setSpanError(stepSpan, resolvedMessage);
             yield {
               kind: "step_failed",
               jobId: job.name,
@@ -8014,10 +8006,7 @@ export class WorkflowExecutionService {
           };
           stepRun.recordAssertResult(assertResult);
           stepRun.fail(errorMessage);
-          stepSpan.setStatus({
-            code: SpanStatusCode.ERROR,
-            message: errorMessage,
-          });
+          setSpanError(stepSpan, errorMessage);
           yield {
             kind: "assert_result" as const,
             jobId: job.name,
@@ -8303,10 +8292,7 @@ export class WorkflowExecutionService {
       if (isAllowed) {
         stepRun.markAllowedFailure();
       }
-      stepSpan.setStatus({
-        code: SpanStatusCode.ERROR,
-        message: errorMessage,
-      });
+      setSpanError(stepSpan, errorMessage);
       // model/method context goes on step_failed only for model-method tasks:
       // the telemetry bridge uses it to synthesize a child entry for failures
       // before method_executing; other failures leave them undefined
@@ -10475,10 +10461,7 @@ export class WorkflowExecutionService {
       warnForeignTaskArguments(workflow.name, result.foreignTaskArguments);
       return result;
     } catch (error) {
-      evalSpan.setStatus({
-        code: SpanStatusCode.ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      setSpanError(evalSpan, error);
       throw error;
     } finally {
       evalSpan.end();

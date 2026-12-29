@@ -35,6 +35,8 @@ import {
   withSpanSince,
   withSyncSpan,
 } from "./tracer.ts";
+import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
+import { runFileSink } from "../logging/run_file_sink.ts";
 import {
   findSpan,
   isChildOf,
@@ -878,4 +880,41 @@ Deno.test("markActiveSpanError: marks the active span ERROR with the message", a
 
 Deno.test("markActiveSpanError: does nothing without an active span", () => {
   runDetached(() => markActiveSpanError("ignored"));
+});
+
+Deno.test("tracer: a recorded error is masked by the redactors of the runs in progress", async () => {
+  const secret = `canary-${crypto.randomUUID()}`;
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret(secret);
+  const fail = () => Promise.reject(new Error(`refused for ${secret}`));
+  const handle = runFileSink.registerRedactor(redactor);
+  try {
+    await withCapturedSpans(async (spans) => {
+      await assertRejects(() => withSpan("t.span", {}, fail), Error, secret);
+      await assertRejects(() => withServerSpan("t.server", {}, fail));
+      assertThrows(() =>
+        withSyncSpan("t.sync", {}, () => {
+          throw new Error(`refused for ${secret}`);
+        })
+      );
+      await withSpan("t.marked", {}, () => {
+        markActiveSpanError(`refused for ${secret}`);
+        return Promise.resolve();
+      });
+
+      for (const name of ["t.span", "t.server", "t.sync"]) {
+        const span = findSpan(spans, name);
+        assertEquals(span.status.message, "refused for ***");
+        const attributes = span.events[0].attributes!;
+        assertEquals(attributes["exception.message"], "refused for ***");
+        assert(!String(attributes["exception.stacktrace"]).includes(secret));
+        assert(String(attributes["exception.stacktrace"]).includes("***"));
+      }
+      assert(
+        !JSON.stringify(findSpan(spans, "t.marked").status).includes(secret),
+      );
+    });
+  } finally {
+    runFileSink.unregisterRedactor(handle);
+  }
 });

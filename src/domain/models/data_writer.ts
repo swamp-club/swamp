@@ -1188,6 +1188,71 @@ async function prepareSensitiveResourceData(
   };
 }
 
+function writtenReferences(
+  data: Record<string, unknown>,
+  vaultedPaths: VaultedFields["paths"],
+  sensitiveOutput: boolean,
+): Set<string> {
+  // A sensitive object with a sensitive field inside holds that field's
+  // reference rather than its own, so only string values are references.
+  const references = new Set<string>();
+  const candidates = sensitiveOutput && vaultedPaths.length > 0
+    ? Object.values(data)
+    : vaultedPaths.map((path) =>
+      typeof path === "string"
+        ? getNestedValue(data, path)
+        : getValueAtKeys(data, path)
+    );
+  for (const reference of candidates) {
+    if (typeof reference === "string") references.add(reference);
+  }
+  return references;
+}
+
+const NAMED_PLAIN_FIELDS = 3;
+
+/** each field once, whatever the element, and named masked: a name can hold a secret */
+function plainFieldsHoldingReadValues(
+  data: Record<string, unknown>,
+  references: ReadonlySet<string>,
+  redactor: SecretRedactor,
+): string[] {
+  const fields = new Set<string>();
+  const seen = new Set<object>();
+  const pending: { node: unknown; path: string }[] = [{ node: data, path: "" }];
+  while (pending.length > 0) {
+    const { node, path } = pending.pop()!;
+    if (typeof node === "string" || typeof node === "number") {
+      if (
+        !fields.has(path) && !references.has(String(node)) &&
+        redactor.leavesShownSecretIn(node)
+      ) fields.add(path);
+    } else if (Array.isArray(node)) {
+      if (seen.has(node)) continue;
+      seen.add(node);
+      for (const child of node) {
+        pending.push({ node: child, path: `${path}[]` });
+      }
+    } else if (isPlainObject(node)) {
+      if (seen.has(node)) continue;
+      seen.add(node);
+      for (const [key, child] of Object.entries(node)) {
+        pending.push({
+          node: child,
+          path: path === "" ? key : `${path}.${key}`,
+        });
+      }
+    }
+  }
+  return [...fields].map((field) => redactor.redact(field)).sort();
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
 /**
  * redacts registered secrets except inside vault references: a generated key
  * embeds the instance name, which may hold a secret, and redacting it would
@@ -1212,7 +1277,7 @@ function redactOutsideVaultReferences(
       } else if (value !== null && typeof value === "object") {
         const names = new Set<string>();
         for (const [key, child] of Object.entries(value)) {
-          const name = redactor.redact(JSON.stringify(key));
+          const name = redactor.redactStored(JSON.stringify(key));
           if (names.has(name)) {
             throw new Error(
               "Cannot persist sensitive data: redaction would merge object property names. Use distinct names that contain no secrets.",
@@ -1225,24 +1290,11 @@ function redactOutsideVaultReferences(
     };
     checkKeys(shape);
   }
-  // A sensitive object with a sensitive field inside holds that field's
-  // reference rather than its own, so only string values are references.
-  const references = new Set<string>();
-  const candidates = sensitiveOutput && vaultedPaths.length > 0
-    ? Object.values(data)
-    : vaultedPaths.map((path) =>
-      typeof path === "string"
-        ? getNestedValue(data, path)
-        : getValueAtKeys(data, path)
-    );
-  for (const reference of candidates) {
-    if (typeof reference === "string") references.add(reference);
-  }
-
+  const references = writtenReferences(data, vaultedPaths, sensitiveOutput);
   const redactText = (text: string): string => {
     if (references.has(text)) return text;
     const literal = JSON.stringify(text);
-    const redacted = redactor.redact(literal);
+    const redacted = redactor.redactStored(literal);
     if (redacted === literal) return text;
     try {
       const value: unknown = JSON.parse(redacted);
@@ -1254,7 +1306,7 @@ function redactOutsideVaultReferences(
   };
   const redactNode = (node: unknown): unknown => {
     if (typeof node === "string") return redactText(node);
-    if (redactor.isSecret(JSON.stringify(node))) return "***";
+    if (redactor.isStoredSecret(JSON.stringify(node))) return "***";
     if (Array.isArray(node)) return node.map(redactNode);
     if (node !== null && typeof node === "object") {
       return Object.fromEntries(
@@ -1385,6 +1437,7 @@ export function createResourceWriter(
   const deferredReceipts: DeferredWriteReceipt[] = [];
   const portabilityWarned = new Set<string>();
   const sizeWarned = new Set<string>();
+  const readValueWarned = new Set<string>();
   let resolvedSizePolicy: Promise<ResourceSizePolicy> | undefined;
   const effectiveSizePolicy = () =>
     resolvedSizePolicy ??= typeof sizePolicy === "function"
@@ -1611,7 +1664,7 @@ export function createResourceWriter(
         unknown
       >;
     };
-    if (redactor?.hasSecrets || hasSensitiveFields) readSources();
+    if (redactor?.hasStoredSecrets || hasSensitiveFields) readSources();
     if (hasSensitiveFields && !vaultService) {
       const detail = effectiveSpec.sensitiveOutput
         ? `resource '${specName}' is marked sensitiveOutput`
@@ -1681,9 +1734,9 @@ export function createResourceWriter(
     // else streams, so a large resource is never held as JSON text and bytes
     let encoded: Uint8Array | undefined;
     let json: StreamingJson | undefined;
-    if (redactor?.hasSecrets || vaultedPaths.length > 0) {
+    if (redactor?.hasStoredSecrets || vaultedPaths.length > 0) {
       readSources();
-      const serialized = redactor?.hasSecrets
+      const serialized = redactor?.hasStoredSecrets
         ? redactOutsideVaultReferences(
           data,
           vaultedPaths,
@@ -1788,6 +1841,29 @@ export function createResourceWriter(
     const handle = encoded
       ? await writer.writeAll(encoded)
       : await writer.writeStream(ReadableStream.from(json!.chunks()));
+    if (redactor?.hasShownSecrets && !readValueWarned.has(specName)) {
+      const fields = plainFieldsHoldingReadValues(
+        data,
+        writtenReferences(
+          data,
+          vaultedPaths,
+          effectiveSpec.sensitiveOutput === true,
+        ),
+        redactor,
+      );
+      if (fields.length > 0) {
+        readValueWarned.add(specName);
+        const more = fields.length - NAMED_PLAIN_FIELDS;
+        const message = `Resource '${specName}' stores a value this run read ` +
+          `from a vault, unmasked, in ${
+            fields.slice(0, NAMED_PLAIN_FIELDS).join(", ")
+          }${more > 0 ? ` and ${more} more` : ""}. To keep a secret in a ` +
+          `vault instead, mark its field sensitive in the resource schema.`;
+        // a nested run has no event stream of its own
+        if (onEvent) onEvent({ type: "vault_value_stored_warning", message });
+        else writerLogger.warn(escapeLogTemplate(message));
+      }
+    }
     if (streamsSource) {
       // a source is read from disk that its owner removes, and is never
       // stringified; it is charged to the budget like any resource its size

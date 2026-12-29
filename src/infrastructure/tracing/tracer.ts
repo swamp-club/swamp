@@ -30,6 +30,7 @@ import {
   trace,
   type Tracer,
 } from "@opentelemetry/api";
+import { runFileSink } from "../logging/run_file_sink.ts";
 
 const TRACER_NAME = "swamp";
 
@@ -103,16 +104,23 @@ async function returnInSpan(
   }
 }
 
-function recordSpanError(span: Span, error: unknown): void {
+/** masked here, as the span is exported after the run's redactor is gone */
+export function setSpanError(span: Span, error: unknown): void {
   span.setStatus({
     code: SpanStatusCode.ERROR,
-    message: error instanceof Error ? error.message : String(error),
+    message: runFileSink.redactActive(
+      error instanceof Error ? error.message : String(error),
+    ),
   });
+}
+
+function recordSpanError(span: Span, error: unknown): void {
+  setSpanError(span, error);
   if (error instanceof Error) {
     span.addEvent("exception", {
       "exception.type": error.name,
-      "exception.message": error.message,
-      "exception.stacktrace": error.stack ?? "",
+      "exception.message": runFileSink.redactActive(error.message),
+      "exception.stacktrace": runFileSink.redactActive(error.stack ?? ""),
     });
   }
 }
@@ -168,7 +176,8 @@ export function activeSpanAttributeSetter(): (attributes: Attributes) => void {
 }
 
 export function markActiveSpanError(message: string): void {
-  trace.getActiveSpan()?.setStatus({ code: SpanStatusCode.ERROR, message });
+  const span = trace.getActiveSpan();
+  if (span) setSpanError(span, message);
 }
 
 export function withSpan<T>(
@@ -254,17 +263,7 @@ function runInSpan<T>(
         return result;
       },
       (error) => {
-        span.setStatus({
-          code: SpanStatusCode.ERROR,
-          message: error instanceof Error ? error.message : String(error),
-        });
-        if (error instanceof Error) {
-          span.addEvent("exception", {
-            "exception.type": error.name,
-            "exception.message": error.message,
-            "exception.stacktrace": error.stack ?? "",
-          });
-        }
+        recordSpanError(span, error);
         span.end();
         throw error;
       },
@@ -307,17 +306,7 @@ export function withServerSpan<T>(
           return result;
         },
         (error) => {
-          span.setStatus({
-            code: SpanStatusCode.ERROR,
-            message: error instanceof Error ? error.message : String(error),
-          });
-          if (error instanceof Error) {
-            span.addEvent("exception", {
-              "exception.type": error.name,
-              "exception.message": error.message,
-              "exception.stacktrace": error.stack ?? "",
-            });
-          }
+          recordSpanError(span, error);
           span.end();
           throw error;
         },

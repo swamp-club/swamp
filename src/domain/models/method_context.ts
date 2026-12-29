@@ -113,7 +113,7 @@ export function buildMethodContext(
     ),
     definitionRepository: common.definitionRepository,
     outputRepository: common.outputRepository,
-    vaultService: common.vaultService,
+    vaultService: withReadsMasked(common.vaultService, common.redactor),
     redactor: common.redactor,
     dataQueryService: common.dataQueryService,
     cloudControlClientFactory: common.cloudControlClientFactory,
@@ -147,6 +147,21 @@ export function buildMethodContext(
     ...(invocation.calledBy !== undefined &&
       { calledBy: invocation.calledBy }),
   };
+}
+
+/** the redactor learns a value before the method that read it does */
+function withReadsMasked(
+  service: MethodContext["vaultService"],
+  redactor: MethodContext["redactor"],
+): MethodContext["vaultService"] {
+  if (!service || !redactor) return service;
+  const get: typeof service.get = async (...read) => {
+    const value = await service.get(...read);
+    // an extension's provider can answer with a non-string at runtime
+    if (typeof value === "string") redactor.addShownSecret(value);
+    return value;
+  };
+  return Object.create(service, { get: { value: get } });
 }
 
 async function resolveModelId(

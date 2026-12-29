@@ -7714,3 +7714,159 @@ Deno.test("createResourceWriter: a deletion marker leaves out the secrets of the
     assertEquals(stored.ip, (kept as { ip?: string }).ip);
   }
 });
+
+async function writeAfterReads(
+  reads: readonly string[],
+  schema: z.ZodTypeAny,
+  writes: readonly Record<string, unknown>[],
+  setup: (redactor: SecretRedactor) => void = () => {},
+): Promise<{ stored: unknown; warnings: string[] }> {
+  const redactor = new SecretRedactor();
+  for (const read of reads) redactor.addShownSecret(read);
+  setup(redactor);
+  const catalog = new CatalogStore(":memory:");
+  using _ = { [Symbol.dispose]: () => catalog.close() };
+  const repo = new InMemoryUnifiedDataRepository(catalog);
+  const events: MethodExecutionEvent[] = [];
+  const { writeResource } = createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    { cfg: { schema, lifetime: "infinite", garbageCollection: 5 } },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    createTestVaultService(),
+    "run",
+    (e) => events.push(e),
+    redactor,
+  );
+  for (const data of writes) await writeResource("cfg", "cfg", { ...data });
+  const content = await repo.getContent(modelType, modelId, "cfg");
+  return {
+    stored: JSON.parse(new TextDecoder().decode(content!)),
+    warnings: events.flatMap((e) =>
+      e.type === "vault_value_stored_warning" ? [e.message] : []
+    ),
+  };
+}
+
+const AnyFields = z.object({}).passthrough();
+
+for (
+  const { what, reads, data } of [
+    {
+      what: "scalars and text that match",
+      reads: ["5432", "true", "null", "us-east-1"],
+      data: { port: 5432, tls: true, none: null, host: "db.us-east-1.x" },
+    },
+    {
+      what: "field names that match",
+      reads: ["name"],
+      data: { name: "prod", id: 7 },
+    },
+    {
+      what: "map entries whose names would mask alike",
+      reads: ["alice", "bobby"],
+      data: { m: { alice: "first", bobby: "second" } },
+    },
+  ]
+) {
+  Deno.test(`createResourceWriter: ${what} a value the method read from a vault are stored as written`, async () => {
+    const { stored } = await writeAfterReads(reads, AnyFields, [data]);
+    assertEquals(stored, data);
+  });
+}
+
+Deno.test("createResourceWriter: a sensitive field whose name holds a value the method read is stored, not refused", async () => {
+  const { stored, warnings } = await writeAfterReads(
+    ["admin"],
+    z.object({
+      adminPassword: z.string().meta({ sensitive: true }),
+      host: z.string(),
+    }),
+    [{ adminPassword: "pw-1", host: "h" }],
+  );
+  const record = stored as Record<string, string>;
+  assertStringIncludes(record.adminPassword, "vault.get(");
+  assertEquals(record.host, "h");
+  assertEquals(warnings, []);
+});
+
+Deno.test("createResourceWriter: a plain field holding a value the method read is warned about once, by field and never by value", async () => {
+  const data = { hosts: [{ url: "u:read-secret@h" }, { url: "read-secret" }] };
+  const { stored, warnings } = await writeAfterReads(
+    ["read-secret"],
+    AnyFields,
+    [data, data],
+  );
+  assertEquals(stored, data);
+  assertEquals(warnings.length, 1);
+  assertStringIncludes(warnings[0], "'cfg'");
+  assertStringIncludes(warnings[0], "hosts[].url");
+  assertEquals(warnings[0].includes("read-secret"), false);
+});
+
+Deno.test("createResourceWriter: the stored value warning counts the fields it does not name", async () => {
+  const { warnings } = await writeAfterReads(["same"], AnyFields, [
+    { a: "same", b: "same", c: "same", d: "same", e: "same" },
+  ]);
+  assertStringIncludes(warnings[0], "a, b, c and 2 more");
+});
+
+Deno.test("createResourceWriter: a value read into a sensitive field reaches the vault and brings no warning", async () => {
+  const { stored, warnings } = await writeAfterReads(
+    ["read-secret"],
+    z.object({ token: z.string().meta({ sensitive: true }) }),
+    [{ token: "read-secret" }],
+  );
+  assertStringIncludes((stored as { token: string }).token, "vault.get(");
+  assertEquals(warnings, []);
+});
+
+Deno.test("createResourceWriter: a read value that is also a registered secret is masked in stored data, without a warning", async () => {
+  const { stored, warnings } = await writeAfterReads(
+    ["both-ways"],
+    AnyFields,
+    [{ v: "both-ways" }],
+    (redactor) => redactor.addSecret("both-ways"),
+  );
+  assertEquals(stored, { v: "***" });
+  assertEquals(warnings, []);
+});
+
+Deno.test("createResourceWriter: a write that fails brings no stored value warning", async () => {
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("read-secret");
+  const catalog = new CatalogStore(":memory:");
+  using _ = { [Symbol.dispose]: () => catalog.close() };
+  const refuse = () => Promise.reject(new Error("disk full"));
+  const repo = Object.assign(new InMemoryUnifiedDataRepository(catalog), {
+    save: refuse,
+    allocateVersion: refuse,
+  });
+  const events: MethodExecutionEvent[] = [];
+  const { writeResource } = createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    { cfg: { schema: AnyFields, lifetime: "infinite", garbageCollection: 5 } },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (e) => events.push(e),
+    redactor,
+  );
+  await assertRejects(
+    () => writeResource("cfg", "cfg", { v: "read-secret" }),
+    Error,
+    "disk full",
+  );
+  assertEquals(events, []);
+});

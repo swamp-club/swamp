@@ -99,7 +99,8 @@ something a primitive depends on, move it to `enablers/` and give it an
   suppress serve's recording. Authentication runs in its own root span,
   `swamp.serve.datastore.authenticate`, which the request span links to and
   whose time it records as `swamp.serve.auth_ms`. A refused or unauthenticated
-  request keeps a root span, as every other HTTP route's does.
+  request keeps a root span, as every other HTTP route's does. An error a span
+  records through `tracer.ts` is masked by the redactors of the runs in progress.
   Application execution metrics opt in separately with
   `OTEL_METRICS_EXPORTER=otlp`; see the
   [remote telemetry contract](enablers/remote-execution-telemetry.md) for native

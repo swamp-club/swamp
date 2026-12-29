@@ -1120,6 +1120,22 @@ posixOnlyTest(
 );
 
 posixOnlyTest(
+  "shellModel.methods.execute stores output holding a value another method read from a vault as printed",
+  async () => {
+    const redactor = new SecretRedactor();
+    redactor.addShownSecret("us-east-1");
+
+    const args: ShellInputAttributes = { run: "echo arn:us-east-1:q" };
+    const { context, getResults } = createTestContext({ redactor });
+    await shellModel.methods.execute.execute(args, context);
+
+    const attrs = getResultAttributes(getResults(), "result");
+    assertStringIncludes(attrs?.stdout as string, "arn:us-east-1:q");
+    assertEquals(attrs?.command, "echo arn:us-east-1:q");
+  },
+);
+
+posixOnlyTest(
   "shellModel.methods.execute redacts secrets from stdout in result attributes",
   async () => {
     const redactor = new SecretRedactor();
