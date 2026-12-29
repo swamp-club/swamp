@@ -1894,6 +1894,67 @@ Deno.test({
 
 Deno.test({
   name:
+    "forwarded content: a create sent again after its name went to another behavior is answered as landed, and both names run (swamp-club#6580)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const editor = grant({
+      actions: ["read", "write", "run"],
+      resource: { kind: "model", pattern: "*" },
+    });
+    await withServer(
+      [editor],
+      async (server) => {
+        const type = server.modelType.normalized;
+        const id = crypto.randomUUID();
+        const own = partitionOf({ kind: "definition", id });
+        const key = (name: string) => `auto-definitions/${type}/${name}.yaml`;
+        const save = (name: string) =>
+          put(
+            { kind: "auto-definition.save", autoDefinition: { id } },
+            key(name),
+            yaml({
+              ...Definition.create({ name, type, globalArguments: {} })
+                .toData(),
+              id,
+            }),
+          );
+        const create = [save("first-name")];
+        const sent = { expectedSeq: 0, txnId: crypto.randomUUID() };
+        const landed = await forward(server, own, create, undefined, sent);
+        assertEquals(landed.status, 200, JSON.stringify(landed.json));
+        const renamed = await forward(server, own, [
+          save("later-name"),
+          {
+            kind: "tombstone",
+            intent: { kind: "auto-definition.delete", autoDefinition: { id } },
+            key: key("first-name"),
+          },
+        ]);
+        assertEquals(renamed.status, 200, JSON.stringify(renamed.json));
+        const taken = await forward(server, behaviorPartition("first-name"), [
+          authoredSave(server, "first-name"),
+        ]);
+        assertEquals(taken.status, 200, JSON.stringify(taken.json));
+
+        const again = await forward(server, own, create, undefined, sent);
+        assertEquals(again.status, 200, JSON.stringify(again.json));
+        assertEquals(again.json.duplicate, true);
+        await server.v3.catchUp();
+        const { definitionRepo } = server.ctx.repoContext;
+        const theirs = await definitionRepo.findByNameGlobal("first-name");
+        assert(theirs !== null && theirs.definition.id !== id);
+        const ours = await definitionRepo.findByNameGlobal("later-name");
+        assertEquals(ours?.definition.id as string | undefined, id);
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});
+
+Deno.test({
+  name:
     "forwarded content: in one batch the second commit to take a name is refused, in either order of tiers (swamp-club#6580)",
   sanitizeOps: false,
   sanitizeResources: false,

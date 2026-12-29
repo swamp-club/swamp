@@ -736,6 +736,68 @@ Deno.test("datastore v3: partition keys are built only by partitionOf()", async 
   );
 });
 
+/** What builds a definition's record, or appends a commit to a log. */
+const DEFINITION_RECORD = /new (?:ConfigChanges|AutoDefinitionChanges)\(/;
+const LOG_APPEND =
+  /(?:ommitStore|[sS]ink|target|upstream|batch|partition|v3)\.append(?:Forwarded)?\(/;
+
+/** Files that build definition records; each hands them to a commit unit. */
+const PINNED_DEFINITION_RECORD_BUILDERS: readonly string[] = [
+  // builds a store no one uses yet, from a datastore the rule never judged
+  "src/domain/datastore_v3/migration/migration_mapping.ts",
+  // asks serve whether a delete is allowed; commits nothing
+  "src/infrastructure/datastore_v3/delete_preflight.ts",
+  "src/infrastructure/datastore_v3/v3_config_adoption.ts",
+  "src/infrastructure/persistence/config_staging.ts",
+  // evaluated workflows, which hold no name
+  "src/infrastructure/persistence/yaml_evaluated_workflow_repository.ts",
+];
+
+/** Files that append commits. */
+const PINNED_LOG_APPENDERS: readonly string[] = [
+  // checks each name under its lock
+  "src/infrastructure/datastore_v3/commit_log_unit_of_work.ts",
+  // checks each name again before a prepared commit lands
+  "src/infrastructure/datastore_v3/commit_outbox_recovery.ts",
+  // lands what serve's API checked, and checks again under the lock
+  "src/infrastructure/datastore_v3/forwarded_commit.ts",
+  // the sinks the unit above appends through
+  "src/infrastructure/datastore_v3/outbox_commit_sink.ts",
+  "src/infrastructure/datastore_v3/serve_commit_sink.ts",
+  // a client's copy of commits serve already landed
+  "src/infrastructure/datastore_v3/serve_catch_up.ts",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts",
+  "src/infrastructure/datastore_v3/v3_datastore.ts",
+];
+
+for (
+  const [what, pattern, pinned] of [
+    [
+      "build definition records",
+      DEFINITION_RECORD,
+      PINNED_DEFINITION_RECORD_BUILDERS,
+    ],
+    ["append commits", LOG_APPEND, PINNED_LOG_APPENDERS],
+  ] as const
+) {
+  Deno.test(`datastore v3: the files that ${what} are reviewed for the one-name rule`, async () => {
+    const found: string[] = [];
+    for await (const filePath of productionSourceFiles(SRC_DIR)) {
+      const rel = repoRelative(filePath);
+      if (rel.endsWith("_test_helpers.ts")) continue;
+      if (pattern.test(await Deno.readTextFile(filePath))) found.push(rel);
+    }
+    assertPinnedSet(
+      found.sort(),
+      pinned,
+      `Files that ${what}`,
+      "A definition's name has one holder (swamp-club#6580). A definition is\n" +
+        "saved through the commit unit, or through serve's forwarded check, which\n" +
+        "both ask definitionNames.taken(). Pin a new file only once it does too.",
+    );
+  });
+}
+
 const FS_STORAGE = "src/infrastructure/persistence/fs_datastore_storage.ts";
 
 /** Production imports of the filesystem storage. */

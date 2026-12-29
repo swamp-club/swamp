@@ -23,6 +23,7 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
+import { ModelChanges } from "../../domain/datastore_v3/repository_changes.ts";
 import { Commit } from "../../domain/datastore_v3/commit.ts";
 import { createIntent } from "../../domain/datastore_v3/intent.ts";
 import { putOp } from "../../domain/datastore_v3/op.ts";
@@ -45,6 +46,7 @@ import {
   fixtureCommit,
   FixtureHistory,
   metadata,
+  MODEL_TYPE,
   modelPartition,
   saveOps,
   toOps,
@@ -1545,6 +1547,74 @@ function behaviorId(): string {
   if (identity.kind !== "model") throw new Error("not a model partition");
   return identity.id;
 }
+
+Deno.test("flushOfflineEntries: of two behaviors one run created, the refused one's data and the run record are kept, and the other's data lands (swamp-club#6580)", async () => {
+  const theirs = crypto.randomUUID();
+  const mine = behaviorId();
+  const unitId = "both";
+  const changes = new ModelChanges(MODEL_TYPE, theirs);
+  const theirData = {
+    ...await offlineEntry(2, "data-theirs", 1),
+    unitId,
+    commit: Commit.create({
+      seq: 1,
+      partition: changes.partition,
+      namespace: "",
+      txnId: "data-theirs",
+      writer: WRITER,
+      at: "2026-10-30T10:00:00.000Z",
+      ops: await toOps([
+        changes.writeEvaluatedDefinition(
+          RecordKey.create(
+            `definitions-evaluated/${MODEL_TYPE.normalized}/${theirs}.yaml`,
+          ),
+          new TextEncoder().encode(`id: ${theirs}\n`),
+        ),
+      ]),
+    }),
+  };
+  const run = {
+    ...await offlineEntry(5, "run", 1),
+    unitId,
+    commit: Commit.create({
+      seq: 1,
+      partition: runPartition(),
+      namespace: "",
+      txnId: "run",
+      writer: WRITER,
+      at: "2026-10-30T10:00:00.000Z",
+      ops: [await runPut("succeeded")],
+    }),
+  };
+  const port = new FakePort();
+  const land = port.land.bind(port);
+  // the fake holds one partition, and a create has its own
+  port.land = (commit) => {
+    if (commit.partition.identity.kind === "model") land(commit);
+  };
+  port.answers = [
+    new ServeCommitRefusedError("bad", "content-refused", 0, "name is taken"),
+  ];
+  const report = await flush(port, [
+    { ...await createEntry(1, "create-theirs", theirs), unitId },
+    theirData,
+    { ...await createEntry(3, "create-mine", mine), unitId },
+    { ...await offlineEntry(4, "data-mine", 1), unitId },
+    run,
+  ]);
+  assertEquals(port.settled, ["create-mine", "data-mine"]);
+  assertEquals(report.landed, 2);
+  assertEquals(report.rejected, 3);
+  assertEquals(port.markCodes, [
+    "data-theirs create-refused",
+    "run create-refused",
+  ]);
+  assertEquals(port.sends.map((sent) => sent.split(" ")[0]), [
+    "create-theirs",
+    "create-mine",
+    "data-mine",
+  ]);
+});
 
 async function createEntry(sequence: number, txnId: string, id: string) {
   const entry = await offlineEntry(sequence, txnId, 1);

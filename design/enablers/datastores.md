@@ -9577,6 +9577,11 @@ behavior's partition:
 current name if that file declares the id. With both present it refuses and asks
 for a new evaluation: nothing recorded says which is newer.
 
+**Accepted limit.** A behavior is evaluated under one name by any version,
+renamed, evaluated again by an older swamp, then renamed back: `--last-evaluated`
+replays the first copy. One run on this version clears it
+(`integration/evaluated_copy_direct_test.ts` holds the case as a fixed example).
+
 ### Team mode: the CLI's serve upstream (datastore rework Phase 5)
 
 swamp-club#3985 makes a checkout write a v3 datastore through serve's

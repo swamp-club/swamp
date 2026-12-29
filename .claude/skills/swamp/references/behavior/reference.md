@@ -561,6 +561,11 @@ vault and reference it with `vault.get`. Otherwise run without the flag.
 `${{ env.X }}` stays an expression in the cache and resolves at runtime on each
 run, including replay; its value is never cached.
 
+**`--last-evaluated` after a rename, with an older swamp in the team.** If a
+behavior is evaluated under one name by any version, renamed, evaluated again by
+an older swamp, then renamed back, `--last-evaluated` replays the first
+evaluation. Run it once without the flag on a current swamp first.
+
 **Data versioning:** Running a method multiple times creates new data versions
 (v1, v2, ...), never overwrites. Each run's artifacts are preserved. Use
 `swamp data query 'modelName == "<model>" && name == "<data>" && version == <N>' --select content`
