@@ -24,7 +24,6 @@ import {
   runGeneratorWithoutVaultAccess,
   withoutVaultAccess,
 } from "../domain/vaults/run_vault_access.ts";
-import { isAbsolute, join, relative, SEPARATOR } from "@std/path";
 import {
   dispatchTraceCarrier,
   observeExecutionWork,
@@ -51,7 +50,6 @@ import {
   isSupportedRemoteProtocolVersion,
   REMOTE_PROTOCOL_VERSION,
   type RpcStreamEvent,
-  type WithheldAsset,
 } from "../domain/remote/protocol.ts";
 import { ChannelClosedError, RpcError } from "../domain/remote/rpc_channel.ts";
 import {
@@ -77,7 +75,8 @@ import {
   bagReferenceSet,
   type DispatchRegistry,
 } from "./dispatch_registry.ts";
-import { type BundleRegistry, hashAssetBytes } from "./bundle_registry.ts";
+import { publishBundle, sha256Hex } from "./bundle_publisher.ts";
+import type { BundleRegistry } from "./bundle_registry.ts";
 import { shippableExtensionMembers } from "../domain/extensions/model_kind_adapter.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import type { RemoteLockHolder } from "../domain/datastore/lock_holder_marker.ts";
@@ -124,59 +123,6 @@ const WAIT_FOREVER_POLL_CAP_MS = 60 * 1000;
  */
 export const MAX_UNRECORDED_REFUSALS = 5;
 export const UNRECORDED_GIVE_UP_MS = 60 * 1000;
-
-async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(text),
-  );
-  return Array.from(
-    new Uint8Array(digest),
-    (b) => b.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
-type AssetRefusal = WithheldAsset["reason"];
-
-/**
- * the containment check runs on real paths, so a declared file reached through
- * a symlinked directory is refused like a symlinked file
- */
-async function readShippableAsset(
-  filesRoot: string,
-  realRoot: string | undefined,
-  relPath: string,
-): Promise<Uint8Array | AssetRefusal> {
-  const path = join(filesRoot, relPath);
-  let info: Deno.FileInfo;
-  try {
-    info = await Deno.lstat(path);
-  } catch {
-    return "missing";
-  }
-  if (info.isSymlink) return "a symlink";
-  if (!info.isFile) return "not a regular file";
-  let real: string;
-  try {
-    real = await Deno.realPath(path);
-  } catch {
-    return "missing";
-  }
-  if (realRoot === undefined || !isWithin(realRoot, real)) {
-    return "outside the extension directory";
-  }
-  try {
-    return await Deno.readFile(real);
-  } catch {
-    return "missing";
-  }
-}
-
-function isWithin(root: string, path: string): boolean {
-  const rel = relative(root, path);
-  return rel.length > 0 && !isAbsolute(rel) && rel !== ".." &&
-    !rel.startsWith(`..${SEPARATOR}`);
-}
 
 export interface DispatchGateway {
   workers(): WorkerSnapshot[];
@@ -1402,78 +1348,18 @@ export class DispatchService {
     }
   }
 
-  /**
-   * the declared list and assets are read at each dispatch so a change ships
-   * under a new fingerprint; recorded hashes let the data plane refuse bytes
-   * changed since
-   */
   async #ensureBundle(modelDef: ModelDefinition): Promise<string> {
     if (!modelDef.bundleSourceFactory) {
       // built-in model: the worker's own binary carries it; enrollment already
       // guaranteed version lockstep
       return `${BUILTIN_BUNDLE_PREFIX}${modelDef.type.normalized}`;
     }
-    const js = await modelDef.bundleSourceFactory();
-    const filesRoot = modelDef.extensionFilesRoot;
-    const declared = await modelDef.readExtensionDeclaredAssets?.();
-    const additionalFiles = declared?.additionalFiles;
-    const binaries = declared?.binaries;
-    if (
-      !filesRoot || (!additionalFiles?.length && !binaries?.length)
-    ) {
-      const fingerprint = await sha256Hex(js);
-      this.#options.bundles.register(fingerprint, {
-        js,
-        filesRoot,
-        additionalFiles,
-        binaries,
-      });
-      return fingerprint;
-    }
-    const binarySet = new Set(binaries);
-    const realRoot = await Deno.realPath(filesRoot).catch(() => undefined);
-    const assetHashes = new Map<string, string>();
-    const refused: WithheldAsset[] = [];
-    // additionalFiles keep the relPath:hash part so a bundle without binaries
-    // keeps its fingerprint; bin: makes moving a file between fields a new one
-    const parts: string[] = [js];
-    const declaredPaths = new Set([...additionalFiles ?? [], ...binarySet]);
-    for (const relPath of [...declaredPaths].sort()) {
-      const isBinary = binarySet.has(relPath);
-      const part = isBinary ? `bin:${relPath}` : relPath;
-      const asset = await readShippableAsset(filesRoot, realRoot, relPath);
-      if (typeof asset === "string") {
-        parts.push(`${part}:missing`);
-        refused.push({
-          relPath,
-          field: isBinary ? "binaries" : "additionalFiles",
-          reason: asset,
-        });
-        continue;
-      }
-      const hash = await hashAssetBytes(asset);
-      assetHashes.set(relPath, hash);
-      parts.push(`${part}:${hash}`);
-    }
-    const fingerprint = await sha256Hex(parts.join("\0"));
-    if (this.#options.bundles.get(fingerprint) === null) {
-      for (const { relPath, field, reason } of refused) {
-        logger.warn(
-          "Asset {relPath} declared in {field} of {type} is {reason}; " +
-            "it is not shipped to workers",
-          { relPath, field, reason, type: modelDef.type.normalized },
-        );
-      }
-    }
-    this.#options.bundles.register(fingerprint, {
-      js,
-      filesRoot,
-      additionalFiles,
-      binaries,
-      assetHashes,
-      withheld: refused,
+    return await publishBundle(this.#options.bundles, {
+      type: modelDef.type.normalized,
+      bundleSource: modelDef.bundleSourceFactory,
+      filesRoot: modelDef.extensionFilesRoot,
+      readDeclaredAssets: modelDef.readExtensionDeclaredAssets,
     });
-    return fingerprint;
   }
 
   /**
