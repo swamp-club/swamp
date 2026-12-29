@@ -260,6 +260,36 @@ Deno.test("workerList: yields completed with mapped workers sorted by name", asy
   assertEquals(completed.data.workers[1].arch, "x86_64");
 });
 
+Deno.test("workerList: always lists a worker's event sources, sorted, and none once it is disconnected", async () => {
+  const deps = makeDeps([
+    makeRecord("a", "state-main", workerAttributes("a")),
+    makeRecord(
+      "b",
+      "state-main",
+      workerAttributes("b", { eventSources: ["orders", "alerts"] }),
+    ),
+    makeRecord(
+      "c",
+      "state-main",
+      workerAttributes("c", {
+        status: "disconnected",
+        eventSources: ["orders"],
+      }),
+    ),
+  ]);
+  const events = await collect<WorkerListEvent>(
+    workerList(createLibSwampContext(), deps, { includeDisconnected: true }),
+  );
+  const completed = events[1] as Extract<
+    WorkerListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(
+    completed.data.workers.map((worker) => worker.eventSources),
+    [[], ["alerts", "orders"], []],
+  );
+});
+
 Deno.test("workerList: skips malformed worker records", async () => {
   const deps = makeDeps([
     makeRecord("ok", "state-main", workerAttributes("ok")),

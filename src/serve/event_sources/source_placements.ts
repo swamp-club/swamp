@@ -39,6 +39,9 @@ export interface SourcePlacementsDeps {
   readonly gateway: {
     sourceCandidates(): readonly SourceWorker[];
     sourceChannel(worker: string): RpcChannel;
+    sourceStarted(
+      run: { worker: string; instanceUuid: string; source: string },
+    ): () => void;
   };
   readonly runs: SourceRuns;
   readonly bundles: BundleRegistry;
@@ -136,6 +139,12 @@ export class SourcePlacements {
         runs: this.#deps.runs,
         bundles: this.#deps.bundles,
         unconfirmed: () => this.#hold(name, assignment),
+        started: () =>
+          this.#deps.gateway.sourceStarted({
+            worker: chosen.name,
+            instanceUuid: chosen.instanceUuid,
+            source: name,
+          }),
       },
       release: () => {
         if (this.#assigned.get(name) === assignment) {

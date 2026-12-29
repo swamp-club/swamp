@@ -209,6 +209,7 @@ function placed(bundles = new BundleRegistry()) {
     runs,
     bundles,
     unconfirmed: () => {},
+    started: () => () => {},
   };
   return { opened, bundles, deps: { placement } };
 }

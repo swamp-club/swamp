@@ -50,7 +50,7 @@ export const workerListCommand = withRemoteOptions(
   new Command()
     .name("list")
     .description(
-      "List workers in the pool: status, labels, platform, and last seen",
+      "List workers in the pool: status, event sources, labels, platform, and last seen",
     )
     .example("List connected workers", "swamp worker list")
     .example("Include disconnected workers", "swamp worker list --all")

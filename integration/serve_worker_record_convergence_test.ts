@@ -282,6 +282,58 @@ Deno.test("serve worker record: a peer's colliding stale versions are pulled ove
   }
 });
 
+Deno.test("serve worker record: event sources a pull brings back older are reasserted, and an ended one does not come back", async () => {
+  const remote = createInMemoryRemote();
+  const { typeName, dispose } = registerTestDatastoreType(remote);
+  try {
+    await withTempDir(async (dir) => {
+      await initRepo(join(dir, "serve"), typeName);
+      await initRepo(join(dir, "peer"), typeName);
+      const serve = await openClone(join(dir, "serve"));
+      const peer = await openClone(join(dir, "peer"));
+      try {
+        const instance = crypto.randomUUID();
+        const live = enrollment(instance);
+        const listedSources = async (clone: Clone) =>
+          (await listed(clone)).map((worker) => worker.eventSources);
+        const record = (eventSources: string[]) =>
+          serve.ledger.recordStatus(
+            WORKER,
+            { status: "idle", eventSources },
+            live,
+          );
+        const reassert = (eventSources: string[]) =>
+          serve.ledger.reassert(WORKER, { status: "idle", eventSources }, live);
+        await enroll(serve, instance);
+        await push(serve);
+
+        for (
+          const [before, now] of [[[], ["orders"]], [["orders"], []]]
+        ) {
+          await pull(peer);
+          await record(now);
+          // numbered from the peer's stale copy, so it collides with that write
+          await peer.ledger.recordStatus(WORKER, { status: "idle" }, live);
+          await push(peer);
+          await pull(serve);
+          assertEquals(await listedSources(serve), [before]);
+          assertEquals(await reassert(now), "rewrite");
+          assertEquals(await listedSources(serve), [now]);
+          assertEquals(await reassert(now), "keep");
+          await push(serve);
+          await pull(peer);
+          assertEquals(await listedSources(peer), [now]);
+        }
+      } finally {
+        serve.repoContext.catalogStore.close();
+        peer.repoContext.catalogStore.close();
+      }
+    });
+  } finally {
+    dispose();
+  }
+});
+
 async function listed(clone: Clone) {
   for await (
     const event of workerList(

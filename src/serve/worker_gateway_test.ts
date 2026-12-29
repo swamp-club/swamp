@@ -5934,3 +5934,129 @@ Deno.test("WorkerGateway: sourceChannel gives the connection of a worker that de
   able.dropSocket();
   await h.gateway.settled();
 });
+
+async function sourceHarness(overrides?: Partial<WorkerGatewayOptions>) {
+  const pushes = { count: 0 };
+  const h = createHarness({
+    sourceRuns: { registerHandlers: () => {} },
+    pushWorkerRecords: () => {
+      pushes.count++;
+      return Promise.resolve();
+    },
+    ...overrides,
+  });
+  const connect = async (instanceUuid = "uuid-1") => {
+    const socket = connectWorkerSocket(h.gateway);
+    await enroll(socket.workerChannel, {
+      ...enrollParams,
+      instanceUuid,
+      capabilities: [WorkerCapability.eventSource],
+    });
+    await h.gateway.settled();
+    return socket;
+  };
+  const start = (source: string, instanceUuid = "uuid-1") =>
+    h.gateway.sourceStarted({ worker: "ci-runner-3", instanceUuid, source });
+  /** the status writes since the last call */
+  const written = async () => {
+    await h.gateway.settled();
+    return h.transitions.splice(0)
+      .filter((t) => t.methodName === "set_status")
+      .map(({ inputs }) => [inputs.status, inputs.eventSources]);
+  };
+  const socket = await connect();
+  await written();
+  pushes.count = 0;
+  return { h, pushes, connect, start, written, socket };
+}
+
+Deno.test("WorkerGateway: records and publishes a worker's event sources as each starts and ends", async () => {
+  const { pushes, start, written } = await sourceHarness();
+  const endOrders = start("orders");
+  assertEquals(await written(), [["idle", ["orders"]]]);
+  assertEquals(pushes.count, 1);
+  const endAlerts = start("alerts");
+  assertEquals(await written(), [["idle", ["alerts", "orders"]]]);
+  endOrders();
+  endOrders();
+  assertEquals(await written(), [["idle", ["alerts"]]]);
+  endAlerts();
+  assertEquals(await written(), [["idle", []]]);
+  assertEquals(pushes.count, 4);
+});
+
+Deno.test("WorkerGateway: a dispatch beside an event source keeps the source in every status it records", async () => {
+  const { h, start, written, socket } = await sourceHarness();
+  start("orders");
+  await written();
+  const answer = Promise.withResolvers<void>();
+  socket.workerChannel.register(WorkerMethod.dispatch, async () => {
+    await answer.promise;
+    return { status: "success", outputs: [], logs: [], durationMs: 1 };
+  });
+  const dispatched = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  assertEquals(await written(), [["busy", ["orders"]]]);
+  const endAlerts = start("alerts");
+  assertEquals(await written(), [["busy", ["alerts", "orders"]]]);
+  endAlerts();
+  answer.resolve();
+  await dispatched;
+  const statuses = await written();
+  assertEquals(statuses.at(-1), ["idle", ["orders"]]);
+});
+
+Deno.test("WorkerGateway: a source that ends as its worker leaves writes nothing over the departure", async () => {
+  const { start, written, connect, socket } = await sourceHarness({
+    graceWindowMs: 60_000,
+  });
+  const end = start("orders");
+  await written();
+  socket.dropSocket();
+  end();
+  assertEquals(await written(), [["disconnected", undefined]]);
+  const back = await connect();
+  assertEquals(await written(), [["idle", []]]);
+
+  const endLate = start("orders");
+  await written();
+  back.dropSocket();
+  const next = await connect("uuid-2");
+  await written();
+  endLate();
+  start("orders", "uuid-1")();
+  assertEquals(await written(), []);
+  next.dropSocket();
+  await written();
+});
+
+Deno.test("WorkerGateway: a draining worker's sources leave its record as each ends", async () => {
+  const { start, written, socket } = await sourceHarness();
+  const end = start("orders");
+  await written();
+  await socket.workerChannel.call(RemoteMethod.drain, {});
+  assertEquals(await written(), [["draining", ["orders"]]]);
+  end();
+  assertEquals(await written(), [["draining", []]]);
+  socket.dropSocket();
+  await written();
+});
+
+Deno.test("WorkerGateway: a failed write of the event sources is logged, and the next status write carries them", async () => {
+  const { h, start, written, socket } = await sourceHarness();
+  h.failOn.add("set_status");
+  const logs = await capturingGatewayLogs(async () => {
+    start("orders");
+    await h.gateway.settled();
+  });
+  assertEquals(
+    logs.filter((l) => l.level === "warning").map((l) =>
+      l.message.includes("Failed to record the event sources")
+    ),
+    [true],
+  );
+  h.failOn.clear();
+  await socket.workerChannel.call(RemoteMethod.drain, {});
+  assertEquals(await written(), [["draining", ["orders"]]]);
+  socket.dropSocket();
+  await written();
+});

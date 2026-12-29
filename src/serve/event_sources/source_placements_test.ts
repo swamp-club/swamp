@@ -51,12 +51,17 @@ function worker(name: string, overrides: Partial<SourceWorker> = {}) {
 }
 
 function fixture(...pool: SourceWorker[]) {
-  const state = { pool, time: 0 };
+  const state = { pool, time: 0, started: [] as string[] };
   const placements = new SourcePlacements({
     gateway: {
       sourceCandidates: () => state.pool,
       sourceChannel: (name) =>
         state.pool.find((worker) => worker.name === name)!.channel!,
+      sourceStarted: ({ worker, instanceUuid, source }) => {
+        const run = `${source} on ${worker} ${instanceUuid}`;
+        state.started.push(run);
+        return () => state.started.splice(state.started.indexOf(run), 1);
+      },
     },
     runs: new SourceRuns(),
     bundles: new BundleRegistry(),
@@ -219,4 +224,14 @@ Deno.test("SourcePlacements: a worker removed for its token holds no source, whe
     }
     assertEquals(onWorker(placements.take(entry)).placement.worker, "b");
   }
+});
+
+Deno.test("SourcePlacements: a run is shown on the worker process it was given to, until it ends", () => {
+  const { state, placements } = fixture(worker("w-1"));
+  const place = onWorker(placements.take({ name: "orders", ...AT_SITE }));
+  assertEquals(state.started, []);
+  const ended = place.placement.started();
+  assertEquals(state.started, ["orders on w-1 uuid-w-1"]);
+  ended();
+  assertEquals(state.started, []);
 });

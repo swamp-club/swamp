@@ -110,6 +110,7 @@ Deno.test("SourcePlacements: whatever happens to the workers, a source is never 
           gateway: {
             sourceCandidates: () => [...pool.values()].map((w) => w.shown()),
             sourceChannel: (name) => pool.get(name)!.shown().channel!,
+            sourceStarted: () => () => {},
           },
           runs: new SourceRuns(),
           bundles: new BundleRegistry(),

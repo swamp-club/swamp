@@ -396,19 +396,32 @@ export function renderWorkerList(
     }
     return;
   }
+  // an older serve sends no event sources
+  const sourcesShown = data.workers.some((worker) =>
+    (worker.eventSources ?? []).length > 0
+  );
   const rows = data.workers.map((worker) => {
     const load = `${worker.activeDispatchIds.length}/${worker.capacity}`;
     return [
       worker.name,
       worker.status,
       load,
+      ...(sourcesShown ? [worker.eventSources?.join(",") || "-"] : []),
       formatLabels(worker.labels),
       `${worker.platform}/${worker.arch}`,
       worker.lastSeenAt,
     ];
   });
   const lines = tableLines(
-    ["NAME", "STATUS", "SLOTS", "LABELS", "PLATFORM/ARCH", "LAST SEEN"],
+    [
+      "NAME",
+      "STATUS",
+      "SLOTS",
+      ...(sourcesShown ? ["EVENT SOURCES"] : []),
+      "LABELS",
+      "PLATFORM/ARCH",
+      "LAST SEEN",
+    ],
     rows,
     (column, value) => (column === 1 ? colorWorkerStatus(value) : value),
   );

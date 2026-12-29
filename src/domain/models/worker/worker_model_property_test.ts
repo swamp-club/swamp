@@ -35,6 +35,7 @@ const arbStatus = fc.constantFrom<WorkerStatus>(
 );
 
 const arbIds = fc.array(fc.uuid(), { maxLength: 4 });
+const arbSources = fc.uniqueArray(fc.constantFrom("a", "b", "c"));
 
 const arbState: fc.Arbitrary<WorkerState> = fc.record({
   name: fc.constant("w1"),
@@ -52,6 +53,7 @@ const arbState: fc.Arbitrary<WorkerState> = fc.record({
   activeDispatchIds: arbIds,
   disconnectedAt: fc.constant("2026-11-01T12:00:00.000Z"),
   verifyFailureReason: fc.string(),
+  eventSources: arbSources,
 }, {
   requiredKeys: [
     "name",
@@ -74,6 +76,7 @@ const arbArgs: fc.Arbitrary<SetStatusArgs> = fc.record({
   status: arbStatus,
   activeDispatchIds: fc.option(arbIds, { nil: undefined }),
   verifyFailureReason: fc.option(fc.string(), { nil: undefined }),
+  eventSources: fc.option(arbSources, { nil: undefined }),
 }, { requiredKeys: ["status"] });
 
 const NOW = new Date("2026-11-02T10:00:00.000Z");
@@ -135,6 +138,19 @@ Deno.test("nextWorkerState: only unverified carries a failure reason, and only d
           ? NOW.toISOString()
           : current.disconnectedAt,
       );
+    }),
+  );
+});
+
+Deno.test("nextWorkerState: a disconnected worker names no event sources; any other has the given ones, else the current ones", () => {
+  fc.assert(
+    fc.property(arbState, arbArgs, (current, args) => {
+      const next = nextWorkerState(current, args, NOW);
+      const expected = args.status === "disconnected"
+        ? []
+        : args.eventSources ?? current.eventSources ?? [];
+      assertEquals(next.eventSources ?? [], expected);
+      assert(next.eventSources?.length !== 0);
     }),
   );
 });

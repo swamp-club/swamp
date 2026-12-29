@@ -230,6 +230,7 @@ Deno.test("nextWorkerState: busy keeps the given dispatch ids and stamps lastSee
     status: "busy",
     lastSeenAt: now.toISOString(),
     activeDispatchIds: ["d-1", "d-2"],
+    eventSources: undefined,
     verifyFailureReason: undefined,
   });
 });
@@ -567,4 +568,66 @@ Deno.test("statusWriteBase and reassertDecision: a record a dead serve left is t
   const parsed = WorkerStateSchema.parse(left);
   assertEquals(reassertDecision(parsed, live, false), "rewrite");
   assertEquals(reassertDecision(parsed, live, true), "live_elsewhere");
+});
+
+Deno.test("nextWorkerState: event sources stay through dispatches and end with the connection", () => {
+  const idle = enrolledWorkerState(enrollArgs, at);
+  assertEquals("eventSources" in idle, false);
+  const running = nextWorkerState(
+    idle,
+    { status: "idle", eventSources: ["orders"] },
+    at,
+  );
+  assertEquals(running.eventSources, ["orders"]);
+  const busy = nextWorkerState(running, { status: "busy" }, at);
+  const settled = nextWorkerState(busy, { status: "idle" }, at);
+  assertEquals(settled.eventSources, ["orders"]);
+  for (
+    const ended of [
+      { status: "idle", eventSources: [] },
+      { status: "disconnected" },
+      { status: "disconnected", eventSources: ["orders"] },
+    ] as const
+  ) {
+    const args = SetStatusArgsSchema.parse(ended);
+    assertEquals(nextWorkerState(settled, args, at).eventSources, undefined);
+  }
+});
+
+Deno.test("WorkerStateSchema: a record written before event sources reads as none, and a swamp without the field reads one that has it", () => {
+  const before = storedState("uuid-live", "idle");
+  assertEquals(WorkerStateSchema.parse(before).eventSources, undefined);
+  const older = WorkerStateSchema.omit({ eventSources: true });
+  assertEquals(
+    older.parse({ ...before, eventSources: ["orders"] }),
+    older.parse(before),
+  );
+});
+
+Deno.test("reassertDecision: rewrites this serve's own record when it names other event sources than run", () => {
+  const thisServe = { instanceId: "serve-a", pid: 10 };
+  const otherServe = { instanceId: "serve-b", pid: 20 };
+  const live = { ...liveEnrollment, owner: thisServe };
+  const decide = (
+    recorded: string[] | undefined,
+    running: string[] | undefined,
+    owner = thisServe,
+  ) =>
+    reassertDecision(
+      WorkerStateSchema.parse({
+        ...storedState("uuid-live", "idle"),
+        owner,
+        eventSources: recorded,
+      }),
+      live,
+      true,
+      running,
+    );
+  assertEquals(decide(undefined, []), "keep");
+  assertEquals(decide(["a", "b"], ["b", "a"]), "keep");
+  assertEquals(decide(["a"], undefined), "keep");
+  assertEquals(decide(undefined, ["a"]), "rewrite");
+  assertEquals(decide(["a"], []), "rewrite");
+  assertEquals(decide(["a"], ["b"]), "rewrite");
+  assertEquals(decide(["a"], [], otherServe), "keep");
 });

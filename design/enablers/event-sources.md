@@ -255,7 +255,8 @@ stopped, or has no worker (`unplaced`), makes health `degraded`; `/ready` does
 not change. A reload reports an unplaced source as a warning and does not count it
 as in force. Starts, stops and refusals are audited
 ([serve audit](serve-audit.md)), and with `--json` a stop is a line with status
-`event_source_stopped`.
+`event_source_stopped`. `swamp worker list` names the sources each worker runs
+([remote execution](remote-execution.md#event-sources-on-a-worker)).
 
 Swamp's own words never hold an event's body or attributes, or the config. An
 event's `id` is shown, escaped and cut short. An error that the extension raised

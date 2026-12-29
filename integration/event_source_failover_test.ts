@@ -35,6 +35,7 @@ import { onThisHost, runChildAndKill, src } from "./killed_writer_host.ts";
 import {
   acknowledgedAll,
   heldRecords,
+  listsSources,
   type PlacedSource,
   SLOW,
   withPlacedSource,
@@ -56,6 +57,8 @@ import {
 await initializeLogging({});
 
 const BY_LABEL = { labels: { tier: "it" } };
+
+const NAME = "orders";
 
 const stops = ({ serve }: PlacedSource) =>
   serve.audit.filter((event) => event.action === "workflow.event_source.stop")
@@ -129,7 +132,9 @@ Deno.test("event source failover: while a lost worker may still run it, a source
     await rig.worker.stop();
     await waitFor(() => status().state === "unplaced", "it waits", SLOW);
     assertStringIncludes(status().waitingFor!, "worker 'it-worker'");
+    await listsSources(rig, { "it-worker": [], "w-2": [] });
     await running("w-2");
+    await listsSources(rig, { "it-worker": [], "w-2": [NAME] });
   }, { holdMs: 3_000 });
 });
 
@@ -138,8 +143,10 @@ Deno.test("event source failover: a draining worker ends its source, which start
     const { rig, runs, running } = placed;
     await running("it-worker");
     await rig.startWorker("w-2");
+    await listsSources(rig, { "it-worker": [NAME], "w-2": [] });
     rig.worker.drain();
     await running("w-2");
+    await listsSources(rig, { "it-worker": [], "w-2": [NAME] });
     await rig.worker.done;
     assertEquals(stops(placed), ["worker_gone worker=it-worker"]);
     rig.upstream.queue.publish({ total: 1 }, { orderId: "o-1" });
@@ -156,6 +163,7 @@ Deno.test("event source failover: a killed child process with an emit pending lo
       remoteStepRequest(),
     );
     assertEquals(result.workerName, "it-worker");
+    await listsSources(rig, { "it-worker": [] });
   }, { worker: { runnerCommand: TEST_RUNNER_COMMAND } });
 });
 
@@ -164,6 +172,7 @@ for (const cause of ["revoked", "expired"] as const) {
     await withPendingEmit(async ({ rig }) => {
       await rig.startWorker("w-2");
       await rig.orchestrator.gateway.revokeToken("it-worker", cause);
+      await listsSources(rig, { "it-worker": [], "w-2": [] });
     });
   });
 }

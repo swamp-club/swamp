@@ -2532,6 +2532,8 @@ export interface WorkerListItem {
   lastSeenAt: string;
   capacity: number;
   activeDispatchIds: string[];
+  /** The event sources it runs; a serve that predates the field leaves it out. */
+  eventSources?: string[];
   disconnectedAt?: string;
 }
 

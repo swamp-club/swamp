@@ -932,10 +932,11 @@ in a private in-memory registry. **Built-in behaviors** store them as **swamp
 data**, through the same datastore and catalog as any method's output:
 
 - a **worker** behavior: one artifact per enrolled worker, with name,
-  `instanceUuid`, labels, platform/arch, resource limits, connection status and
-  current load. Definitions are named `worker-<name>` because tokens and
-  workers share one definition-name namespace; the pool-addressable `name`
-  inside the data has no prefix.
+  `instanceUuid`, labels, platform/arch, resource limits, connection status,
+  current load and the names of the [event sources](#event-sources-on-a-worker)
+  it runs. Definitions are named `worker-<name>` because tokens and workers
+  share one definition-name namespace; the pool-addressable `name` inside the
+  data has no prefix.
 - an **enrollment-token** behavior: the token lifecycle above.
 - a **step-lease** behavior: which step is in flight on which worker.
 - a **pending-dispatch** behavior (`swamp/pending-dispatch`): queued steps
@@ -1014,6 +1015,7 @@ at most every five minutes (`QUIET_REASSERT_INTERVAL_MS`, since a step-start
 pull may already have brought the change), the gateway rewrites the record of
 each connected worker whose record says it is gone (missing, `disconnected`,
 another instance `draining`, or its own instance owned by a dead serve it left),
+or whose own record names other event sources than it runs,
 numbered above what the pull brought, and
 publishes it through the sync gate (`reassertConnected`). A record naming
 another instance that is still idle, busy or unverified, owned by another serve,
@@ -1671,9 +1673,25 @@ took it. `worker.source.settled` names a source and is answered once no process
 of it runs in that worker process, which is how serve learns that a run it lost
 has ended.
 
-A source is not a dispatch. It takes no slot, is not a record in the datastore,
-cannot be resumed, and does not count towards `maxDispatches`. While one runs,
-the idle timeout does not start.
+A source is not a dispatch. It takes no slot, has no record of its own in the
+datastore, cannot be resumed, and does not count towards `maxDispatches`. While
+one runs, the idle timeout does not start.
+
+**The worker's record names its sources** in `eventSources`, so
+`swamp worker list` shows them with or without a serve: always in `--json`, and
+as a column when a listed worker runs one. The gateway holds the live list. It
+writes the record when a run is given to the worker and when that run is over,
+in order with the worker's other status writes, and publishes it at once. A
+source never waits for that write or fails with it: a failure is logged, and
+every later status write carries the whole list, as does a reassert. A
+disconnect clears the list, and so does the boot sweep for a serve that was
+killed. For up to 60 s after a cut connection the worker may still be stopping a
+source that its record no longer names; health then says what the source waits
+for. A record without the field, as an older swamp writes, reads as none, and an
+older swamp ignores the field. A serve that predates it sends no list, and the
+CLI's `--json` then has none. Whoever may read the worker inventory
+(`access:worker`) or the record's data sees the names, and nothing of a source's
+config.
 
 **The child process.** `RunningSources` (`src/worker/running_sources.ts`) starts
 one `swamp worker exec-dispatch --event-source` per run, over the same stdio

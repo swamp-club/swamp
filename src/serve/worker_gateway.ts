@@ -279,6 +279,7 @@ interface WorkerEntry {
   status: "idle" | "busy" | "unverified" | "draining";
   capacity: number;
   activeDispatchIds: string[];
+  eventSources: Set<string>;
   verifyFailureReason?: string;
   verifying?: boolean;
   verifyAgain?: boolean;
@@ -609,6 +610,14 @@ export class WorkerGateway {
     const owner = options.owner;
     const stamp = (args: SetStatusArgs) =>
       owner === undefined ? args : { ...args, owner };
+    // on every live write, so a rebuilt record keeps them and the next write mends a failed one
+    const withSources = (workerName: string, args: SetStatusArgs) => {
+      const entry = this.#workers.get(workerName);
+      return entry === undefined || args.status === "disconnected" ||
+          !this.#runsEventSources(entry)
+        ? args
+        : { ...args, eventSources: [...entry.eventSources].sort() };
+    };
     const reassert = workerStatus.reassert?.bind(workerStatus);
     // a removed worker's disconnect passes the enrollment it captured before removal
     this.#workerStatus = {
@@ -619,7 +628,7 @@ export class WorkerGateway {
         if (this.#departuresRecorded && args.status !== "disconnected") return;
         await workerStatus.recordStatus(
           workerName,
-          stamp(args),
+          stamp(withSources(workerName, args)),
           live ?? this.#liveEnrollment(workerName),
         );
         // a departure left unpublished is lost to the next pull that replaces its marker
@@ -631,7 +640,7 @@ export class WorkerGateway {
         reassert: (workerName, args, live) =>
           this.#departuresRecorded
             ? Promise.resolve("keep" as const)
-            : reassert(workerName, stamp(args), live),
+            : reassert(workerName, stamp(withSources(workerName, args)), live),
       }),
     };
     this.#findTokenDefinitionId = options.findTokenDefinitionId ??
@@ -803,8 +812,9 @@ export class WorkerGateway {
 
   /**
    * a pull can bring a peer's older record of a worker this serve holds; each
-   * connected worker whose record says it is gone is written again from its
-   * connection, numbered above what the pull brought
+   * connected worker whose record says it is gone, or names other event
+   * sources, is written again from its connection, numbered above what the pull
+   * brought
    */
   async reassertConnected(): Promise<number> {
     const reassert = this.#workerStatus.reassert;
@@ -823,13 +833,11 @@ export class WorkerGateway {
           ) return;
           // read in the worker's turn, so a re-stamped mint is the one recorded
           const live = this.#enrollmentOf(current);
-          const decision = await reassert(name, {
-            status: current.status,
-            activeDispatchIds: [...current.activeDispatchIds],
-            ...(current.status === "unverified"
-              ? { verifyFailureReason: current.verifyFailureReason }
-              : {}),
-          }, live);
+          const decision = await reassert(
+            name,
+            this.#liveStatus(current),
+            live,
+          );
           if (decision === "rewrite") {
             rewritten++;
             logger.info(
@@ -861,6 +869,16 @@ export class WorkerGateway {
       await this.#pushWorkerRecords();
     }
     return rewritten;
+  }
+
+  #liveStatus(entry: WorkerEntry): SetStatusArgs {
+    return {
+      status: entry.status,
+      activeDispatchIds: [...entry.activeDispatchIds],
+      ...(entry.status === "unverified"
+        ? { verifyFailureReason: entry.verifyFailureReason }
+        : {}),
+    };
   }
 
   async #pushWorkerRecords(): Promise<void> {
@@ -1467,6 +1485,48 @@ export class WorkerGateway {
       throw new WorkerNotDispatchableError(name, "no_event_sources");
     }
     return channel;
+  }
+
+  /** the source counts as running there until the returned function is called */
+  sourceStarted(
+    { worker, instanceUuid, source }: {
+      worker: string;
+      instanceUuid: string;
+      source: string;
+    },
+  ): () => void {
+    const entry = this.#workers.get(worker);
+    if (entry === undefined || entry.instanceUuid !== instanceUuid) {
+      return () => {};
+    }
+    entry.eventSources.add(source);
+    this.#recordEventSources(entry);
+    return () => {
+      if (entry.eventSources.delete(source)) this.#recordEventSources(entry);
+    };
+  }
+
+  /** not awaited: a source never waits on the record or fails with it */
+  #recordEventSources(entry: WorkerEntry): void {
+    const { name } = entry;
+    this.#recordWorkerWrite("worker_sources", name, async () => {
+      // its departure cleared the list; a write now would mark it live again
+      if (
+        this.#workers.get(name) !== entry || entry.channel === null ||
+        entry.channel.closed || this.#departuresRecorded
+      ) return;
+      await this.#workerStatus.recordStatus(name, this.#liveStatus(entry));
+      // unpublished, the next pull would bring the older list back
+      this.#publishWorkerRecords();
+    }).catch((error: unknown) => {
+      logger.warn(
+        "Failed to record the event sources of worker {worker}: {error}",
+        {
+          worker: name,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+    });
   }
 
   /**
@@ -2083,6 +2143,7 @@ export class WorkerGateway {
                 status: initialStatus,
                 capacity,
                 activeDispatchIds: [],
+                eventSources: new Set(),
                 resumableDispatchIds: new Set(),
                 wiredChannel: null,
                 holdEnded: false,
