@@ -54,6 +54,11 @@ function makeDeps(overrides: Partial<DataPruneDeps> = {}): DataPruneDeps {
   };
 }
 
+const NO_EXTENSIONS = {
+  extensionWorkflowRepo: null,
+  lockfilePath: "/nonexistent/upstream_extensions.json",
+};
+
 Deno.test("dataPrunePreview: returns empty preview when no orphaned data", async () => {
   const preview = await dataPrunePreview(createLibSwampContext(), makeDeps());
 
@@ -178,7 +183,7 @@ Deno.test(
         undefined,
         new CatalogStore(":memory:"),
       );
-      const deps = createDataPruneDeps(dir, undefined, injected);
+      const deps = createDataPruneDeps(dir, NO_EXTENSIONS, undefined, injected);
       assertEquals(typeof deps.findOrphanedData, "function");
       assertEquals(typeof deps.deleteOrphanedData, "function");
     } finally {
@@ -197,7 +202,13 @@ Deno.test(
     const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
     try {
       const injected = new YamlDefinitionRepository(dir);
-      const deps = createDataPruneDeps(dir, undefined, undefined, injected);
+      const deps = createDataPruneDeps(
+        dir,
+        NO_EXTENSIONS,
+        undefined,
+        undefined,
+        injected,
+      );
       assertEquals(typeof deps.findOrphanedData, "function");
       assertEquals(typeof deps.deleteOrphanedData, "function");
     } finally {

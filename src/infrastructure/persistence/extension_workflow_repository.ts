@@ -33,6 +33,7 @@ import {
   type WorkflowData,
 } from "../../domain/workflows/workflow.ts";
 import { isWorkflowDocument } from "../../domain/workflows/workflow_document.ts";
+import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
 import { MANIFEST_FILENAMES } from "../../domain/extensions/manifest_cross_kind_discovery.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
@@ -90,6 +91,85 @@ function workflowOfFile(
   const workflow = Workflow.fromData(data);
   keepWorkflow(path, text, workflow);
   return workflow;
+}
+
+export interface ExtensionWorkflowDir {
+  readonly dir: string;
+  /** see UnreadableConfigFile.root */
+  readonly root: string;
+  /** just listed from disk, so finding it gone means it is being replaced */
+  readonly listedNow?: boolean;
+  /** files whose damage is not reported; an id they declare still counts */
+  readonly isIgnored?: (path: string) => boolean;
+}
+
+export interface ExtensionWorkflowOwners {
+  readonly ids: ReadonlySet<string>;
+  readonly unreadable: readonly UnreadableConfigFile[];
+}
+
+export interface ExtensionWorkflowScan extends ExtensionWorkflowOwners {
+  readonly walked: ReadonlySet<string>;
+}
+
+/**
+ * every id a workflow file under dirs declares, one shadowed by name included:
+ * its reports are still its own. Whatever vanishes during the walk is reported,
+ * since the rest of its directory may not have been read.
+ */
+export async function scanExtensionWorkflowOwners(
+  dirs: readonly ExtensionWorkflowDir[],
+): Promise<ExtensionWorkflowScan> {
+  currentDiagnosticTally().add("extension_workflow_walks");
+  const ids = new Set<string>();
+  const walked = new Set<string>();
+  const unreadable: UnreadableConfigFile[] = [];
+  for (const { dir, root, listedNow, isIgnored } of dirs) {
+    if (!listedNow && !await isListed(dir)) continue;
+    try {
+      for await (const path of extensionWorkflowFiles(dir)) {
+        walked.add(path);
+        const found = await ownerIn(path);
+        if (found === undefined) continue;
+        if (typeof found === "object") ids.add(found.id);
+        else if (!isIgnored?.(path)) {
+          unreadable.push({ path, root, reason: found });
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      unreadable.push({ path: dir, root, reason: "missing" });
+    }
+  }
+  return { ids, unreadable, walked };
+}
+
+/** undefined when the file is not a workflow */
+async function ownerIn(
+  path: string,
+): Promise<{ id: string } | "empty" | "broken" | "missing" | undefined> {
+  try {
+    const workflow = workflowOfFile(path, await Deno.readTextFile(path));
+    if (workflow === "not-a-workflow") return undefined;
+    return workflow === "empty" ? workflow : { id: workflow.id };
+  } catch (error) {
+    if (isIoError(error)) throw extensionReadError(path, error);
+    if (error instanceof Deno.errors.NotFound && !await isListed(path)) {
+      return "missing";
+    }
+    return "broken";
+  }
+}
+
+/** true for a symlink without a target, which a read reports as not found */
+async function isListed(path: string): Promise<boolean> {
+  try {
+    await Deno.lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
 }
 
 /**

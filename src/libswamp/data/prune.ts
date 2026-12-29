@@ -50,6 +50,11 @@ import type { SwampError } from "../errors.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
 import { describeUnreadableFiles } from "../unreadable_definitions.ts";
+import {
+  type ExtensionWorkflowSources,
+  findExtensionWorkflowOwners,
+} from "./workflow_report_owners.ts";
+import type { ExtensionWorkflowOwners } from "../../infrastructure/persistence/extension_workflow_repository.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 
 export interface DataPrunePreviewItem {
@@ -105,6 +110,7 @@ export interface DataPruneDeps {
 
 export function createDataPruneDeps(
   repoDir: string,
+  workflowSources: ExtensionWorkflowSources,
   datastoreResolver?: DatastorePathResolver,
   injectedDataRepo?: FileSystemUnifiedDataRepository,
   injectedDefinitionRepo?: YamlDefinitionRepository,
@@ -148,8 +154,8 @@ export function createDataPruneDeps(
     );
 
   // Workflow report data is stored under ModelType "workflow" with the
-  // workflow UUID as modelId. Workflow definitions live in workflows/, not
-  // models/ or auto-definitions/, so we need a separate lookup.
+  // workflow UUID as modelId. Workflow definitions live in workflows/ and in
+  // extensions, not models/ or auto-definitions/, so we need a separate lookup.
   const workflowRepo = new YamlWorkflowRepository(repoDir);
 
   const refuseIfUnreadable = (
@@ -158,12 +164,16 @@ export function createDataPruneDeps(
   ): void => {
     if (files.length === 0) return;
     const unreadable = describeUnreadableFiles(files, repoDir);
+    const missing = files.some((file) => file.reason === "missing")
+      ? " For a missing extension, run 'swamp extension install' or fix its " +
+        "entry in .swamp-sources.yaml."
+      : "";
     const error = new UserError(
       `Nothing was deleted: data only counts as orphaned once every ` +
         `${kind} file can be read, and some cannot: ` +
         `${unreadable.text}. Fix or restore each ` +
         `file, or remove it if its data may be deleted, then run the ` +
-        `command again.`,
+        `command again.${missing}`,
       "definitions_unreadable",
     );
     throw markErrorPaths(error, unreadable.paths);
@@ -206,6 +216,7 @@ export function createDataPruneDeps(
 
   const isModelLive = (): IsModelLive => {
     const definitionIsLive = definitionLiveness();
+    let extensionOwners: Promise<ExtensionWorkflowOwners> | undefined;
     let unreadableWorkflows: Promise<UnreadableConfigFile[]> | undefined;
     return async (type, modelId) => {
       // Control-plane definitions are minted by `swamp serve` and exist only in
@@ -215,8 +226,17 @@ export function createDataPruneDeps(
 
       if (type.toDirectoryPath() === "workflow") {
         if (await workflowRepo.findById(createWorkflowId(modelId))) return true;
+        extensionOwners ??= findExtensionWorkflowOwners(
+          repoDir,
+          workflowSources,
+        );
+        const owners = await extensionOwners;
+        if (owners.ids.has(modelId)) return true;
         unreadableWorkflows ??= workflowRepo.findUnreadableWorkflows();
-        refuseIfUnreadable(await unreadableWorkflows, "workflow");
+        refuseIfUnreadable(
+          [...await unreadableWorkflows, ...owners.unreadable],
+          "workflow",
+        );
         return false;
       }
 

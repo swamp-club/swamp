@@ -1832,6 +1832,7 @@ export {
   dataPrunePreview,
   type DataPrunePreviewItem,
 } from "./data/prune.ts";
+export { type ExtensionWorkflowSources } from "./data/workflow_report_owners.ts";
 
 export {
   createRunGcDeps,

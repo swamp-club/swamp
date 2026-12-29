@@ -372,11 +372,8 @@ import {
 } from "../infrastructure/datastore_v3/v3_config_adoption.ts";
 import {
   collectDirsForKind,
-  expandSourcePaths,
-  readSwampSources,
-  resolveSourceExtensionDirs,
+  resolveRepoSources,
 } from "../infrastructure/persistence/swamp_sources_repository.ts";
-import { resolveSourceBaseDirs } from "../infrastructure/persistence/git_worktree.ts";
 import type { ExtensionWorkflowRepository } from "../infrastructure/persistence/extension_workflow_repository.ts";
 import { importCheckoutControlPlane } from "../infrastructure/persistence/checkout_control_plane_import.ts";
 import { autoDefinitionRecovery } from "./auto_definition_recovery.ts";
@@ -391,22 +388,7 @@ export async function getSourceWorkflowDirs(
 ): Promise<string[]> {
   const cached = sourceWorkflowDirCache.get(repoDir);
   if (cached) return cached;
-  const sourcesConfig = await readSwampSources(repoDir);
-  if (!sourcesConfig) {
-    sourceWorkflowDirCache.set(repoDir, []);
-    return [];
-  }
-  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
-    repoDir,
-  );
-  const expanded = await expandSourcePaths(
-    sourcesConfig,
-    repoDir,
-    baseDir,
-    legacyBaseDir,
-    workingTree,
-  );
-  const { resolved } = await resolveSourceExtensionDirs(expanded);
+  const { resolved } = await resolveRepoSources(repoDir);
   const dirs = collectDirsForKind(resolved, "workflows");
   sourceWorkflowDirCache.set(repoDir, dirs);
   return dirs;

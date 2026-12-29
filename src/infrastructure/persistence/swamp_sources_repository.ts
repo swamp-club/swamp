@@ -353,7 +353,7 @@ const PRE_SCAN_YAML_MAX_BYTES = 64 * 1024;
  * /actions-runner/_work/ or ~/build/ is still scanned; splits on both
  * separators for Windows
  */
-function isPreScanExcluded(sourceDir: string, path: string): boolean {
+export function isPreScanExcluded(sourceDir: string, path: string): boolean {
   return relative(sourceDir, path).split(/[\\/]/).some((segment) =>
     segment.startsWith("_") || PRE_SCAN_SKIP_DIRS.has(segment)
   );
@@ -518,6 +518,32 @@ export function flattenSourceKindDirs(
     }
   }
   return dirs;
+}
+
+/** kind leaves out sources whose only filter excludes it */
+export async function resolveRepoSources(
+  repoDir: string,
+  options?: { quiet?: boolean; kind?: ExtensionKind },
+): Promise<SourceResolutionResult> {
+  const config = await readSwampSources(repoDir);
+  if (!config) return { resolved: [], warnings: [] };
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
+  const expanded = await expandSourcePaths(
+    config,
+    repoDir,
+    baseDir,
+    legacyBaseDir,
+    workingTree,
+  );
+  const kind = options?.kind;
+  return await resolveSourceExtensionDirs(
+    kind === undefined
+      ? expanded
+      : expanded.filter((s) => s.only === undefined || s.only.includes(kind)),
+    { quiet: options?.quiet },
+  );
 }
 
 /**

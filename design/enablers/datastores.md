@@ -697,11 +697,25 @@ A group counts as orphaned only when every file that could define it was read.
 Before the first group without a live definition is reported, the prune refuses
 (`definitions_unreadable`) and deletes nothing if a definition file is empty,
 does not parse, is a symlink without a target, or is an auto-definition the
-datastore could not materialise. Workflow report data is held back the same way
-by an empty or broken file under `workflows/`, and only by those. The preview and
-`--dry-run` refuse too. The error names the files relative to the repository and
-never quotes them. Groups with
-no live definition are removed by the definition-free `delete(type, modelId,
+datastore could not materialise. The preview and `--dry-run` refuse too. The error names
+the files relative to the repository and never quotes them.
+
+Workflow report data belongs to a workflow id, and counts as live while any
+workflow file swamp loads declares that id: one under `workflows/` or
+`extensions/workflows/`, or one a pulled extension or an extension source
+supplies, even when another file shadows it by name. The extension directories
+are listed from disk on each pass, so an extension installed beside a running
+serve counts before serve reloads. These reports, and only these, are held back
+by an empty or broken workflow file in any of those places, by a workflow file
+the extension lockfile records that is not on disk, by a lockfile that does not
+parse, and by a listed source whose path is gone (`workflow_report_owners.ts`).
+So does anything that vanishes while the pass reads it, as when an install
+replaces an extension. In a source loaded whole, damaged files in dot-folders
+and build output, such as CI workflows, are left out.
+An extension this checkout has not installed may own reports a teammate
+wrote.
+
+Groups with no live definition are removed by the definition-free `delete(type, modelId,
 dataName)`, which deletes all versions on disk and their catalog rows.
 
 Reclamation is irreversible and based on inference: a definition can be briefly

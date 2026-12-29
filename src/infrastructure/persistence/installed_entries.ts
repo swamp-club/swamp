@@ -17,7 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { isAbsolute, join, relative, resolve, SEPARATOR } from "@std/path";
+import {
+  basename,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+} from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import {
   readUpstreamExtensions,
@@ -30,9 +37,11 @@ import {
   managedConfigLockfilePath,
   pulledSkillDir,
   resolvePulledExtensionsRoot,
+  SWAMP_DATA_DIR,
 } from "./paths.ts";
 import { LOCKFILE_NAME } from "./extension_lockfile_paths.ts";
 import { readManifestIdentityAt } from "./local_manifest_reader.ts";
+import { MANIFEST_FILENAMES } from "../../domain/extensions/manifest_cross_kind_discovery.ts";
 import { isVersionConstraint } from "../../domain/extensions/extension_version_argument.ts";
 import type { CheckoutInstallDirs } from "../../domain/extensions/own_copy_paths.ts";
 import { hasOwnCopies, sharedLockfileInstallDirs } from "./own_copies.ts";
@@ -224,6 +233,70 @@ async function isMissing(path: string): Promise<boolean> {
   }
 }
 
+/** reads the checkout's own install dirs at most once, on the first missing file */
+function missingFilesLookup(
+  repoDir: string,
+): (files: readonly string[]) => Promise<string[]> {
+  let own: Promise<CheckoutInstallDirs | undefined> | undefined;
+  return async (files) => {
+    const missing: string[] = [];
+    for (const file of files) {
+      if (isBundleArtifactPath(file) || !isContained(file, repoDir)) continue;
+      if (await isMissing(join(repoDir, file))) {
+        own ??= sharedLockfileInstallDirs(repoDir);
+        if (await hasOwnCopies(repoDir, file, await own)) continue;
+        missing.push(toForwardSlashes(file));
+      }
+    }
+    return missing;
+  };
+}
+
+// includes legacy layouts that older lockfile entries still record
+function isPulledWorkflowFile(name: string, file: string): boolean {
+  if (!/\.ya?ml$/.test(file) || MANIFEST_FILENAMES.has(basename(file))) {
+    return false;
+  }
+  const path = toForwardSlashes(file);
+  return [
+    "extensions/",
+    ...["pulled-extensions/", "config/pulled-extensions/"].flatMap((root) => [
+      `${SWAMP_DATA_DIR}/${root}`,
+      `${SWAMP_DATA_DIR}/${root}${name}/`,
+    ]),
+  ].some((dir) => path.startsWith(`${dir}workflows/`));
+}
+
+/**
+ * repo-relative with forward slashes; containment as in
+ * findMissingPulledExtensions. A file in the directory swamp loads counts as
+ * present only if walked holds it: an install may have written it since.
+ */
+export async function findMissingPulledWorkflowFiles(
+  repoDir: string,
+  installed: InstalledEntries,
+  walked: ReadonlySet<string>,
+): Promise<string[]> {
+  const pulledRoot = resolvePulledExtensionsRoot(repoDir);
+  const missingOf = missingFilesLookup(repoDir);
+  const missing: string[] = [];
+  for (const [name, entry] of Object.entries(installed.entries)) {
+    if (!isContained(name, pulledRoot)) continue;
+    const loadedDir = join(pulledRoot, name, "workflows") + SEPARATOR;
+    for (const file of trackedFiles(entry)) {
+      if (!isPulledWorkflowFile(name, file) || !isContained(file, repoDir)) {
+        continue;
+      }
+      const path = join(repoDir, file);
+      if (walked.has(path)) continue;
+      if (path.startsWith(loadedDir) || (await missingOf([file])).length > 0) {
+        missing.push(toForwardSlashes(file));
+      }
+    }
+  }
+  return missing;
+}
+
 /**
  * entries with a missing tracked source file, in lockfile order. Lockfiles are
  * repo-controlled: a name outside the pulled root is skipped and a path outside
@@ -236,18 +309,10 @@ export async function findMissingPulledExtensions(
 ): Promise<MissingPulledExtension[]> {
   const pulledRoot = resolvePulledExtensionsRoot(repoDir);
   const found: MissingPulledExtension[] = [];
-  let own: Promise<CheckoutInstallDirs | undefined> | undefined;
+  const missingOf = missingFilesLookup(repoDir);
   for (const [name, entry] of Object.entries(installed.entries)) {
     if (!isContained(name, pulledRoot)) continue;
-    const missing: string[] = [];
-    for (const file of trackedFiles(entry)) {
-      if (isBundleArtifactPath(file) || !isContained(file, repoDir)) continue;
-      if (await isMissing(join(repoDir, file))) {
-        own ??= sharedLockfileInstallDirs(repoDir);
-        if (await hasOwnCopies(repoDir, file, await own)) continue;
-        missing.push(toForwardSlashes(file));
-      }
-    }
+    const missing = await missingOf(trackedFiles(entry));
     if (missing.length === 0) continue;
     const autoResolved = installed.localOnly.has(name);
     const absent = await isAbsentFromDisk(repoDir, name, entry);

@@ -27,6 +27,7 @@ const REASONS: Record<UnreadableConfigFile["reason"], string> = {
   empty: "empty",
   broken: "cannot be parsed or read",
   not_materialised: "missing or damaged in the datastore",
+  missing: "missing on disk",
 };
 
 function isOutside(rel: string): boolean {

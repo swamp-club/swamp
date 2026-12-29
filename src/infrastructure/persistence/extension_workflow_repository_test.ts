@@ -24,6 +24,7 @@ import { stringify as stringifyYaml } from "@std/yaml";
 import {
   extensionWorkflowFiles,
   ExtensionWorkflowRepository,
+  scanExtensionWorkflowOwners,
 } from "./extension_workflow_repository.ts";
 import { assertPathArrayEquals } from "./path_test_helpers.ts";
 import { Workflow } from "../../domain/workflows/workflow.ts";
@@ -1358,4 +1359,76 @@ Deno.test("ExtensionWorkflowRepository: unchanged files are built once across fi
       assertEquals(workflowDefinitionCacheStatsForTesting().kept, 2);
     })
   );
+});
+
+Deno.test("scanExtensionWorkflowOwners: reports what vanishes during the walk, and a listed directory that is gone", async () => {
+  await withTempDir(async (dir) => {
+    const file = join(dir, "a.yaml");
+    const sub = join(dir, "b");
+    await Deno.writeTextFile(file, stringifyYaml(createWorkflowYaml("a")));
+    await ensureDir(sub);
+    const read = Deno.readTextFile;
+    Deno.readTextFile = async (path, options) => {
+      if (String(path) === file) await Deno.remove(sub);
+      return await read(path, options);
+    };
+    try {
+      const { unreadable } = await scanExtensionWorkflowOwners([
+        { dir, root: dir },
+      ]);
+      assertEquals(unreadable, [{ path: dir, root: dir, reason: "missing" }]);
+    } finally {
+      Deno.readTextFile = read;
+    }
+
+    Deno.readTextFile = async (path, options) => {
+      if (String(path) === file) await Deno.remove(file);
+      return await read(path, options);
+    };
+    try {
+      const { ids, unreadable } = await scanExtensionWorkflowOwners([
+        { dir, root: dir },
+      ]);
+      assertEquals(ids.size, 0);
+      assertEquals(unreadable, [{ path: file, root: dir, reason: "missing" }]);
+    } finally {
+      Deno.readTextFile = read;
+    }
+
+    const gone = join(dir, "gone");
+    const { unreadable } = await scanExtensionWorkflowOwners([
+      { dir: gone, root: gone, listedNow: true },
+    ]);
+    assertEquals(unreadable, [{ path: gone, root: gone, reason: "missing" }]);
+  });
+});
+
+Deno.test("scanExtensionWorkflowOwners: every declared id, each unreadable file, and no data files", async () => {
+  await withTempDir(async (dir) => {
+    const first = crypto.randomUUID();
+    const shadowed = crypto.randomUUID();
+    const write = (name: string, text: string) =>
+      Deno.writeTextFile(join(dir, name), text);
+    await write("a.yaml", stringifyYaml(createWorkflowYaml("same", first)));
+    await write("b.yaml", stringifyYaml(createWorkflowYaml("same", shadowed)));
+    await write("data.yaml", "region: eu-west-1\n");
+    await write("manifest.yaml", "");
+    await write("empty.yaml", "# nothing\n");
+    await write("broken.yaml", "id: [\n");
+    await Deno.symlink(join(dir, "gone"), join(dir, "link.yaml"), {
+      type: "file",
+    });
+
+    const { ids, unreadable } = await scanExtensionWorkflowOwners([
+      { dir, root: dir },
+      { dir: join(dir, "not-there"), root: dir },
+    ]);
+
+    assertEquals([...ids], [first, shadowed]);
+    assertEquals(unreadable, [
+      { path: join(dir, "broken.yaml"), root: dir, reason: "broken" },
+      { path: join(dir, "empty.yaml"), root: dir, reason: "empty" },
+      { path: join(dir, "link.yaml"), root: dir, reason: "broken" },
+    ]);
+  });
 });
