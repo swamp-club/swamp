@@ -4636,6 +4636,16 @@ export class SqliteReadModel implements ReadModel {
     );
   }
 
+  liveKeysUnder(
+    namespace: string,
+    partition: PartitionKey,
+    prefix: string,
+  ): Promise<readonly string[]> {
+    return this.#afterPage(() =>
+      this.#state.liveKeysUnder(namespace, partition.toString(), prefix)
+    );
+  }
+
   presentFilesUnder(
     namespace: string,
     dir: string,

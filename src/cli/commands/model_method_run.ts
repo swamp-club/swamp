@@ -556,12 +556,13 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             },
             // What was checked is what runs: a commit landing while this waits
             // for the lock never replaces it.
-            loadEvaluatedDefinition: (type, name) =>
+            loadEvaluatedDefinition: (type, name, id) =>
               evaluationCheck?.stands === true && evaluationCheck.vetted
                 ? Promise.resolve(evaluationCheck.cache)
-                : repoContext.evaluatedDefinitionRepo.findByNameWithProvenance(
+                : repoContext.evaluatedDefinitionRepo.findForReplay(
                   type,
                   name,
+                  id,
                 ),
             saveEvaluatedDefinition: (
               type,

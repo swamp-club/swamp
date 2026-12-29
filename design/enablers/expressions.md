@@ -1878,7 +1878,10 @@ extension baseline does not carry.
 When loading the YAML, swamp first parses the CEL expressions, then embeds
 their values into the data structure. Evaluated definitions are written to the
 datastore at `definitions-evaluated/` (default `.swamp/definitions-evaluated/`),
-mirroring the `models/` directory. Evaluated workflows go to
+mirroring the `models/` directory. On datastore format 3 the file is named by
+the behavior's id, not its name (see
+[Evaluated copies are kept by id](./datastores.md#evaluated-copies-are-kept-by-id)).
+Evaluated workflows go to
 `workflows-evaluated/` (default `.swamp/workflows-evaluated/`). See
 `SWAMP_SUBDIRS` in `src/infrastructure/persistence/paths.ts`. Both live under
 `.swamp/`, which `swamp repo init` adds to the managed `.gitignore` section

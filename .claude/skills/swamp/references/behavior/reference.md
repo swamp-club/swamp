@@ -49,7 +49,7 @@ Internal data (evaluated definitions, data artifacts, outputs) lives in
 `.swamp/`:
 
 ```
-.swamp/definitions-evaluated/{normalized-type}/{name}.yaml
+.swamp/definitions-evaluated/{normalized-type}/{name}.yaml   # {model-id}.yaml on datastore format 3
 .swamp/data/{normalized-type}/{model-id}/{data-name}/{version}/raw
 .swamp/outputs/{normalized-type}/{model-id}/{output-id}.yaml
 ```

@@ -25,6 +25,7 @@ import { ensureDir, walk } from "@std/fs";
 import { basename, join } from "@std/path";
 import {
   removeSignalled,
+  requiresUnitOfWork,
   stageTyped,
   typedStagingActive,
   withChangeSignalled,
@@ -163,6 +164,27 @@ export function parseEvaluatedDefinitionCache(
   };
 }
 
+export class TwoEvaluationsError extends UserError {
+  constructor(name: string) {
+    super(
+      `Behavior ${name} has two saved evaluations, one written by an older swamp, and which is newer cannot be told, so neither is replayed. Evaluate it again, or run without --last-evaluated.`,
+      "evaluation_not_trusted",
+    );
+    this.name = "TwoEvaluationsError";
+  }
+}
+
+async function readCache(
+  path: string,
+): Promise<EvaluatedDefinitionCache | null> {
+  try {
+    return parseEvaluatedDefinitionCache(await Deno.readTextFile(path));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return null;
+    throw error;
+  }
+}
+
 export class YamlEvaluatedDefinitionRepository {
   private readonly baseDir: string;
   private readonly idToActualPath = new Map<DefinitionId, string>();
@@ -296,6 +318,69 @@ export class YamlEvaluatedDefinitionRepository {
       await this.throwIfUnreadable(this.getNamePath(type, name));
     }
     return null;
+  }
+
+  /**
+   * the one copy a replay may use: on v3 an older swamp may have left a copy
+   * under the name beside the one under the id, and nothing here says which is
+   * newer, so both refuse
+   */
+  async findForReplay(
+    type: ModelType,
+    name: string,
+    id: string,
+  ): Promise<EvaluatedDefinitionCache | null> {
+    if (!requiresUnitOfWork(this.markDirty)) {
+      return await this.findByNameWithProvenance(type, name);
+    }
+    const { byId, byName } = await this.copiesOf(type, name, id);
+    if (byId !== undefined && byName !== undefined) {
+      throw new TwoEvaluationsError(name);
+    }
+    const found = byId ?? byName;
+    if (found !== undefined) {
+      return found.definition.name === name ? found : null;
+    }
+    await this.throwIfUnreadable(this.getLegacyPath(type, id as DefinitionId));
+    if (isFilenameSafeDefinitionName(name)) {
+      await this.throwIfUnreadable(this.getNamePath(type, name));
+    }
+    return null;
+  }
+
+  /** this behavior's own copy, never another one's that shares its name */
+  async findOwn(
+    type: ModelType,
+    name: string,
+    id: string,
+  ): Promise<Definition | null> {
+    if (!requiresUnitOfWork(this.markDirty)) {
+      return await this.findByName(type, name);
+    }
+    const { byId, byName } = await this.copiesOf(type, name, id);
+    return (byId ?? byName)?.definition ?? null;
+  }
+
+  private async copiesOf(
+    type: ModelType,
+    name: string,
+    id: string,
+  ): Promise<{
+    byId?: EvaluatedDefinitionCache;
+    byName?: EvaluatedDefinitionCache;
+  }> {
+    const declaring = async (path: string) => {
+      const cached = await readCache(path);
+      return cached?.definition.id === id ? cached : undefined;
+    };
+    const byId = await declaring(this.getLegacyPath(type, id as DefinitionId));
+    const byName = isFilenameSafeDefinitionName(name)
+      ? await declaring(this.getNamePath(type, name))
+      : undefined;
+    return {
+      ...(byId === undefined ? {} : { byId }),
+      ...(byName === undefined ? {} : { byName }),
+    };
   }
 
   async findByNameGlobal(
@@ -453,7 +538,12 @@ export class YamlEvaluatedDefinitionRepository {
       provenance,
       persistedProvenance,
     );
-    const targetPath = this.resolveWritePath(type, definition);
+    // on v3 a key has one owner, so a copy kept under the name would stop
+    // another behavior that gets the name; the root's end removes older ones
+    const byId = typedStagingActive(this.markDirty);
+    const targetPath = byId
+      ? this.getLegacyPath(type, definition.id)
+      : this.resolveWritePath(type, definition);
     return await withChangeSignalled(this.markDirty, {
       kind: "write",
       path: targetPath,
@@ -493,7 +583,9 @@ export class YamlEvaluatedDefinitionRepository {
       await atomicWriteTextFile(targetPath, content);
       const removed: string[] = [];
 
-      const previousPath = this.idToActualPath.get(definition.id);
+      const previousPath = byId
+        ? undefined
+        : this.idToActualPath.get(definition.id);
       if (previousPath && previousPath !== targetPath) {
         try {
           await removeSignalled(this.markDirty, previousPath);
@@ -546,7 +638,13 @@ export class YamlEvaluatedDefinitionRepository {
     const cachedPath = this.idToActualPath.get(id);
     if (cachedPath) pathsToTry.add(cachedPath);
     if (definition && isFilenameSafeDefinitionName(definition.name)) {
-      pathsToTry.add(this.getNamePath(type, definition.name));
+      const namePath = this.getNamePath(type, definition.name);
+      if (
+        !typedStagingActive(this.markDirty) ||
+        (await readPriorFile(namePath))?.id === id
+      ) {
+        pathsToTry.add(namePath);
+      }
     }
 
     const resolvedPath = this.idToActualPath.get(id) ??

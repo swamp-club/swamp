@@ -34,6 +34,7 @@ import { isFilenameSafeName } from "../../domain/workflows/workflow.ts";
 import {
   type EvaluatedDefinitionCache,
   parseEvaluatedDefinitionCache,
+  TwoEvaluationsError,
 } from "../persistence/yaml_evaluated_definition_repository.ts";
 import {
   type EvaluatedWorkflowCache,
@@ -66,6 +67,14 @@ export function v3EvaluationTrust(
    */
   ownPrincipal?: string,
 ): EvaluationTrust {
+  // serve's own commits reach the read model only by catching up: the
+  // evaluation serve just saved is read as it is now
+  const catchUp = (partition: PartitionKey) =>
+    v3.readModel.catchUpPartition(
+      v3.namespace,
+      partition,
+      new AbortController().signal,
+    );
   /**
    * on serve a key holding another writer's record is passed over, so a
    * forwarded evaluation cannot hide one with no forwarded principal; a checkout
@@ -76,13 +85,6 @@ export function v3EvaluationTrust(
     keys: readonly string[],
     what: string,
   ): Promise<string | null> => {
-    // Serve's own commits reach the read model only by catching up: the
-    // evaluation serve just saved is read as it is now.
-    await v3.readModel.catchUpPartition(
-      v3.namespace,
-      partition,
-      new AbortController().signal,
-    );
     let untrusted: "forwarded" | "unknown" | undefined;
     for (const key of keys) {
       const record = await v3.readModel.liveRecord(
@@ -158,20 +160,32 @@ export function v3EvaluationTrust(
     async definition(type, name) {
       const definition = await repos.definitionRepo.findByName(type, name);
       if (definition === null) return null;
-      const keys = [
-        ...(isFilenameSafeDefinitionName(name)
-          ? [`definitions-evaluated/${type.normalized}/${name}.yaml`]
-          : []),
-        `definitions-evaluated/${type.normalized}/${definition.id}.yaml`,
-      ];
+      const partition = partitionOf({ kind: "model", type, id: definition.id });
+      const byId =
+        `definitions-evaluated/${type.normalized}/${definition.id}.yaml`;
+      const byName = isFilenameSafeDefinitionName(name)
+        ? `definitions-evaluated/${type.normalized}/${name}.yaml`
+        : undefined;
+      await catchUp(partition);
+      const held = async (key: string | undefined) =>
+        key !== undefined &&
+        await v3.readModel.liveRecord(v3.namespace, partition, key) !==
+          undefined &&
+        (await v3.readModel.fileOwner(v3.namespace, key))?.owner ===
+          partition.toString();
+      // refused before either writer is judged, or the older one could be
+      // replayed because the newer is another writer's
+      const named = await held(byName);
+      if (named && await held(byId)) throw new TwoEvaluationsError(name);
       const content = await trusted(
-        partitionOf({ kind: "model", type, id: definition.id }),
-        keys,
+        partition,
+        [named ? byName! : byId],
         `behavior ${name}`,
       );
       if (content === null) return null;
       const cache = parseEvaluatedDefinitionCache(content);
-      return cache !== null && cache.definition.id === definition.id
+      return cache !== null && cache.definition.id === definition.id &&
+          cache.definition.name === definition.name
         ? cache
         : null;
     },
@@ -184,8 +198,14 @@ export function v3EvaluationTrust(
           : []),
         `workflows-evaluated/workflow-${workflow.id}.yaml`,
       ];
+      const partition = partitionOf({
+        kind: "config",
+        definitionKind: "workflow",
+        name,
+      });
+      await catchUp(partition);
       const content = await trusted(
-        partitionOf({ kind: "config", definitionKind: "workflow", name }),
+        partition,
         keys,
         `workflow ${name}`,
       );

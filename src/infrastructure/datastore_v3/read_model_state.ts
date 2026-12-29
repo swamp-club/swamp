@@ -505,6 +505,7 @@ export class ReadModelState {
   readonly #selectRecords: StatementSync;
   readonly #selectRecord: StatementSync;
   readonly #selectAnyRecordIn: StatementSync;
+  readonly #selectKeysIn: StatementSync;
   readonly #selectBlobs: StatementSync;
   readonly #selectTopVersions: StatementSync;
   readonly #deleteVersion: StatementSync;
@@ -567,6 +568,9 @@ export class ReadModelState {
     );
     this.#selectAnyRecordIn = db.prepare(
       "SELECT 1 FROM live_records WHERE namespace = ? AND partition >= ? AND partition < ? LIMIT 1",
+    );
+    this.#selectKeysIn = db.prepare(
+      "SELECT record_key FROM live_records WHERE namespace = ? AND partition = ? AND record_key >= ? AND record_key < ?",
     );
     this.#selectBlobs = db.prepare(
       "SELECT blob FROM live_records WHERE namespace = ? AND blob IS NOT NULL",
@@ -1013,6 +1017,21 @@ export class ReadModelState {
       prefix,
       `${prefix}\u{10FFFF}`,
     ) !== undefined;
+  }
+
+  /** a range over the primary key: the partition's data is not read */
+  liveKeysUnder(
+    namespace: string,
+    partition: string,
+    prefix: string,
+  ): string[] {
+    this.#requireOpen();
+    return (this.#selectKeysIn.all(
+      namespace,
+      partition,
+      prefix,
+      `${prefix}\u{10FFFF}`,
+    ) as { record_key: string }[]).map((row) => row.record_key);
   }
 
   chunksInUse(namespace: string): Set<string> {

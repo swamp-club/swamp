@@ -9523,6 +9523,30 @@ The CLI's side, which drives this API, is "Team mode: the CLI's serve
 upstream" below. Its UAT, including these three cases, belongs to the
 team-mode UAT item (`p5-uat`).
 
+#### Evaluated copies are kept by id
+
+On format 3 a run writes its evaluated definition to
+`definitions-evaluated/{type}/{id}.yaml` (swamp-club#6580). Serve lets one
+partition own a key, so a copy kept under the name let whichever behavior wrote
+it first stop every other behavior that later had the name. Format 2 keeps the
+name.
+
+Older versions kept the copy under the name, and still do. So after a run's data
+has landed, a commit of its own removes the copies left under any name in this
+behavior's partition:
+
+- It is separate because serve refuses a whole commit when one op touches a key
+  another partition owns, and that must not cost the run its data. A failure is a
+  debug line, and the behavior's next run tries again.
+- The file on disk goes first, and only if it declares this id. Stopped between
+  the two, the record still stands, so the next run finishes.
+- A run that has a copy to remove keeps its lease until the removal is done,
+  rather than ending it with its last commit.
+
+`--last-evaluated` takes the copy under the id, or the one under the behavior's
+current name if that file declares the id. With both present it refuses and asks
+for a new evaluation: nothing recorded says which is newer.
+
 ### Team mode: the CLI's serve upstream (datastore rework Phase 5)
 
 swamp-club#3985 makes a checkout write a v3 datastore through serve's

@@ -217,8 +217,14 @@ import {
   PartitionsRefusedError,
   type TypedChange,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { readPriorFile } from "../persistence/config_staging.ts";
 import { recoverySince } from "./interrupted_writer_recovery.ts";
-import { runInCommitLogRoot, wasThrownAfterCommit } from "./commit_log_root.ts";
+import { intentKindsOfOps } from "./command_landed.ts";
+import {
+  type CommitLogRoot,
+  runInCommitLogRoot,
+  wasThrownAfterCommit,
+} from "./commit_log_root.ts";
 import {
   createOutboxCommitSink,
   type OutboxCommitSink,
@@ -253,6 +259,7 @@ import {
 } from "./record_last_change.ts";
 import {
   type HeldPartitionLocks,
+  partitionLockKey,
   partitionLocksOf,
 } from "./partition_locks.ts";
 import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
@@ -2982,6 +2989,74 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           }
           : {}),
       };
+      /** this behavior's own copies that are not under its id, by key */
+      const copiesByName = async (
+        partition: PartitionKey,
+      ): Promise<readonly string[]> => {
+        const { identity } = partition;
+        if (identity.kind !== "model") return [];
+        return (await readModel.liveKeysUnder(
+          unitNamespace.toString(),
+          partition,
+          "definitions-evaluated/",
+        )).filter((key) => !key.endsWith(`/${identity.id}.yaml`));
+      };
+      /**
+       * removes the evaluated copies an older swamp kept under this behavior's
+       * names, on its own so a refusal never costs the run its data, and with no
+       * outbox so one that fails is never sent later: the next run tries again
+       */
+      const removeCopiesByName = async (
+        partition: PartitionKey,
+        fence: ReturnType<typeof fenced>,
+      ): Promise<void> => {
+        const { identity } = partition;
+        if (
+          identity.kind !== "model" ||
+          serveOfflineAt(options.datastorePath) !== undefined
+        ) return;
+        try {
+          const keys = await copiesByName(partition);
+          if (keys.length === 0) return;
+          // files first: while a record stands the next run tries again, but a
+          // file left with none would refuse every replay
+          for (const key of keys) {
+            const path = join(cacheRoot, ...key.split("/"));
+            if ((await readPriorFile(path))?.id === identity.id) {
+              await Deno.remove(path);
+            }
+          }
+          const changes = new ModelChanges(
+            ModelType.create(identity.type),
+            identity.id,
+          );
+          await partitionLocksOf(sink).hold(
+            [partitionLockKey(unitNamespace, partition)],
+            async (held) => {
+              const { outbox: _outbox, ...withoutOutbox } = sink;
+              const unit = createCommitLogUnitOfWork(() => Promise.resolve(), {
+                admits,
+                sink: withoutOutbox,
+                chunkStore,
+                namespace: unitNamespace,
+                writer,
+                signal: lifetime.signal,
+                held,
+                ...fence,
+              });
+              await unit.stageOps(
+                keys.map((key) =>
+                  changes.removeEvaluatedDefinition(RecordKey.create(key))
+                ),
+              );
+              await unit.commit();
+            },
+          );
+        } catch (error) {
+          logger
+            .debug`An older copy of ${partition.toString()}'s evaluation was not removed; its next run tries again: ${error}`;
+        }
+      };
       // by root: in serve one engine flushes every run's own root
       const checkpointedAt = new WeakMap<UnitOfWork, number>();
       return {
@@ -3177,9 +3252,18 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           } finally {
             units.open--;
           }
-          return await runInCommitLogRoot<T>({ markDirty }, {
+          const evaluated = new Map<string, PartitionKey>();
+          const noteEvaluated = (changes: readonly TypedChange[]) => {
+            for (const change of changes) {
+              if (!changesEvaluatedCopy(change)) continue;
+              evaluated.set(change.partition.toString(), change.partition);
+            }
+          };
+          let view: CommitLogRoot | undefined;
+          const value = await runInCommitLogRoot<T>({ markDirty }, {
             ...unitOptions,
             ...fenced(),
+            onGroupLanded: (_partition, changes) => noteEvaluated(changes),
             ...(rootOptions.disposition !== undefined
               ? { disposition: rootOptions.disposition }
               : {}),
@@ -3192,9 +3276,28 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               ? { onEnded: rootOptions.onEnded }
               : {}),
             ...(rootOptions.releaseWithEnd !== undefined
-              ? { endRelease: rootOptions.releaseWithEnd }
+              ? {
+                // the removal below needs the lease, so then the run's own
+                // release gives it back
+                endRelease: async () => {
+                  noteEvaluated(view?.stagedOps() ?? []);
+                  for (const partition of evaluated.values()) {
+                    if ((await copiesByName(partition)).length > 0) {
+                      return undefined;
+                    }
+                  }
+                  return rootOptions.releaseWithEnd!();
+                },
+              }
               : {}),
-          }, (root) => fn(root));
+          }, (root) => {
+            view = root;
+            return fn(root);
+          });
+          for (const partition of evaluated.values()) {
+            await removeCopiesByName(partition, fenced());
+          }
+          return value;
         },
       };
     },
@@ -3340,6 +3443,16 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       serveClient?.close();
     },
   };
+}
+
+function changesEvaluatedCopy(change: TypedChange): boolean {
+  const kinds = "put" in change
+    ? [change.put.intent.kind]
+    : intentKindsOfOps([change.op]);
+  return kinds.some((kind) =>
+    kind === "evaluated-definition.save" ||
+    kind === "evaluated-definition.delete"
+  );
 }
 
 /**

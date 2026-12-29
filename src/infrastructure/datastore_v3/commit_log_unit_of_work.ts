@@ -298,7 +298,7 @@ export interface SinkOutbox {
 export interface CommitLogUnitOptions {
   readonly sink: CommitSink;
   /** a root's: the lease its final commits end, once they all land */
-  readonly endRelease?: () => string | undefined;
+  readonly endRelease?: () => Promise<string | undefined>;
   readonly chunkStore: ChunkStore;
   readonly namespace: Namespace;
   readonly writer: CommitWriter;
@@ -324,6 +324,11 @@ export interface CommitLogUnitOptions {
    */
   readonly signal: AbortSignal;
   readonly clock?: () => Date;
+  /** each group a flush committed, or queued while serve is unreachable */
+  readonly onGroupLanded?: (
+    partition: PartitionKey,
+    changes: readonly TypedChange[],
+  ) => void;
   /**
    * The unit that was ambient when this one opened. The new unit is its
    * child when it is an open commit-log unit for the same hook, or the
@@ -968,6 +973,7 @@ export function createCommitLogUnitOfWork(
             pending = pending.filter((other) => other !== group);
             if (outcome.value) continue;
             noteCommitted(group, options);
+            options.onGroupLanded?.(group.partition, group.changes);
             if (group.partition.identity.kind === "run") {
               runCommitted.set(group.partition.identity.runId, true);
             }
@@ -1199,7 +1205,7 @@ export function createCommitLogUnitOfWork(
     // and, when it failed before forming them, its staged changes.
     let unlanded: readonly PartitionKey[] = [];
     try {
-      const release = options.endRelease?.();
+      const release = await options.endRelease?.();
       await flush(release === undefined ? {} : { release });
     } catch (error) {
       unlanded = [
