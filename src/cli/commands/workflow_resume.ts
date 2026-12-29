@@ -146,6 +146,7 @@ export async function resumeRunOverServer(
     handler: () => abort.abort(),
     forceExitOnRepeat: true,
     stopsCatchUps: true,
+    leaveHangup: true,
   });
 
   const renderer = createWorkflowRunRenderer(cliCtx.outputMode, {

@@ -137,6 +137,7 @@ import {
   SERVE_CAPABILITY_LITERAL_INPUTS,
 } from "../../serve/protocol.ts";
 import { redactServerUrl } from "../../domain/auth/server_url.ts";
+import { abortOnTimeout } from "../abort_on_timeout.ts";
 import { registerShutdownHandler } from "../../infrastructure/process/shutdown_handlers.ts";
 import { processDataWrites } from "../../domain/data/in_flight_data_writes.ts";
 import {
@@ -1353,14 +1354,14 @@ async function runMethodViaServer(
     : undefined;
 
   const abort = new AbortController();
-  if (options.timeout) {
-    const timeoutMs = parseTimerDuration(options.timeout as string);
-    setTimeout(() => abort.abort(), timeoutMs);
-  }
+  const disarmTimeout = options.timeout
+    ? abortOnTimeout(abort, parseTimerDuration(options.timeout as string))
+    : undefined;
   const shutdown = registerShutdownHandler({
     handler: () => abort.abort(),
     forceExitOnRepeat: true,
     stopsCatchUps: true,
+    leaveHangup: true,
   });
 
   const inputSets: Record<string, unknown>[] = withDataInputs(
@@ -1477,6 +1478,7 @@ async function runMethodViaServer(
       }
     }
   } finally {
+    disarmTimeout?.();
     shutdown.dispose();
   }
 }
