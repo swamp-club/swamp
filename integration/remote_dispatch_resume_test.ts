@@ -220,7 +220,7 @@ for (
           proxy = startCutProxy(orchestrator.serverUrl),
         worker: {
           heldConnectTimeoutMs: 100,
-          random: () => 0,
+          random: () => 1,
           sleep: (ms) => {
             if (sleeps.push(ms) === expected.length) {
               proxy.newConnections = "serve";

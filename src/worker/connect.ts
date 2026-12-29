@@ -397,7 +397,13 @@ async function runWorkerFrom(
         (hasEnrolled &&
           (serve.state === "unreachable" || serve.state === "limited"));
       if (lastFailureRiddenOut && serve.retryAfterMs !== undefined) {
-        askedDelayMs = spreadDelayMs(serve.retryAfterMs, random);
+        // a held dispatch is lost by waiting longer than serve holds it
+        askedDelayMs = running.holding
+          ? Math.min(
+            Math.max(ASKED_MIN_DELAY_MS, serve.retryAfterMs),
+            HELD_RECONNECT_MAX_DELAY_MS,
+          )
+          : spreadDelayMs(serve.retryAfterMs, random);
       }
       // the attempt has already waited longer than most backoffs would
       if (error instanceof ConnectTimeoutError) {

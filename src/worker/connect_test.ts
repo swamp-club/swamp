@@ -24,7 +24,7 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { join } from "@std/path";
-import { waitFor } from "@swamp-club/swamp-testing";
+import { waitFor, withMockedCommand } from "@swamp-club/swamp-testing";
 import {
   enrolledDataPlaneCapabilities,
   enrolledDataPlaneUrl,
@@ -652,12 +652,18 @@ Deno.test("runWorker: an enrolled worker rides out a serve restart longer than a
   ]);
 });
 
-/** a worker that enrolls once, is dropped, then meets `failing`, `recoversAfter` times */
+/**
+ * a worker that enrolls once, is dropped, then meets `failing`, `recoversAfter`
+ * times; with `holding`, serve has yet to confirm a dispatch's result by then
+ */
 async function dropAfterEnrolling(
   failing: () => WebSocket,
-  options: Partial<RunWorkerOptions> & { recoversAfter?: number } = {},
+  options: Partial<RunWorkerOptions> & {
+    recoversAfter?: number;
+    holding?: boolean;
+  } = {},
 ) {
-  const { recoversAfter, ...workerOptions } = options;
+  const { recoversAfter, holding, ...workerOptions } = options;
   const clock = fakeClock();
   const controller = new AbortController();
   let socketCount = 0;
@@ -673,8 +679,11 @@ async function dropAfterEnrolling(
     ...workerOptions,
     onStatus: (event) => {
       if (event.kind !== "enrolled") return;
-      if (++enrolled === 2) controller.abort();
-      else queueMicrotask(() => first!.drop());
+      if (++enrolled === 2) return controller.abort();
+      const drop = () => first!.drop();
+      if (!holding) return queueMicrotask(drop);
+      first!.orchestrator.call(WorkerMethod.dispatch, DISPATCH)
+        .then(drop, drop);
     },
     createSocket: () => {
       socketCount++;
@@ -684,7 +693,11 @@ async function dropAfterEnrolling(
       const socket = new FakeSocket((channel) => {
         channel.register(
           RemoteMethod.enroll,
-          () => Promise.resolve(enrollResult("ci")),
+          () =>
+            Promise.resolve({
+              ...enrollResult("ci"),
+              ...(holding && { resumableDispatchIds: [] }),
+            }),
         );
       });
       first ??= socket;
@@ -692,6 +705,73 @@ async function dropAfterEnrolling(
     },
   }).catch((error: Error) => error);
   return { result, enrolled, failures: socketCount - 1, sleeps: clock.sleeps };
+}
+
+// its runner is never spawned: the failed result is what the worker holds
+const DISPATCH = {
+  dispatchId: "d-1",
+  leaseId: "l-1",
+  execution: {
+    protocolVersion: REMOTE_PROTOCOL_VERSION,
+    modelType: "test/mock",
+    modelId: "m-1",
+    methodName: "run",
+    globalArgs: {},
+    methodArgs: {},
+    definitionMeta: { id: "def-1", name: "test", version: 1, tags: {} },
+  },
+  bundleFingerprint: "builtin:test/mock",
+  environmentSnapshot: {},
+};
+
+async function dropWhileHolding(
+  failing: () => WebSocket,
+  options: Parameters<typeof dropAfterEnrolling>[1],
+) {
+  const { result } = await withMockedCommand(
+    [],
+    () =>
+      dropAfterEnrolling(failing, {
+        holding: true,
+        dispatchHoldMs: 10_000,
+        runnerCommand: { cmd: "swamp-runner", args: [] },
+        ...options,
+      }),
+  );
+  return result;
+}
+
+class SilentSocket {
+  onopen: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  send(_data: string): void {}
+  close(): void {}
+}
+
+Deno.test("runWorker: a worker holding a dispatch leaves a connect that hangs and tries again a second later", async () => {
+  const { enrolled, sleeps } = await dropWhileHolding(
+    () => new SilentSocket() as unknown as WebSocket,
+    { heldConnectTimeoutMs: 1, recoversAfter: 3 },
+  );
+  assertEquals(enrolled, 2);
+  assertEquals(sleeps, [1_000, 1_000, 1_000, 1_000]);
+});
+
+for (
+  const [askedMs, waitedMs] of [[0, 1_000], [5_000, 5_000], [30_000, 10_000]]
+) {
+  Deno.test(`runWorker: a worker holding a dispatch waits ${waitedMs} ms for a 429 that asks for ${askedMs}`, async () => {
+    const { enrolled, sleeps } = await dropWhileHolding(
+      () => new RejectingSocket("connect failed") as unknown as WebSocket,
+      {
+        probeServe: probed({ state: "limited", retryAfterMs: askedMs }),
+        random: () => 0.5,
+        recoversAfter: 2,
+      },
+    );
+    assertEquals(enrolled, 2);
+    assertEquals(sleeps, [1_000, waitedMs, waitedMs]);
+  });
 }
 
 Deno.test("runWorker: an enrolled worker rides out a network it cannot reach serve through", async () => {

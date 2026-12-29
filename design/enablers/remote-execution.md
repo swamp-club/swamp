@@ -2430,9 +2430,10 @@ connection error with two guards:
   seconds or minutes.
 
 - **A 429** is waited out for as long as its `Retry-After` asks, plus as much
-  again at random. It neither adds to the 3 refusals nor clears them: serve
-  itself answers 429 to a server token it keeps refusing, and a worker with such
-  a token must still stop. `Retry-After` comes from the probe, which sends no
+  again at random, or for at most 10 s and with nothing added while a dispatch
+  is held. It neither adds to the 3 refusals nor clears them: serve itself
+  answers 429 to a server token it keeps refusing, and a worker with such a
+  token must still stop. `Retry-After` comes from the probe, which sends no
   token, so serve's own 429 is retried with the normal backoff. Over `wss://`
   the socket error can hide the status and the probe gets a 401 there, so
   serve's own 429 counts as a refusal; a proxy's 429 is seen either way.
@@ -2446,8 +2447,8 @@ connection error with two guards:
   therefore ends inside the 60 s grace window. The window starts when each side
   sees the drop: a worker whose connection dies without closing sees it 30 to 45
   s in, through its pings. With nothing held there is no such limit, because a
-  proxy that first starts serve may take longer. A delay that serve or a proxy
-  asked for is kept.
+  proxy that first starts serve may take longer. The delay a busy serve asks for
+  (`enroll_busy`) is kept.
 
 A brief network interruption during a session therefore ends neither the worker
 nor its steps. A serve restart loses the worker's in-flight dispatches whatever
