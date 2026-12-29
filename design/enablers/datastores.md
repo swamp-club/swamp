@@ -4021,8 +4021,13 @@ What the log cannot show is judged by this checkout's copy: a commit whose body
 no longer reads, or content missing or damaged in storage. The copy counts for a
 damaged commit it applied before the damage; one it never applied leaves the
 name with whichever of the copy and the rest of the log holds it. No other name
-is blocked. A file stored under its id whose content neither has is warned of,
-and its name is not kept.
+is blocked.
+
+**Limit.** The name of a definition stored under its id, whose content neither
+storage nor this checkout's copy has, cannot be known, so another definition may
+take it. Refusing instead would let one lost file block every new name for the
+whole team. A command warns once, and `doctor datastores` lists each such
+definition as needing repair.
 
 An older swamp writing straight to the datastore, or an older serve, does not
 apply the rule.

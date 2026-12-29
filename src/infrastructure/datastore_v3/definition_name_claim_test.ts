@@ -467,7 +467,9 @@ for (const tier of ["auto", "authored"] as const) {
       if (tier === "auto") assertEquals(await taken("old"), undefined);
       assertEquals(await taken("other"), undefined);
       assertEquals(
-        (await log.namesOf().all(signal)).map((held) => [held.id, held.name]),
+        (await log.namesOf().all(signal)).definitions.map((
+          held,
+        ) => [held.id, held.name]),
         [[id, name]],
       );
 
@@ -514,6 +516,10 @@ Deno.test("definitionNamesOf: a holder whose content is gone from storage keeps 
     log.contents.set(chunk(1).sha256, new ChunkMissingError("", "1"));
     await log.land(auto(id), save(id, "", { file: id, blob: chunk(1) }));
     assertEquals(await log.autoTaken("big"), undefined);
+    assertEquals(await log.names.all(signal), {
+      definitions: [],
+      unknown: [{ id, key: `auto-definitions/test/${id}.yaml` }],
+    });
     log.copies.set(auto(id).toString(), {
       applied: 1,
       files: { [`auto-definitions/test/${id}.yaml`]: "name: big\n" },
@@ -521,5 +527,6 @@ Deno.test("definitionNamesOf: a holder whose content is gone from storage keeps 
     assertEquals(await log.autoTaken("big"), "big");
     assertEquals(await log.authoredTaken("big"), "big");
     assertEquals(await log.autoTaken("other"), undefined);
+    assertEquals((await log.names.all(signal)).unknown, []);
   });
 });

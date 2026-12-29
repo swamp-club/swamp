@@ -289,10 +289,13 @@ export interface BehaviorNamesFinding {
   heldFiles: ReadonlyArray<
     { path: string; name: string | undefined; holderId?: string }
   >;
+  /** absent from a server that predates it */
+  unknown?: ReadonlyArray<{ id: string; key: string }>;
 }
 
 export function behaviorNamesPassed(finding: BehaviorNamesFinding): boolean {
   return finding.shared.length === 0 && finding.twoNames.length === 0 &&
+    (finding.unknown ?? []).length === 0 &&
     finding.heldFiles.length === 0;
 }
 
@@ -316,6 +319,9 @@ export function behaviorNamesFindingMessage(
       `${path} is not in the datastore: another behavior${
         holderId === undefined ? "" : ` (${holderId})`
       } has the name ${name}. 'swamp datastore config migrate' says how to take it over.`
+    ),
+    ...(finding.unknown ?? []).map(({ id, key }) =>
+      `Behavior ${id} needs repair: its stored content (${key}) is missing or damaged and this checkout has no copy, so its name is not known and another behavior may take it. Restore the datastore's content from a backup.`
     ),
   ].join(" ");
 }

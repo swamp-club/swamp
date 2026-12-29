@@ -2079,6 +2079,7 @@ Deno.test("doctorDatastores: names two behaviors hold, a behavior under two name
     }],
     twoNames: [{ id: "id-3", type: "a/b", names: ["new", "old"] }],
     heldFiles: [{ path: "models/x.yaml", name: "x", holderId: "id-4" }],
+    unknown: [{ id: "id-5", key: "auto-definitions/a/b/id-5.yaml" }],
   };
   const { data, health } = await check(finding);
   assertEquals([data, health.passed], [finding, false]);
@@ -2088,8 +2089,16 @@ Deno.test("doctorDatastores: names two behaviors hold, a behavior under two name
       "Behavior id-3 holds 2 names: new, old",
       "models/x.yaml is not in the datastore",
       "id-4",
+      "Behavior id-5 needs repair",
     ]
   ) assertStringIncludes(health.message, part);
+  const lost = await check({
+    shared: [],
+    twoNames: [],
+    heldFiles: [],
+    unknown: finding.unknown,
+  });
+  assertEquals(lost.health.passed, false);
 });
 
 async function replicaFinding(

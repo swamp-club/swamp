@@ -339,7 +339,9 @@ file cannot take such a name for itself. To take one over:
 
 `swamp doctor datastores` lists names that two behaviors already share, renames
 that were cut off, and `models/` files left out for a held name, each with its
-fix.
+fix. It also lists a behavior whose stored content is lost and that this
+checkout has no copy of: its name is not known, so another behavior may take it
+until the datastore's content is restored.
 
 ## Delete a Behavior
 

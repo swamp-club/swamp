@@ -68,6 +68,12 @@ export interface TakenName {
   readonly holderId: string;
 }
 
+/** a definition whose content neither the log nor this checkout's copy has */
+export interface UnknownName {
+  readonly id: string;
+  readonly key: string;
+}
+
 export interface DefinitionNames {
   /** every name the ops give a definition; none for a commit of anything else */
   namesIn(
@@ -93,7 +99,10 @@ export interface DefinitionNames {
     signal: AbortSignal,
   ): Promise<TakenName | undefined>;
   /** every live definition in both tiers, for a report */
-  all(signal: AbortSignal): Promise<readonly TieredDefinition[]>;
+  all(signal: AbortSignal): Promise<{
+    readonly definitions: readonly TieredDefinition[];
+    readonly unknown: readonly UnknownName[];
+  }>;
   /** brings what holds the name into this checkout's copy */
   catchUp(name: string, signal: AbortSignal): Promise<void>;
   /** the partitions were rebuilt in place, so nothing read of them stands */
@@ -271,7 +280,7 @@ export function definitionNamesOf(options: {
     if (warned.has(file)) return;
     warned.add(file);
     logger
-      .warn`The stored content of ${key} is missing or damaged, and this checkout has no copy of it, so the name it holds is not known and is not kept from other behaviors. Restore the datastore's content from a backup, or delete that behavior`;
+      .warn`The stored content of ${key} is missing or damaged, and this checkout has no copy of it, so the name it holds is not known and is not kept from other behaviors. Restore the datastore's content from a backup; 'swamp doctor datastores' lists every such behavior`;
   };
 
   /**
@@ -281,6 +290,7 @@ export function definitionNamesOf(options: {
   const filesOf = async (
     partition: PartitionKey,
     signal: AbortSignal,
+    unread: (partition: string, key: string) => void = warnUnread,
   ): Promise<readonly DefinitionFile[]> => {
     const own = partition.toString();
     const heads = commitStore.definitionHeads(namespace, [own]);
@@ -336,7 +346,7 @@ export function definitionNamesOf(options: {
       if (bytes === undefined) {
         if (facts.name !== undefined) {
           files.push({ key, id: "", ...facts, name: facts.name });
-        } else warnUnread(own, key);
+        } else unread(own, key);
         continue;
       }
       const declared = declaredIn(bytes, facts);
@@ -483,11 +493,18 @@ export function definitionNamesOf(options: {
     },
     async all(signal) {
       const found: TieredDefinition[] = [];
+      const unknown: UnknownName[] = [];
       const read = async (
         partition: string,
         tier: TieredDefinition["tier"],
       ) => {
-        const files = await filesOf(PartitionKey.parse(partition), signal);
+        const key = PartitionKey.parse(partition);
+        const files = await filesOf(key, signal, (_partition, file) => {
+          const { identity } = key;
+          if (identity.kind === "definition") {
+            unknown.push({ id: identity.id, key: file });
+          }
+        });
         found.push(...files.map((file) => ({ ...file, tier })));
       };
       for (const { partition } of commitStore.definitionHeads(namespace)) {
@@ -496,7 +513,7 @@ export function definitionNamesOf(options: {
       for (
         const partition of commitStore.authoredDefinitionPartitions(namespace)
       ) await read(partition, "authored");
-      return found;
+      return { definitions: found, unknown };
     },
     async catchUp(name, signal) {
       const named = configPartitionOf(name)?.toString();

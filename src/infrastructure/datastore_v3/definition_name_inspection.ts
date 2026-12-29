@@ -23,6 +23,7 @@ import {
   nameProblemsIn,
 } from "../../domain/datastore_v3/definition_claims.ts";
 import { getManagedConfigBase } from "../persistence/paths.ts";
+import type { UnknownName } from "./definition_name_claim.ts";
 import {
   planV3ConfigAdoption,
   type SkippedConfigFile,
@@ -32,6 +33,8 @@ import { v3DatastoreConfigOf, v3DatastoreFor } from "./v3_repo_context.ts";
 export interface BehaviorNameReport extends NameProblems {
   /** this repo's models/ files left out because their name is held */
   readonly heldFiles: readonly SkippedConfigFile[];
+  /** definitions whose content is lost, so their names are not kept */
+  readonly unknown: readonly UnknownName[];
 }
 
 /** read-only: this checkout's copy of the log, and its models/ files */
@@ -44,9 +47,10 @@ export async function inspectBehaviorNames(
   const { repoDir } = options;
   const location = await v3DatastoreConfigOf(repoDir, options.datastoreConfig);
   const { definitionNames } = v3DatastoreFor(repoDir, location);
-  const problems = nameProblemsIn(
-    await definitionNames.all(new AbortController().signal),
+  const { definitions, unknown } = await definitionNames.all(
+    new AbortController().signal,
   );
+  const problems = { ...nameProblemsIn(definitions), unknown };
   const configBase = getManagedConfigBase(repoDir);
   if (configBase === undefined) return { ...problems, heldFiles: [] };
   const plan = await planV3ConfigAdoption(repoDir, location, configBase);
