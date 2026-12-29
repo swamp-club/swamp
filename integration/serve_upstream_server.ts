@@ -74,6 +74,7 @@ export type ServeWorkerRequest =
     readonly refreshMethod?: boolean;
     /** serve opens its datastore as serve at this address, as `swamp serve` does */
     readonly servedAs?: string;
+    readonly namespace?: string;
     /** and claims it under that address */
     readonly claimed?: boolean;
   }
@@ -570,6 +571,9 @@ export function startUpstreamServeHost(
       {
         managedConfig: request.managedConfig === true,
         locks: (createLock) => new CountingLeases({ createLock }),
+        ...(request.namespace === undefined
+          ? {}
+          : { namespace: request.namespace }),
         ...(request.servedAs === undefined
           ? {}
           : { serveAddress: request.servedAs }),

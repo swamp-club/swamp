@@ -102,8 +102,11 @@ const QUERIES: Record<string, readonly [number, Label]> = {
   versionRowCounts: [1, HEALTH],
 };
 
+/** how many reads, which kind, and how many filters they need if fewer */
+type Read = readonly [reads: number, label: Label, filters?: number];
+
 /** who reads the rows of a helper or shared query above, which filter nothing */
-const SHARED_ROWS: Record<string, readonly [number, Label]> = {
+const SHARED_ROWS: Record<string, Read> = {
   // the store's and its snapshot's
   iterate: [2, "filtered"],
   iterateFiltered: [2, "filtered"],
@@ -127,11 +130,12 @@ const FOUND_FILE = "maintenance, because it looks at a file already found";
 const WRITE = "maintenance, because a save replaces the file it reads";
 
 /** where the definition repository reads a file, or takes an index's answer */
-const DEFINITION_READS: Record<string, readonly [number, Label]> = {
+const DEFINITION_READS: Record<string, Read> = {
   findById: [1, "filtered"],
   readFound: [1, "filtered"],
   holdsLeftover: [1, "filtered"],
-  locateAutoDefinitionById: [2, "filtered"],
+  // both reads go through one filter
+  locateAutoDefinitionById: [2, "filtered", 1],
   locateByIdInDir: [1, "filtered"],
   findByIdFromIndex: [1, "filtered"],
   lookUpInIndex: [1, "filtered"],
@@ -222,17 +226,20 @@ Deno.test("definition reads: every file or index read says whether it leaves out
   assertFiltered(source, DEFINITION_READS, /\bthis\.isLeftover\(/);
 });
 
-/** a holder labelled filtered has the filter itself, once per caller at least */
+/** a holder labelled filtered has the filter itself, for each of its reads */
 function assertFiltered(
   source: string,
-  reads: Record<string, readonly [number, Label]>,
+  reads: Record<string, Read>,
   filter: RegExp,
 ): void {
   const filters = countByHolder(source, filter);
   assertEquals(
-    Object.entries(reads).filter(([, [, label]]) => label === "filtered")
-      .map(([holder]) => holder).filter((holder) => !filters[holder]),
+    Object.entries(reads).filter((
+      [holder, [reads, label, filtersNeeded = reads]],
+    ) => label === "filtered" && (filters[holder] ?? 0) < filtersNeeded).map((
+      [holder],
+    ) => holder),
     [],
-    "labelled 'filtered', but the filter is not there",
+    "labelled 'filtered', but has fewer filters than reads",
   );
 }

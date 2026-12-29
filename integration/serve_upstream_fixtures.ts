@@ -180,6 +180,8 @@ export interface ServeOptions {
   readonly refreshMethod?: boolean;
   /** serve opens its datastore as serve at this address, as `swamp serve` does */
   readonly servedAs?: string;
+  /** the namespace of serve's checkout; none when absent */
+  readonly namespace?: string;
   /** and claims it under that address, as a team's serve may */
   readonly claimed?: boolean;
 }
@@ -252,6 +254,9 @@ async function startServe(options: ServeOptions): Promise<Serve> {
           ? {}
           : { checkpointIntervalMs: options.checkpointIntervalMs }),
         ...(options.refreshMethod === true ? { refreshMethod: true } : {}),
+        ...(options.namespace === undefined
+          ? {}
+          : { namespace: options.namespace }),
         ...(options.servedAs === undefined
           ? {}
           : { servedAs: options.servedAs }),

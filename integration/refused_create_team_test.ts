@@ -72,7 +72,11 @@ import {
   partitionOf,
 } from "../src/domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
-import { refusedDefinitionsOf } from "../src/infrastructure/persistence/refused_definitions.ts";
+import { ModelOutput } from "../src/domain/models/model_output.ts";
+import {
+  refusedDefinitionsOf,
+  setRefusedDefinitions,
+} from "../src/infrastructure/persistence/refused_definitions.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import {
   type Client,
@@ -384,7 +388,11 @@ interface Team {
   readonly reach: ServeRefusal;
 }
 
-function team(name: string, fn: (team: Team) => Promise<void>): void {
+function team(
+  name: string,
+  fn: (team: Team) => Promise<void>,
+  namespace?: string,
+): void {
   Deno.test({
     name,
     sanitizeOps: false,
@@ -392,6 +400,7 @@ function team(name: string, fn: (team: Team) => Promise<void>): void {
     fn: () =>
       withScratch(async (scratch) => {
         const serve = await scratch.serve({
+          ...(namespace === undefined ? {} : { namespace }),
           grants: [
             ...MEMBER,
             ...MEMBER.map((grant) => ({ ...grant, user: "bob" })),
@@ -1094,4 +1103,46 @@ team(
       },
     );
   },
+);
+
+team(
+  "a member's checkout in a namespace keeps its runs where refused creates are hidden by that namespace (swamp-club#6615)",
+  async ({ alice }) => {
+    const marker = join(alice.client.repoDir, ".swamp.yaml");
+    const text = await Deno.readTextFile(marker);
+    await Deno.writeTextFile(
+      marker,
+      text.replace(/^datastore:\n/m, "datastore:\n  namespace: infra\n"),
+    );
+    await alice.command(({ repoDir, repoContext }) => {
+      const { outputRepo, unifiedDataRepo, definitionRepo } = repoContext;
+      assertEquals(unifiedDataRepo.namespace, "infra");
+      const id = createDefinitionId(crypto.randomUUID());
+      const output = ModelOutput.create({
+        definitionId: id,
+        methodName: "go",
+        provenance: {
+          definitionHash: "h",
+          modelVersion: "2026.01.01.1",
+          triggeredBy: "manual",
+        },
+      });
+      const path = outputRepo.getPath(TYPE, "go", output);
+      assertEquals(
+        path.startsWith(join(repoDir, ".swamp", "infra", "outputs")),
+        true,
+        path,
+      );
+      const none = { ids: new Set<string>(), withoutData: new Set<string>() };
+      const ids = new Set<string>([id]);
+      setRefusedDefinitions(repoDir, "infra", { ids, withoutData: ids });
+      try {
+        assertEquals(definitionRepo.runRefusal!(id) !== undefined, true);
+      } finally {
+        setRefusedDefinitions(repoDir, "infra", none);
+      }
+      return Promise.resolve();
+    });
+  },
+  "infra",
 );

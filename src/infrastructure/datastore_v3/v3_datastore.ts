@@ -1504,13 +1504,19 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
                 : {}),
             }, { fence, writer, forwarded: true, signal });
           } finally {
-            // also after a resend cut short, which may have refused some
-            await refreshRefusedDefinitions({
-              repoDir,
-              namespace,
-              commitStore,
-              outbox,
-            });
+            // also after a resend cut short, which may have refused some; its
+            // own error is the one to report
+            try {
+              await refreshRefusedDefinitions({
+                repoDir,
+                namespace,
+                commitStore,
+                outbox,
+              });
+            } catch (refreshError) {
+              logger
+                .debug`Could not read which creates were refused after a resend: ${refreshError}`;
+            }
           }
         },
         rebuildReadModel: async (since, signal) => {
