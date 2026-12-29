@@ -4017,6 +4017,13 @@ first. Nothing already stored is changed: two definitions an older swamp left
 under one name both stay, can be edited and deleted, and are listed by
 `doctor datastores`. The authored one still answers to the name.
 
+What the log cannot show is judged by this checkout's copy: a commit whose body
+no longer reads, or content missing or damaged in storage. The copy counts for a
+damaged commit it applied before the damage; one it never applied leaves the
+name with whichever of the copy and the rest of the log holds it. No other name
+is blocked. A file stored under its id whose content neither has is warned of,
+and its name is not kept.
+
 An older swamp writing straight to the datastore, or an older serve, does not
 apply the rule.
 

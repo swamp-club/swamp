@@ -46,7 +46,12 @@ import {
 } from "../src/libswamp/models/create.ts";
 import { createModelEditDeps, modelEdit } from "../src/libswamp/models/edit.ts";
 import type { ModelType } from "../src/domain/models/model_type.ts";
-import { createAdminGrantStore } from "../src/domain/access/admin_materializer.ts";
+import { DatabaseSync } from "node:sqlite";
+import { partitionOf } from "../src/domain/datastore_v3/partition_key.ts";
+import {
+  createAdminGrantStore,
+  materializeAdmins,
+} from "../src/domain/access/admin_materializer.ts";
 import { GRANT_MODEL_TYPE } from "../src/domain/models/access/grant_model.ts";
 import { withV3RowRepos } from "./usecase_v3_fixtures.ts";
 
@@ -631,5 +636,42 @@ direct(
       undo.forEach((restore) => restore());
     }
     assertEquals((await here.holders("at-once")).length, 1);
+  },
+);
+
+direct(
+  "a behavior whose stored commit is damaged keeps its name, others are still created, and serve's grants still start",
+  async (here) => {
+    const kept = named("kept");
+    await here.create(kept);
+    await here.catchUp();
+    const db = new DatabaseSync(here.v3.commitsDbPath);
+    try {
+      const { changes } = db.prepare(
+        "UPDATE commits SET body = 'damaged' WHERE partition = ?",
+      ).run(partitionOf({ kind: "definition", id: kept.id }).toString());
+      assertEquals(Number(changes), 1);
+    } finally {
+      db.close();
+    }
+    here.v3.definitionNames.forget();
+
+    await here.create(named("fresh"));
+    await here.author(named("written"));
+    for (const save of ["create", "author"] as const) {
+      await assertRejects(
+        () => here[save](named("kept")),
+        DefinitionNameTakenError,
+      );
+    }
+    const store = createAdminGrantStore(
+      here.context.definitionRepo,
+      here.auto,
+      here.context.unifiedDataRepo,
+    );
+    const { created } = await here.stale(() =>
+      materializeAdmins("token", ["user:root"], store)
+    );
+    assertEquals(created, 1);
   },
 );

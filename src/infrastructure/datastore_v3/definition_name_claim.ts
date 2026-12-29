@@ -39,11 +39,20 @@ import {
 } from "../../domain/datastore_v3/partition_key.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import { definitionNameLockKey, PartitionLocks } from "./partition_locks.ts";
-import type { LogMark, SqliteCommitStore } from "./sqlite_commit_store.ts";
+import type {
+  DefinitionOpRow,
+  LogMark,
+  SqliteCommitStore,
+} from "./sqlite_commit_store.ts";
+import { CommitStoreCorruptError } from "../../domain/datastore_v3/commit_store.ts";
+import { getSwampLogger } from "../logging/logger.ts";
+import type { OutboxEntry } from "../../domain/datastore_v3/commit_outbox.ts";
 import type { SqliteReadModel } from "./sqlite_read_model.ts";
 
 const UUID_FILE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.yaml$/i;
+
+const logger = getSwampLogger(["datastore", "v3", "names"]);
 
 export type ContentReader = (
   blob: BlobRef,
@@ -108,6 +117,8 @@ interface HeldFile {
 interface KeptPartition {
   readonly seq: number;
   readonly files: ReadonlyMap<string, HeldFile>;
+  /** the last commit the log cannot show: `files` is not to be believed */
+  readonly damagedAt?: number;
 }
 
 interface Kept {
@@ -131,7 +142,12 @@ export function definitionNamesOf(options: {
   >;
   readonly readModel: Pick<
     SqliteReadModel,
-    "catchUp" | "catchUpPartition" | "isComplete"
+    | "appliedSeq"
+    | "catchUp"
+    | "catchUpPartition"
+    | "isComplete"
+    | "liveKeysUnder"
+    | "recordBytes"
   >;
   readonly readContent: ContentReader;
   /** a team member's copy, whose partitions are replaced one at a time */
@@ -139,6 +155,7 @@ export function definitionNamesOf(options: {
 }): DefinitionNames {
   const { datastorePath, namespace, commitStore, readModel } = options;
   let kept: Kept | undefined;
+  const warned = new Set<string>();
 
   const readPartitions = (
     heads: readonly {
@@ -149,6 +166,7 @@ export function definitionNamesOf(options: {
     known: ReadonlyMap<string, KeptPartition>,
   ): Map<string, KeptPartition> => {
     const files = new Map<string, Map<string, HeldFile>>();
+    const damaged = new Map<string, number>();
     const after: { partition: string; seq: number }[] = [];
     const whole: string[] = [];
     for (const { partition, seq, compacted } of heads) {
@@ -156,6 +174,9 @@ export function definitionNamesOf(options: {
       if (before !== undefined && before.seq >= compacted && before.seq < seq) {
         files.set(partition, new Map(before.files));
         after.push({ partition, seq: before.seq });
+        if (before.damagedAt !== undefined) {
+          damaged.set(partition, before.damagedAt);
+        }
       } else {
         files.set(partition, new Map());
         whole.push(partition);
@@ -168,11 +189,7 @@ export function definitionNamesOf(options: {
       ) files.get(row.partition)!.set(row.key, heldFile(row));
     }
     for (const op of commitStore.definitionOpsAfter(namespace, after)) {
-      if (op.kind === null) {
-        throw new Error(
-          `Commit ${op.seq} of partition ${op.partition} cannot be read, so whether a definition's name is free cannot be told`,
-        );
-      }
+      if (hidesAFile(op)) damaged.set(op.partition, op.seq);
       if (op.key === null) continue;
       if (op.kind === "put") {
         files.get(op.partition)!.set(op.key, heldFile({ ...op, key: op.key }));
@@ -181,10 +198,11 @@ export function definitionNamesOf(options: {
       }
     }
     return new Map(
-      heads.map(({ partition, seq }) => [
-        partition,
-        { seq, files: files.get(partition)! },
-      ]),
+      heads.map(({ partition, seq }) => [partition, {
+        seq,
+        files: files.get(partition)!,
+        damagedAt: damaged.get(partition),
+      }]),
     );
   };
 
@@ -243,7 +261,23 @@ export function definitionNamesOf(options: {
     }
   };
 
-  /** the definition files a partition holds at the head */
+  /** the copy's own file, when its bytes are the ones recorded */
+  const copyOf = async (partition: PartitionKey, key: string) =>
+    (await readModel.recordBytes(namespace, partition, key))?.bytes;
+
+  /** a file no copy of which can be read here: it blocks only itself */
+  const warnUnread = (partition: string, key: string) => {
+    const file = `${partition} ${key}`;
+    if (warned.has(file)) return;
+    warned.add(file);
+    logger
+      .warn`The stored content of ${key} is missing or damaged, and this checkout has no copy of it, so the name it holds is not known and is not kept from other behaviors. Restore the datastore's content from a backup, or delete that behavior`;
+  };
+
+  /**
+   * the definition files a partition holds at the head. What the log cannot
+   * show, a commit's body or a file's content, this checkout's copy shows
+   */
   const filesOf = async (
     partition: PartitionKey,
     signal: AbortSignal,
@@ -259,20 +293,36 @@ export function definitionNamesOf(options: {
     for (const row of commitStore.baseDefinitionRecords(namespace, [own])) {
       rows.set(row.key, row);
     }
-    for (
-      const op of commitStore.definitionOpsAfter(namespace, [{
-        partition: own,
-        seq: compacted,
-      }])
-    ) {
-      if (op.kind === null) {
-        throw new Error(
-          `Commit ${op.seq} of partition ${own} cannot be read, so whether a definition's name is free cannot be told`,
-        );
+    let ops = commitStore.definitionOpsAfter(namespace, [{
+      partition: own,
+      seq: compacted,
+    }]);
+    const damagedAt = ops.findLast(hidesAFile)?.seq;
+    const copied = new Set<string>();
+    if (damagedAt !== undefined) {
+      const applied = await readModel.appliedSeq(namespace, partition);
+      for (
+        const key of await readModel.liveKeysUnder(namespace, partition, "")
+      ) copied.add(key);
+      // applied before it was damaged, so the copy knows what it said; when it
+      // was not, a name is held by either
+      if (applied >= damagedAt) {
+        rows.clear();
+        ops = ops.filter(({ seq }) => seq > applied);
       }
+    }
+    for (const op of ops) {
       if (op.key === null) continue;
-      if (op.kind === "put") rows.set(op.key, op);
-      else if (op.kind === "tombstone") rows.delete(op.key);
+      if (op.kind === "put") {
+        rows.set(op.key, op);
+        copied.delete(op.key);
+      } else if (op.kind === "tombstone") {
+        rows.delete(op.key);
+        copied.delete(op.key);
+      }
+    }
+    for (const key of copied) {
+      if (!rows.has(key)) rows.set(key, { inline: null, blob: null });
     }
     const files: DefinitionFile[] = [];
     for (const [key, row] of rows) {
@@ -280,13 +330,13 @@ export function definitionNamesOf(options: {
       if (facts === undefined) continue;
       const bytes = row.inline !== null
         ? bytesOf(row.inline)
-        : row.blob !== null
-        ? await contentOf(BlobRef.fromJSON(JSON.parse(row.blob)), signal)
-        : undefined;
+        : (row.blob !== null
+          ? await contentOf(BlobRef.fromJSON(JSON.parse(row.blob)), signal)
+          : undefined) ?? await copyOf(partition, key);
       if (bytes === undefined) {
         if (facts.name !== undefined) {
           files.push({ key, id: "", ...facts, name: facts.name });
-        }
+        } else warnUnread(own, key);
         continue;
       }
       const declared = declaredIn(bytes, facts);
@@ -346,17 +396,32 @@ export function definitionNamesOf(options: {
         return { partition: named.toString(), id: held.id };
       }
     }
-    for (const [other, { files }] of refresh()) {
+    for (const [other, { files, damagedAt }] of refresh()) {
       if (other === own) continue;
-      const id = PartitionKey.parse(other).identity;
+      const key = PartitionKey.parse(other);
+      const id = key.identity;
       if (id.kind !== "definition") continue;
+      if (damagedAt !== undefined) {
+        const held = (await filesOf(key, signal)).some((held) =>
+          holdsNameAgainst(claim, held)
+        );
+        if (held) return { partition: other, id: id.id };
+        continue;
+      }
       for (const file of files.values()) {
-        if (file.name === undefined && file.blob !== undefined) {
+        let name = file.name;
+        if (name === undefined && file.blob !== undefined) {
           const bytes = await contentOf(file.blob, signal);
-          file.name = (bytes && nameIn(bytes)) ?? "";
+          // only what the log said is kept: the copy's file may change
+          if (bytes !== undefined) name = file.name = nameIn(bytes) ?? "";
+          else {
+            const copy = await copyOf(key, file.key);
+            if (copy === undefined) warnUnread(other, file.key);
+            else name = nameIn(copy);
+          }
         }
         if (
-          file.name === claim.name &&
+          name === claim.name &&
           holdsNameAgainst(claim, {
             id: id.id,
             type: autoTypeOf(file.key),
@@ -369,14 +434,21 @@ export function definitionNamesOf(options: {
   };
 
   const bring = async (partition: string, signal: AbortSignal) => {
-    await readModel.catchUpPartition(
-      namespace,
-      PartitionKey.parse(partition),
-      signal,
-    );
-    // a partition folded by a compaction loads the whole base, which leaves the
-    // index incomplete until the feed past it is applied
-    if (!readModel.isComplete()) await readModel.catchUp(signal);
+    try {
+      await readModel.catchUpPartition(
+        namespace,
+        PartitionKey.parse(partition),
+        signal,
+      );
+      // a partition folded by a compaction loads the whole base, which leaves
+      // the index incomplete until the feed past it is applied
+      if (!readModel.isComplete()) await readModel.catchUp(signal);
+    } catch (error) {
+      // the refusal stands without it: the copy goes no further than the damage
+      if (!(error instanceof CommitStoreCorruptError)) throw error;
+      logger
+        .debug`Could not bring ${partition}, which holds a name, into this checkout: ${error}`;
+    }
   };
 
   return {
@@ -432,10 +504,11 @@ export function definitionNamesOf(options: {
         named !== undefined &&
         commitStore.definitionHeads(namespace, [named]).length > 0
       ) await bring(named, signal);
-      for (const [partition, { files }] of [...refresh()]) {
-        const declares = [...files.values()].some((file) =>
-          file.name === undefined || file.name === name
-        );
+      for (const [partition, { files, damagedAt }] of [...refresh()]) {
+        const declares = damagedAt !== undefined ||
+          [...files.values()].some((file) =>
+            file.name === undefined || file.name === name
+          );
         if (declares) await bring(partition, signal);
       }
     },
@@ -450,6 +523,47 @@ export function definitionNamesOf(options: {
         fn,
       ),
   };
+}
+
+/** a body that reads as no commit, or an op that does not say which file */
+function hidesAFile({ kind, key }: DefinitionOpRow): boolean {
+  return kind === null ||
+    (key === null && (kind === "put" || kind === "tombstone"));
+}
+
+/**
+ * the id of the behavior a commit creates, in either tier. Moving a behavior a
+ * run created into an authored file creates nothing: `exists` says so
+ */
+export async function behaviorCreatedBy(
+  { base, commit }: Pick<OutboxEntry, "base" | "commit">,
+  read: ((blob: BlobRef) => Promise<Uint8Array | undefined>) | undefined,
+  exists: (partition: PartitionKey) => Promise<boolean>,
+): Promise<string | undefined> {
+  const { identity } = commit.partition;
+  if (identity.kind === "definition") {
+    return base.seq === 0 ? identity.id : undefined;
+  }
+  if (identity.kind !== "config" || identity.definitionKind !== "model") {
+    return undefined;
+  }
+  for (const op of commit.ops) {
+    if (op.kind !== "put" || op.intent.kind !== "definition.create") continue;
+    let id: string | undefined;
+    try {
+      const bytes = "inline" in op.content
+        ? bytesOf(op.content.inline)
+        : await read?.(op.content.blob);
+      id = bytes && textOf(parsedIn(bytes)?.id);
+      if (id === undefined) continue;
+      if (!await exists(partitionOf({ kind: "definition", id }))) return id;
+    } catch (error) {
+      // it cannot be sent either, so its own refusal is what is reported
+      logger
+        .debug`Could not read which behavior ${commit.partition.toString()} creates: ${error}`;
+    }
+  }
+  return undefined;
 }
 
 function holdsDefinitions({ identity }: PartitionKey): boolean {

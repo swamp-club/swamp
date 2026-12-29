@@ -88,6 +88,7 @@ import {
 } from "./serve_upstream_errors.ts";
 import { emitServeOfflineNotice } from "./serve_offline.ts";
 import { CommitNotTriedError } from "./commit_log_unit_of_work.ts";
+import { behaviorCreatedBy } from "./definition_name_claim.ts";
 import { withSpan } from "../tracing/tracer.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "offline"]);
@@ -121,6 +122,7 @@ export interface OfflineFlushPort {
   ): Promise<readonly PromiseSettledResult<unknown>[] | undefined>;
   encodeMetadata(metadata: DataMetadata): Uint8Array;
   storeChunks(namespace: string, bytes: Uint8Array): Promise<BlobRef>;
+  readContent?(blob: BlobRef): Promise<Uint8Array>;
   mark(
     keys: readonly OutboxKey[],
     state: OutboxEntryState,
@@ -503,7 +505,7 @@ class UnlandedCreates {
   readonly #createdBy = new Map<string, string[]>();
 
   static async of(
-    port: Pick<OfflineFlushPort, "head">,
+    port: Pick<OfflineFlushPort, "head" | "readContent">,
     entries: readonly OutboxEntry[],
   ): Promise<UnlandedCreates> {
     const creates = new UnlandedCreates();
@@ -511,22 +513,25 @@ class UnlandedCreates {
       const entry of [...entries].sort((a, b) => a.sequence - b.sequence)
     ) {
       const { commit } = entry;
-      const { identity } = commit.partition;
-      // changes queued after a create share its base, so the first one is it
+      const exists = async (partition: PartitionKey) =>
+        await port.head(commit.namespace, partition) > 0;
+      const id = await behaviorCreatedBy(entry, port.readContent, exists);
+      // changes queued after a create share its base, so the first one is it.
+      // An authored name's partition may have moved for another behavior
       if (
-        identity.kind !== "definition" || entry.base.seq !== 0 ||
-        creates.#byId.has(identity.id) ||
-        await port.head(commit.namespace, commit.partition) > 0
+        id === undefined || creates.#byId.has(id) ||
+        (commit.partition.identity.kind === "definition" &&
+          await exists(commit.partition))
       ) {
         continue;
       }
-      creates.#creates.set(commit.txnId, identity.id);
+      creates.#creates.set(commit.txnId, id);
       const ids = creates.#createdBy.get(entry.unitId);
       if (ids === undefined) {
-        creates.#createdBy.set(entry.unitId, [identity.id]);
-      } else ids.push(identity.id);
+        creates.#createdBy.set(entry.unitId, [id]);
+      } else ids.push(id);
       creates.#byId.set(
-        identity.id,
+        id,
         entry.state === "rejected" && !isRetryableRejection(entry)
           ? behindRefused(entry.stateReason)
           : { kind: "waiting", reason: "create-not-landed" },

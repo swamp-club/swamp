@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
 import {
@@ -34,6 +35,7 @@ import {
   definitionNamesOf,
 } from "./definition_name_claim.ts";
 import { SqliteCommitStore } from "./sqlite_commit_store.ts";
+import type { SqliteReadModel } from "./sqlite_read_model.ts";
 
 const signal = new AbortController().signal;
 const auto = (id: string) => partitionOf({ kind: "definition", id });
@@ -112,7 +114,7 @@ async function withLog(
   const dir = await Deno.makeTempDir();
   const store = SqliteCommitStore.open(join(dir, "commits.db"));
   try {
-    await fn(logOf(store));
+    await fn(logOf(store, join(dir, "commits.db")));
   } finally {
     await store.close();
     // Windows may hold the file a moment longer
@@ -122,7 +124,7 @@ async function withLog(
   }
 }
 
-function logOf(store: SqliteCommitStore) {
+function logOf(store: SqliteCommitStore, path: string) {
   const seqs = new Map<string, number>();
   const caughtUp: string[] = [];
   const reads: string[] = [];
@@ -134,6 +136,11 @@ function logOf(store: SqliteCommitStore) {
       ? Promise.reject(content)
       : Promise.resolve(new TextEncoder().encode(content));
   };
+  /** this checkout's read model: the seq it applied, and its files */
+  const copies = new Map<
+    string,
+    { readonly applied: number; readonly files: Record<string, string> }
+  >();
   const namesOf = (isCopy = false) =>
     definitionNamesOf({
       datastorePath: "/ds",
@@ -146,6 +153,26 @@ function logOf(store: SqliteCommitStore) {
           return Promise.resolve({ applied: 1, cursor: 0 });
         },
         isComplete: () => true,
+        appliedSeq: (_namespace, partition) =>
+          Promise.resolve(copies.get(partition.toString())?.applied ?? 0),
+        liveKeysUnder: (_namespace, partition) =>
+          Promise.resolve(
+            Object.keys(copies.get(partition.toString())?.files ?? {}),
+          ),
+        recordBytes: (_namespace, partition, key) => {
+          const text = copies.get(partition.toString())?.files[key];
+          return Promise.resolve(
+            text === undefined ? undefined : {
+              record: {
+                sha256: "",
+                writer: undefined,
+              } as unknown as NonNullable<
+                Awaited<ReturnType<SqliteReadModel["recordBytes"]>>
+              >["record"],
+              bytes: new TextEncoder().encode(text),
+            },
+          );
+        },
       },
       readContent,
       isCopy,
@@ -156,8 +183,20 @@ function logOf(store: SqliteCommitStore) {
     names,
     namesOf,
     caughtUp,
+    copies,
     reads,
     contents,
+    /** the stored body of a commit no longer reads as one */
+    damage(partition: ReturnType<typeof auto>, seq: number) {
+      const db = new DatabaseSync(path);
+      try {
+        db.prepare(
+          "UPDATE commits SET body = 'damaged' WHERE partition = ? AND seq = ?",
+        ).run(partition.toString(), seq);
+      } finally {
+        db.close();
+      }
+    },
     async land(
       partition: ReturnType<typeof auto>,
       ...ops: (Op | Promise<Op>)[]
@@ -391,5 +430,96 @@ Deno.test("definitionNamesOf: what it keeps between checks answers as a fresh re
         assertEquals(held, [fresh, fresh], `step ${step}, name ${claimed}`);
       }
     }
+  });
+});
+
+for (const tier of ["auto", "authored"] as const) {
+  Deno.test(`definitionNamesOf: a commit whose body cannot be read (${tier}) blocks no other name, and what it said is judged by the copy that applied it (swamp-club#6580)`, async () => {
+    await withLog(async (log) => {
+      const id = crypto.randomUUID();
+      const [partition, first] = tier === "auto"
+        ? [auto(id), save(id, "old")]
+        : [config("old"), author(id, "old")];
+      await log.land(partition, first);
+      await log.land(partition, tier === "auto" ? save(id, "new") : first);
+      log.damage(partition, 2);
+      const taken = async (name: string) => {
+        const mine = crypto.randomUUID();
+        return (await log.namesOf().taken(
+          auto(mine),
+          [await save(mine, name)],
+          signal,
+        ))?.name;
+      };
+      // not applied here: what the rest of the log says still holds
+      assertEquals(await taken("old"), "old");
+      assertEquals(await taken("other"), undefined);
+
+      // the body was a rename, or an edit
+      const [name, key] = tier === "auto"
+        ? ["new", "auto-definitions/test/new.yaml"]
+        : ["old", `config/models/test/${id}.yaml`];
+      log.copies.set(partition.toString(), {
+        applied: 2,
+        files: { [key]: `id: ${id}\nname: ${name}\n` },
+      });
+      assertEquals(await taken(name), name);
+      if (tier === "auto") assertEquals(await taken("old"), undefined);
+      assertEquals(await taken("other"), undefined);
+      assertEquals(
+        (await log.namesOf().all(signal)).map((held) => [held.id, held.name]),
+        [[id, name]],
+      );
+
+      // the body was its delete
+      log.copies.set(partition.toString(), { applied: 2, files: {} });
+      assertEquals(await taken(name), undefined);
+
+      // and a readable commit after it is judged by the log
+      await log.land(partition, first);
+      assertEquals(await taken("old"), "old");
+    });
+  });
+}
+
+Deno.test("definitionNamesOf: a damaged commit another check has read past stays judged by the copy (swamp-club#6580)", async () => {
+  await withLog(async (log) => {
+    const id = crypto.randomUUID();
+    await log.land(auto(id), save(id, "one"));
+    log.damage(auto(id), 1);
+    log.copies.set(auto(id).toString(), {
+      applied: 1,
+      files: { "auto-definitions/test/one.yaml": `name: one\n` },
+    });
+    assertEquals(await log.autoTaken("one"), "one");
+    await log.land(
+      auto(id),
+      putOp({
+        intent: createIntent({
+          kind: "auto-definition.save",
+          autoDefinition: { id },
+        }),
+        key: RecordKey.create("auto-definitions/test/two.yaml"),
+        inline: btoa("name: two\n"),
+      }),
+    );
+    assertEquals(await log.autoTaken("one"), "one");
+    assertEquals(await log.autoTaken("two"), "two");
+  });
+});
+
+Deno.test("definitionNamesOf: a holder whose content is gone from storage keeps its name by the copy's file, and one with no copy blocks no other name (swamp-club#6580)", async () => {
+  await withLog(async (log) => {
+    const id = crypto.randomUUID();
+    log.contents.set(chunk(1).sha256, new ChunkMissingError("", "1"));
+    await log.land(auto(id), save(id, "", { file: id, blob: chunk(1) }));
+    assertEquals(await log.autoTaken("big"), undefined);
+    log.copies.set(auto(id).toString(), {
+      applied: 1,
+      files: { [`auto-definitions/test/${id}.yaml`]: "name: big\n" },
+    });
+    assertEquals(await log.autoTaken("big"), "big");
+    assertEquals(await log.authoredTaken("big"), "big");
+    assertEquals(await log.autoTaken("other"), undefined);
   });
 });

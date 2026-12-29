@@ -1671,17 +1671,39 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    */
   partitionState(namespace: string, key: PartitionKey): Promise<Partition> {
     if (this.#closed) return Promise.reject(closedError());
-    return this.#enqueue(async () => {
-      let partition = await this.#partition(namespace, key);
-      const head = this.#selectHead.get(namespace, key.toString()) as
-        | { seq: number }
-        | undefined;
-      if ((head?.seq ?? 0) !== partition.seq) {
-        this.#cache.delete(cacheKeyOf(namespace, key.toString()));
-        partition = await this.#partition(namespace, key);
-      }
-      return Partition.restore(key, partition.snapshot(), () => false);
-    });
+    return this.#enqueue(async () =>
+      Partition.restore(
+        key,
+        (await this.#partitionAtHead(namespace, key)).snapshot(),
+        () => false,
+      )
+    );
+  }
+
+  /** the partition's live records under a prefix, at the head */
+  liveRecordKeys(
+    namespace: string,
+    key: PartitionKey,
+    prefix: string,
+  ): Promise<readonly string[]> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(async () =>
+      (await this.#partitionAtHead(namespace, key)).recordKeys()
+        .filter((record) => record.startsWith(prefix))
+    );
+  }
+
+  async #partitionAtHead(
+    namespace: string,
+    key: PartitionKey,
+  ): Promise<Partition> {
+    const partition = await this.#partition(namespace, key);
+    const head = this.#selectHead.get(namespace, key.toString()) as
+      | { seq: number }
+      | undefined;
+    if ((head?.seq ?? 0) === partition.seq) return partition;
+    this.#cache.delete(cacheKeyOf(namespace, key.toString()));
+    return await this.#partition(namespace, key);
   }
 
   /**

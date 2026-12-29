@@ -286,6 +286,38 @@ direct(
   },
 );
 
+direct(
+  "a process that runs again removes an older copy once, though it has not caught up since",
+  async (at) => {
+    const behavior = named("again");
+    await at.evaluateOlder(behavior, false);
+    await at.v3.catchUp();
+    const { commitStore, namespace } = at.v3;
+    const partition = partitionOf({
+      kind: "model",
+      type: at.type,
+      id: behavior.id,
+    });
+    const seqs: number[] = [];
+    for (const from of ["1", "2", "3"]) {
+      // no catch-up first: a serve or a workflow does not make one per run
+      await runInRootUnitOfWork(
+        at.context,
+        { flush: undefined },
+        () =>
+          at.context.evaluatedDefinitionRepo.save(
+            at.type,
+            changed(behavior, { from }),
+            undefined,
+          ),
+      );
+      seqs.push((await commitStore.head(namespace, partition)).seq);
+    }
+    // the first run's evaluation and the removal, then one commit per run
+    assertEquals(seqs, [3, 4, 5]);
+  },
+);
+
 const removals = { fail: false };
 
 /** fails the commits that only remove evaluated copies, while asked to */

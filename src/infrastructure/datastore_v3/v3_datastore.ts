@@ -1634,6 +1634,12 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               JSON.parse(JSON.stringify(metadata)) as Record<string, unknown>,
             ),
           ),
+        readContent: async (blob) =>
+          new Uint8Array(
+            await new Response(
+              chunkStore.read(unitNamespace, blob, lifetime.signal),
+            ).arrayBuffer(),
+          ),
         storeChunks: async (_ns, bytes) => {
           const batch = chunkStore.beginBatch(unitNamespace);
           try {
@@ -3038,7 +3044,9 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       ): Promise<readonly string[]> => {
         const { identity } = partition;
         if (identity.kind !== "model") return [];
-        return (await readModel.liveKeysUnder(
+        // the log's, as the read model learns of this process's commits only at
+        // its next catch-up
+        return (await commitStore.liveRecordKeys(
           unitNamespace.toString(),
           partition,
           "definitions-evaluated/",

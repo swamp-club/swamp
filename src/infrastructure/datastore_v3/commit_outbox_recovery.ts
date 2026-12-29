@@ -62,7 +62,10 @@ import {
   ServePartitionUnreadableError,
 } from "./serve_upstream_errors.ts";
 import { carryOfLanded } from "../../domain/datastore_v3/offline_rebase.ts";
-import type { DefinitionNames } from "./definition_name_claim.ts";
+import {
+  behaviorCreatedBy,
+  type DefinitionNames,
+} from "./definition_name_claim.ts";
 import { flushOfflineEntries, type OfflineFlushPort } from "./offline_flush.ts";
 import type { SqliteCommitStore } from "./sqlite_commit_store.ts";
 
@@ -78,7 +81,9 @@ export interface OutboxRecoveryTarget {
         leaseId: string | undefined,
       ) => Promise<unknown>;
     };
-  readonly chunkStore: Pick<ChunkStore, "missing" | "syncStored">;
+  readonly chunkStore:
+    & Pick<ChunkStore, "missing" | "syncStored">
+    & Partial<Pick<ChunkStore, "read">>;
   readonly offline?: OfflineFlushPort;
   readonly definitionNames?: DefinitionNames;
 }
@@ -280,6 +285,23 @@ export async function recoverCommitOutbox(
     );
   }
 
+  const createdId = ({ base, commit }: OutboxEntry) =>
+    behaviorCreatedBy(
+      { base, commit },
+      async (blob) =>
+        target.chunkStore.read === undefined ? undefined : new Uint8Array(
+          await new Response(
+            target.chunkStore.read(
+              commit.namespace as Namespace,
+              blob,
+              signal,
+            ),
+          ).arrayBuffer(),
+        ),
+      async (partition) =>
+        (await target.commitStore.headIdentity(commit.namespace, partition))
+          .seq > 0,
+    );
   let remaining = [...plan.sends];
   let deferred = 0;
   let damaged = 0;
@@ -297,7 +319,12 @@ export async function recoverCommitOutbox(
     if (outcome.kind === "rejected") {
       // kept with its code, and its partition waits with it, as a deferred
       // entry's does
-      const withIt = dropsAfterRefusal(entry, remaining);
+      const withIt = dropsAfterRefusal(
+        entry,
+        remaining,
+        undefined,
+        await createdId(entry),
+      );
       remaining = remaining.filter((other) => !withIt.includes(other));
       deferredPartitions.add(commit.partition.toString());
       await outbox.markState(
@@ -320,7 +347,12 @@ export async function recoverCommitOutbox(
       // Left for a later recovery, and marked so the floor never drops it.
       // Its unit's run entries wait with it: a run record never lands
       // without the data commit it names.
-      const withIt = dropsAfterRefusal(entry, remaining);
+      const withIt = dropsAfterRefusal(
+        entry,
+        remaining,
+        undefined,
+        await createdId(entry),
+      );
       remaining = remaining.filter((other) => !withIt.includes(other));
       deferredPartitions.add(commit.partition.toString());
       for (const other of withIt) {
@@ -349,7 +381,12 @@ export async function recoverCommitOutbox(
       outcome.detail,
       unreadable.has(entry),
     );
-    const withIt = dropsAfterRefusal(entry, remaining, outcome.reason);
+    const withIt = dropsAfterRefusal(
+      entry,
+      remaining,
+      outcome.reason,
+      await createdId(entry),
+    );
     remaining = remaining.filter((other) => !withIt.includes(other));
     for (const other of withIt) await drop(other, "unit-dropped");
   }

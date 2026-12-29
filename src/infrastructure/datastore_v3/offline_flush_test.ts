@@ -24,6 +24,7 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { ModelChanges } from "../../domain/datastore_v3/repository_changes.ts";
+import { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
 import { Commit } from "../../domain/datastore_v3/commit.ts";
 import { createIntent } from "../../domain/datastore_v3/intent.ts";
 import { putOp } from "../../domain/datastore_v3/op.ts";
@@ -150,9 +151,8 @@ class FakePort implements OfflineFlushPort {
   partitionCommits(): Promise<readonly Commit[]> {
     return Promise.resolve(this.commits);
   }
-  head(): Promise<number> {
-    return Promise.resolve(this.history.partition.seq);
-  }
+  head: OfflineFlushPort["head"] = () =>
+    Promise.resolve(this.history.partition.seq);
   readonly sentSeqs: number[] = [];
   send(commit: Commit, leaseId: string | undefined): Promise<unknown> {
     this.sentSeqs.push(commit.seq);
@@ -163,6 +163,7 @@ class FakePort implements OfflineFlushPort {
     return Promise.resolve();
   }
   encodeMetadata = encodeMetadata;
+  readContent?: (blob: BlobRef) => Promise<Uint8Array>;
   storeChunks(): never {
     throw new Error("the fixtures inline everything");
   }
@@ -1040,8 +1041,8 @@ Deno.test("flushOfflineEntries: a block built on a stale head is refused, its en
   // the block reads a head one behind serve's, so its first entry's seq is wrong
   let stale = true;
   const head = port.head.bind(port);
-  port.head = async () => {
-    const seq = await head();
+  port.head = async (...args) => {
+    const seq = await head(...args);
     if (!stale) return seq;
     stale = false;
     port.land(fixtureCommit({
@@ -1768,4 +1769,112 @@ Deno.test("flushOfflineEntries: a refusal names the access serve asked for: admi
     ),
     "--allow run --on behavior:warm",
   );
+});
+
+/** an authored behavior's create; no command queues one offline today */
+async function authoredEntry(
+  sequence: number,
+  txnId: string,
+  content: { readonly inline: string } | { readonly blob: BlobRef },
+) {
+  return {
+    ...await offlineEntry(sequence, txnId, 1),
+    commit: Commit.create({
+      seq: 1,
+      partition: partitionOf({
+        kind: "config",
+        definitionKind: "model",
+        name: "probe",
+      }),
+      namespace: "",
+      txnId,
+      writer: WRITER,
+      at: "2026-10-30T10:00:00.000Z",
+      ops: [
+        await putOp({
+          intent: createIntent({
+            kind: "definition.create",
+            definition: { kind: "model", name: "probe" },
+          }),
+          key: RecordKey.create("config/models/a/probe.yaml"),
+          ...content,
+        }),
+      ],
+    }),
+  };
+}
+
+Deno.test("flushOfflineEntries: data recorded under an authored behavior serve refused is kept, by the id its content declares, also once another behavior is in its partition (swamp-club#6580)", async () => {
+  const text = `id: ${behaviorId()}\nname: probe\n`;
+  const blob = BlobRef.create({ sha256: "a".repeat(64), size: text.length });
+  for (const content of [{ inline: btoa(text) }, { blob }]) {
+    const port = new FakePort();
+    port.readContent = () => Promise.resolve(new TextEncoder().encode(text));
+    port.answers = [
+      new ServeCommitRefusedError("taken", "name-taken", 0, "name is taken"),
+    ];
+    const create = await authoredEntry(1, "create", content);
+    const data = await offlineEntry(2, "data", 1);
+    assertEquals((await flush(port, [create, data])).rejected, 2);
+    assertEquals(port.sends.length, 1);
+    assertEquals(port.markCodes.at(-1), "data create-refused");
+
+    const later = new FakePort();
+    later.readContent = port.readContent;
+    later.head = (_namespace, partition) =>
+      Promise.resolve(partition.identity.kind === "config" ? 1 : 0);
+    const report = await flushOfflineEntries(later, [data], {
+      writer: WRITER,
+      fence: 1,
+      clock: () => new Date(NOW),
+      held: [{ ...create, state: "rejected", stateReason: "name is taken" }],
+    });
+    assertEquals(report.rejected, 1);
+    assertEquals(later.sends, []);
+  }
+});
+
+Deno.test("flushOfflineEntries: a refused file that would have taken over a behavior a run created holds none of its data (swamp-club#6580)", async () => {
+  const port = new FakePort();
+  port.head = (_namespace, partition) =>
+    Promise.resolve(partition.identity.kind === "definition" ? 1 : 0);
+  const report = await flushOfflineEntries(
+    port,
+    [await offlineEntry(2, "data", 1)],
+    {
+      writer: WRITER,
+      fence: 1,
+      clock: () => new Date(NOW),
+      held: [{
+        ...await authoredEntry(1, "create", {
+          inline: btoa(`id: ${behaviorId()}\nname: probe\n`),
+        }),
+        state: "rejected",
+        stateReason: "name is taken",
+      }],
+    },
+  );
+  assertEquals(report.landed, 1);
+});
+
+Deno.test("flushOfflineEntries: an entry the copy shows landed is settled at serve, though the copy lacks a commit before it (swamp-club#6579)", async () => {
+  const port = new FakePort();
+  port.unreadable = true;
+  const seen = async (seq: number, txnId: string) =>
+    port.land(fixtureCommit({
+      seq,
+      txnId,
+      ops: await saveOps({ name: "out", version: seq }),
+    }));
+  await seen(1, "theirs");
+  await seen(2, "mine");
+  port.commits.splice(0, 1);
+  // serve answers a txnId it holds, and lands nothing
+  port.land = () => {};
+  const report = await flush(port, [
+    await offlineEntry(1, "mine", 2, { baseSeq: 1 }),
+  ]);
+  assertEquals(report.landed, 1);
+  assertEquals(port.settled, ["mine"]);
+  assertEquals(port.marks, []);
 });

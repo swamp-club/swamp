@@ -29,6 +29,7 @@ import {
   createModelCreateCommand,
   MODEL_CREATE_SYNTAX,
 } from "../src/cli/commands/model_create.ts";
+import { requireInitializedRepo } from "../src/cli/repo_context.ts";
 import { registerCompletionTypes } from "../src/cli/completion_types.ts";
 import {
   resetImplicitServeRouting,
@@ -53,7 +54,10 @@ import { dirname, join } from "@std/path";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { ModelChanges } from "../src/domain/datastore_v3/repository_changes.ts";
 import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
-import { stageTyped } from "../src/infrastructure/persistence/unit_of_work_scope.ts";
+import {
+  runInUnitOfWork,
+  stageTyped,
+} from "../src/infrastructure/persistence/unit_of_work_scope.ts";
 
 await initializeLogging({});
 
@@ -221,30 +225,45 @@ async function saveAsOlderSwamp(
   name: string,
   keepsId: boolean,
 ): Promise<void> {
-  await writeCommand(
+  await withClientEnv(
     scratch,
-    client,
     serveEnv(serve, "alice-token"),
-    async (repos) => {
-      const type = serve.modelType;
-      const { definition } =
-        (await repos.definitionRepo.findByNameGlobal(name))!;
-      const byId = join(
-        dirname(repos.evaluatedDefinitionRepo.getPath(type, definition.id)),
-        `${definition.id}.yaml`,
-      );
-      const bytes = await Deno.readFile(byId);
-      await Deno.writeFile(join(dirname(byId), `${name}.yaml`), bytes);
-      if (!keepsId) await Deno.remove(byId);
-      const changes = new ModelChanges(type, definition.id);
-      const key = (file: string) =>
-        RecordKey.create(`definitions-evaluated/${type.normalized}/${file}`);
-      await stageTyped(repos.markDirty, () => [
-        changes.writeEvaluatedDefinition(key(`${name}.yaml`), bytes),
-        ...(keepsId
-          ? []
-          : [changes.removeEvaluatedDefinition(key(`${definition.id}.yaml`))]),
-      ]);
+    ["model", "method"],
+    async () => {
+      try {
+        const { repoContext: repos } = await requireInitializedRepo({
+          repoDir: client.repoDir,
+          outputMode: "json",
+        });
+        const type = serve.modelType;
+        const { definition } =
+          (await repos.definitionRepo.findByNameGlobal(name))!;
+        const byId = join(
+          dirname(repos.evaluatedDefinitionRepo.getPath(type, definition.id)),
+          `${definition.id}.yaml`,
+        );
+        const bytes = await Deno.readFile(byId);
+        await Deno.writeFile(join(dirname(byId), `${name}.yaml`), bytes);
+        if (!keepsId) await Deno.remove(byId);
+        const changes = new ModelChanges(type, definition.id);
+        const key = (file: string) =>
+          RecordKey.create(`definitions-evaluated/${type.normalized}/${file}`);
+        // no root: this swamp's would remove the copy again at its end
+        const unit = repos.commitLog!.openUnit();
+        await runInUnitOfWork(
+          unit,
+          () =>
+            stageTyped(repos.markDirty, () => [
+              changes.writeEvaluatedDefinition(key(`${name}.yaml`), bytes),
+              ...(keepsId ? [] : [
+                changes.removeEvaluatedDefinition(key(`${definition.id}.yaml`)),
+              ]),
+            ]),
+        );
+        await unit.commit();
+      } finally {
+        await endCommand();
+      }
     },
   );
 }

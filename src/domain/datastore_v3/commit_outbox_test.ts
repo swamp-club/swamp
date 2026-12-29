@@ -233,13 +233,46 @@ Deno.test("dropsAfterRefusal: a create that did not land takes what is recorded 
   const elsewhere = await entry(4, { run: true, unitId: "other" });
   const rest = [data, run, elsewhere];
   const own = await create(identity.id);
-  assertEquals(dropsAfterRefusal(own, rest, "refused"), [data, run]);
-  assertEquals(dropsAfterRefusal(own, rest), [data, run]);
-  assertEquals(dropsAfterRefusal(own, rest, "head-moved"), []);
+  const { id } = identity;
+  assertEquals(dropsAfterRefusal(own, rest, "refused", id), [data, run]);
+  assertEquals(dropsAfterRefusal(own, rest, undefined, id), [data, run]);
+  assertEquals(dropsAfterRefusal(own, rest, "head-moved", id), []);
+  assertEquals(dropsAfterRefusal(own, rest, "refused"), []);
+  const other = crypto.randomUUID();
   assertEquals(
-    dropsAfterRefusal(await create(crypto.randomUUID()), rest, "refused"),
+    dropsAfterRefusal(await create(other), rest, "refused", other),
     [],
   );
+  // an authored name's partition moves on for the behavior that took the name
+  const authored = {
+    ...own,
+    commit: Commit.create({
+      seq: 1,
+      partition: partitionOf({
+        kind: "config",
+        definitionKind: "model",
+        name: "a",
+      }),
+      namespace: "",
+      txnId: "authored",
+      writer: DEAD,
+      at: new Date(NOW).toISOString(),
+      ops: [
+        await putOp({
+          intent: createIntent({
+            kind: "definition.create",
+            definition: { kind: "model", name: "a" },
+          }),
+          key: RecordKey.create("config/models/test/a.yaml"),
+          inline: btoa(`id: ${id}\nname: a\n`),
+        }),
+      ],
+    }),
+  };
+  assertEquals(dropsAfterRefusal(authored, rest, "head-moved", id), [
+    data,
+    run,
+  ]);
 });
 
 Deno.test("sweepMayOverlap: only a quiet, unmoved epoch skips the check", () => {

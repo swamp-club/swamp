@@ -194,6 +194,9 @@ function namesOf(
       catchUp: () => Promise.resolve({ applied: 0, cursor: 1 }),
       catchUpPartition: () => Promise.resolve({ applied: 0, cursor: 1 }),
       isComplete: () => true,
+      appliedSeq: () => Promise.resolve(0),
+      liveKeysUnder: () => Promise.resolve([]),
+      recordBytes: () => Promise.resolve(undefined),
     },
     readContent,
     isCopy: false,
@@ -1174,3 +1177,74 @@ Deno.test("requeueRetryableRejections: a version refused as live, by code or an 
     assertEquals(states((await outbox.entries()).entries), expected);
   });
 });
+
+for (const stored of ["inline", "in chunks"] as const) {
+  Deno.test(`recoverCommitOutbox: what was recorded under an authored behavior whose name was taken is dropped with it, its content ${stored} (swamp-club#6580)`, async () => {
+    await withFixture(
+      async ({ store, outbox, chunkStore, prepare, recover }) => {
+        const { identity } = modelPartition();
+        if (identity.kind !== "model") throw new Error("not a model partition");
+        await store.append(
+          await autoCreate("test", {
+            inline: btoa("name: ops\n"),
+          }),
+        );
+        const text = `id: ${identity.id}\nname: ops\n`;
+        let content: { inline: string } | { blob: BlobRef } = {
+          inline: btoa(text),
+        };
+        if (stored === "in chunks") {
+          const signal = new AbortController().signal;
+          const batch = chunkStore.beginBatch(SOLO_NAMESPACE);
+          content = {
+            blob: await chunkStore.write(
+              SOLO_NAMESPACE,
+              new TextEncoder().encode(text),
+              signal,
+              batch,
+            ),
+          };
+          await batch.commit(signal);
+          await batch.discard();
+        }
+        const create = modelCommit(1, [
+          await putOp({
+            intent: createIntent({
+              kind: "definition.create",
+              definition: { kind: "model", name: "ops" },
+            }),
+            key: RecordKey.create("config/models/test/ops.yaml"),
+            ...content,
+          }),
+        ], {
+          partition: partitionOf({
+            kind: "config",
+            definitionKind: "model",
+            name: "ops",
+          }),
+          txnId: "authored",
+          writer: DEAD,
+          fence: 1,
+          at: NOW.toISOString(),
+        });
+        await prepare(create);
+        await prepare(prepared(1, [await savePut("a", 1)], "t-data"), {
+          unitId: "later",
+        });
+        const read: ContentReader = async (blob, signal) =>
+          new Uint8Array(
+            await new Response(chunkStore.read(SOLO_NAMESPACE, blob, signal))
+              .arrayBuffer(),
+          );
+        const report = await recover(2, () => false, namesOf(store, read));
+        assertEquals(
+          report.drops.map((drop) => [drop.entry.commit.txnId, drop.reason]),
+          [["authored", "refused"], ["t-data", "unit-dropped"]],
+        );
+        assertEquals(report.landed, 0);
+        assertEquals(await commitsOf(store), []);
+        assertEquals(await outbox.hasEntries(), false);
+      },
+    );
+  });
+}
