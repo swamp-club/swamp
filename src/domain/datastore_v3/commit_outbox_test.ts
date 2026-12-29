@@ -273,6 +273,12 @@ Deno.test("dropsAfterRefusal: a create that did not land takes what is recorded 
     data,
     run,
   ]);
+  // its id could not be read: any its unit recorded under may be the one
+  const unread = { ...authored, unitId: data.unitId };
+  assertEquals(dropsAfterRefusal(unread, rest, "missing-chunk", null), [
+    data,
+    run,
+  ]);
 });
 
 Deno.test("sweepMayOverlap: only a quiet, unmoved epoch skips the check", () => {

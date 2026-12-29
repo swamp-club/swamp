@@ -290,7 +290,9 @@ export interface BehaviorNamesFinding {
     { path: string; name: string | undefined; holderId?: string }
   >;
   /** absent from a server that predates it */
-  unknown?: ReadonlyArray<{ id: string; key: string }>;
+  unknown?: ReadonlyArray<
+    { partition: string; id?: string; key?: string }
+  >;
 }
 
 export function behaviorNamesPassed(finding: BehaviorNamesFinding): boolean {
@@ -320,8 +322,12 @@ export function behaviorNamesFindingMessage(
         holderId === undefined ? "" : ` (${holderId})`
       } has the name ${name}. 'swamp datastore config migrate' says how to take it over.`
     ),
-    ...(finding.unknown ?? []).map(({ id, key }) =>
-      `Behavior ${id} needs repair: its stored content (${key}) is missing or damaged and this checkout has no copy, so its name is not known and another behavior may take it. Restore the datastore's content from a backup.`
+    ...(finding.unknown ?? []).map(({ partition, id, key }) =>
+      key === undefined
+        ? `${partition} needs repair: one of its commits is damaged and this checkout never applied it, so a name it gave a behavior is not known and another behavior may take it. Restore the datastore from a backup.`
+        : `Behavior ${
+          id ?? partition
+        } needs repair: its stored content (${key}) is missing or damaged and this checkout has no copy, so its name is not known and another behavior may take it. Restore the datastore's content from a backup.`
     ),
   ].join(" ");
 }

@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
@@ -225,6 +226,25 @@ function logOf(store: SqliteCommitStore, path: string) {
         ?.name;
     },
   };
+}
+
+async function captureWarnings(fn: () => Promise<void>): Promise<string[]> {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [{
+      category: ["datastore", "v3", "names"],
+      lowestLevel: "warning",
+      sinks: ["capture"],
+    }],
+    reset: true,
+  });
+  try {
+    await fn();
+  } finally {
+    await reset();
+  }
+  return records.map((record) => record.message.map(String).join(""));
 }
 
 Deno.test("definitionNamesOf: a name one tier holds is taken for the other tier and for its own", async () => {
@@ -454,6 +474,23 @@ for (const tier of ["auto", "authored"] as const) {
       // not applied here: what the rest of the log says still holds
       assertEquals(await taken("old"), "old");
       assertEquals(await taken("other"), undefined);
+      // the file it wrote is not known, which a report says
+      const unknown = async () => (await log.namesOf().all(signal)).unknown;
+      assertEquals(await unknown(), [{
+        partition: partition.toString(),
+        ...(tier === "auto" ? { id } : {}),
+      }]);
+      const names = log.namesOf();
+      const warnings = await captureWarnings(async () => {
+        for (const name of ["other", "another"]) {
+          const mine = crypto.randomUUID();
+          await names.taken(auto(mine), [await save(mine, name)], signal);
+          // an authored holder is read only for its own name
+          await names.taken(auto(mine), [await save(mine, "old")], signal);
+        }
+      });
+      assertEquals(warnings.length, 1);
+      assertStringIncludes(warnings[0], partition.toString());
 
       // the body was a rename, or an edit
       const [name, key] = tier === "auto"
@@ -464,6 +501,7 @@ for (const tier of ["auto", "authored"] as const) {
         files: { [key]: `id: ${id}\nname: ${name}\n` },
       });
       assertEquals(await taken(name), name);
+      assertEquals(await unknown(), []);
       if (tier === "auto") assertEquals(await taken("old"), undefined);
       assertEquals(await taken("other"), undefined);
       assertEquals(
@@ -518,7 +556,11 @@ Deno.test("definitionNamesOf: a holder whose content is gone from storage keeps 
     assertEquals(await log.autoTaken("big"), undefined);
     assertEquals(await log.names.all(signal), {
       definitions: [],
-      unknown: [{ id, key: `auto-definitions/test/${id}.yaml` }],
+      unknown: [{
+        partition: auto(id).toString(),
+        id,
+        key: `auto-definitions/test/${id}.yaml`,
+      }],
     });
     log.copies.set(auto(id).toString(), {
       applied: 1,

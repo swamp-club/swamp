@@ -68,10 +68,14 @@ export interface TakenName {
   readonly holderId: string;
 }
 
-/** a definition whose content neither the log nor this checkout's copy has */
+/**
+ * a definition whose content neither the log nor this checkout's copy has, or,
+ * with no `key`, a partition with a damaged commit this checkout never applied
+ */
 export interface UnknownName {
-  readonly id: string;
-  readonly key: string;
+  readonly partition: string;
+  readonly id?: string;
+  readonly key?: string;
 }
 
 export interface DefinitionNames {
@@ -275,10 +279,15 @@ export function definitionNamesOf(options: {
     (await readModel.recordBytes(namespace, partition, key))?.bytes;
 
   /** a file no copy of which can be read here: it blocks only itself */
-  const warnUnread = (partition: string, key: string) => {
-    const file = `${partition} ${key}`;
+  const warnUnread = (partition: string, key?: string) => {
+    const file = `${partition} ${key ?? ""}`;
     if (warned.has(file)) return;
     warned.add(file);
+    if (key === undefined) {
+      logger
+        .warn`A commit to ${partition} is damaged, and this checkout never applied it, so a name it gave a behavior is not known and is not kept from other behaviors. Restore the datastore from a backup; 'swamp doctor datastores' lists every such behavior`;
+      return;
+    }
     logger
       .warn`The stored content of ${key} is missing or damaged, and this checkout has no copy of it, so the name it holds is not known and is not kept from other behaviors. Restore the datastore's content from a backup; 'swamp doctor datastores' lists every such behavior`;
   };
@@ -290,7 +299,7 @@ export function definitionNamesOf(options: {
   const filesOf = async (
     partition: PartitionKey,
     signal: AbortSignal,
-    unread: (partition: string, key: string) => void = warnUnread,
+    unread: (partition: string, key?: string) => void = warnUnread,
   ): Promise<readonly DefinitionFile[]> => {
     const own = partition.toString();
     const heads = commitStore.definitionHeads(namespace, [own]);
@@ -319,7 +328,7 @@ export function definitionNamesOf(options: {
       if (applied >= damagedAt) {
         rows.clear();
         ops = ops.filter(({ seq }) => seq > applied);
-      }
+      } else unread(own);
     }
     for (const op of ops) {
       if (op.key === null) continue;
@@ -501,9 +510,11 @@ export function definitionNamesOf(options: {
         const key = PartitionKey.parse(partition);
         const files = await filesOf(key, signal, (_partition, file) => {
           const { identity } = key;
-          if (identity.kind === "definition") {
-            unknown.push({ id: identity.id, key: file });
-          }
+          unknown.push({
+            partition,
+            ...(identity.kind === "definition" ? { id: identity.id } : {}),
+            ...(file === undefined ? {} : { key: file }),
+          });
         });
         found.push(...files.map((file) => ({ ...file, tier })));
       };
@@ -550,13 +561,14 @@ function hidesAFile({ kind, key }: DefinitionOpRow): boolean {
 
 /**
  * the id of the behavior a commit creates, in either tier. Moving a behavior a
- * run created into an authored file creates nothing: `exists` says so
+ * run created into an authored file creates nothing: `exists` says so. Null when
+ * its stored content cannot be read, so which behavior it creates is not known
  */
 export async function behaviorCreatedBy(
   { base, commit }: Pick<OutboxEntry, "base" | "commit">,
   read: ((blob: BlobRef) => Promise<Uint8Array | undefined>) | undefined,
   exists: (partition: PartitionKey) => Promise<boolean>,
-): Promise<string | undefined> {
+): Promise<string | null | undefined> {
   const { identity } = commit.partition;
   if (identity.kind === "definition") {
     return base.seq === 0 ? identity.id : undefined;
@@ -566,19 +578,20 @@ export async function behaviorCreatedBy(
   }
   for (const op of commit.ops) {
     if (op.kind !== "put" || op.intent.kind !== "definition.create") continue;
-    let id: string | undefined;
-    try {
-      const bytes = "inline" in op.content
-        ? bytesOf(op.content.inline)
-        : await read?.(op.content.blob);
-      id = bytes && textOf(parsedIn(bytes)?.id);
-      if (id === undefined) continue;
-      if (!await exists(partitionOf({ kind: "definition", id }))) return id;
-    } catch (error) {
-      // it cannot be sent either, so its own refusal is what is reported
-      logger
-        .debug`Could not read which behavior ${commit.partition.toString()} creates: ${error}`;
+    let bytes: Uint8Array | undefined;
+    if ("inline" in op.content) bytes = bytesOf(op.content.inline);
+    else {
+      try {
+        bytes = await read?.(op.content.blob);
+      } catch (error) {
+        logger
+          .debug`Could not read which behavior ${commit.partition.toString()} creates: ${error}`;
+      }
+      if (bytes === undefined) return null;
     }
+    const id = textOf(parsedIn(bytes)?.id);
+    if (id === undefined) continue;
+    if (!await exists(partitionOf({ kind: "definition", id }))) return id;
   }
   return undefined;
 }

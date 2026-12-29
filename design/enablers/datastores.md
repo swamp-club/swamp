@@ -4026,8 +4026,10 @@ is blocked.
 **Limit.** The name of a definition stored under its id, whose content neither
 storage nor this checkout's copy has, cannot be known, so another definition may
 take it. Refusing instead would let one lost file block every new name for the
-whole team. A command warns once, and `doctor datastores` lists each such
-definition as needing repair.
+whole team. The same holds for the file a damaged commit wrote, when this
+checkout never applied that commit: its partition is known, the file and its name
+are not. A command warns once for each, and `doctor datastores` lists each as
+needing repair.
 
 An older swamp writing straight to the datastore, or an older serve, does not
 apply the rule.

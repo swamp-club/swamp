@@ -2079,7 +2079,14 @@ Deno.test("doctorDatastores: names two behaviors hold, a behavior under two name
     }],
     twoNames: [{ id: "id-3", type: "a/b", names: ["new", "old"] }],
     heldFiles: [{ path: "models/x.yaml", name: "x", holderId: "id-4" }],
-    unknown: [{ id: "id-5", key: "auto-definitions/a/b/id-5.yaml" }],
+    unknown: [
+      {
+        partition: "definition--id-5",
+        id: "id-5",
+        key: "auto-definitions/a/b/id-5.yaml",
+      },
+      { partition: "definition--id-6", id: "id-6" },
+    ],
   };
   const { data, health } = await check(finding);
   assertEquals([data, health.passed], [finding, false]);
@@ -2090,6 +2097,7 @@ Deno.test("doctorDatastores: names two behaviors hold, a behavior under two name
       "models/x.yaml is not in the datastore",
       "id-4",
       "Behavior id-5 needs repair",
+      "definition--id-6 needs repair: one of its commits is damaged",
     ]
   ) assertStringIncludes(health.message, part);
   const lost = await check({

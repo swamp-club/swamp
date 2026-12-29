@@ -1878,3 +1878,48 @@ Deno.test("flushOfflineEntries: an entry the copy shows landed is settled at ser
   assertEquals(port.settled, ["mine"]);
   assertEquals(port.marks, []);
 });
+
+Deno.test("flushOfflineEntries: data recorded with an authored behavior whose content cannot be read is held until that behavior lands (swamp-club#6580)", async () => {
+  const blob = BlobRef.create({ sha256: "a".repeat(64), size: 9 });
+  const create = await authoredEntry(1, "create", { blob });
+  const data = { ...await offlineEntry(2, "data", 1), unitId: create.unitId };
+  const later = { ...await offlineEntry(3, "later", 2), unitId: "later" };
+  const unread = () => {
+    const port = new FakePort();
+    port.readContent = () => Promise.reject(new Error("no such chunk"));
+    return port;
+  };
+  const refused = unread();
+  refused.answers = [
+    new ServeCommitRefusedError("taken", "name-taken", 0, "name is taken"),
+  ];
+  const report = await flush(refused, [create, data, later]);
+  assertEquals([report.rejected, report.landed], [2, 0]);
+  assertEquals(refused.sends.length, 1);
+  assertEquals(refused.markCodes.at(-1), "data create-refused");
+
+  // and what another command recorded under it, at the next flush
+  const next = unread();
+  await flushOfflineEntries(next, [later], {
+    writer: WRITER,
+    fence: 1,
+    clock: () => new Date(NOW),
+    held: [create, data].map((entry) => ({
+      ...entry,
+      state: "rejected",
+      stateReason: "name is taken",
+    })),
+  });
+  assertEquals(next.sends, []);
+  assertEquals(next.markCodes, ["later create-refused"]);
+
+  const taken = unread();
+  // the fake holds one partition, and a create has its own
+  const land = taken.land.bind(taken);
+  taken.land = (commit) => {
+    if (commit.partition.identity.kind === "model") land(commit);
+  };
+  assertEquals((await flush(taken, [create, data])).landed, 2);
+  assertEquals(taken.settled, ["create", "data"]);
+  assertEquals(taken.marks, []);
+});

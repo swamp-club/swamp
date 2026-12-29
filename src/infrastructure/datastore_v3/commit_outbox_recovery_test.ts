@@ -1248,3 +1248,70 @@ for (const stored of ["inline", "in chunks"] as const) {
     );
   });
 }
+
+for (const lost of ["missing", "damaged"] as const) {
+  Deno.test(`recoverCommitOutbox: what was recorded with an authored behavior whose stored content is ${lost} is kept and never sent, since which behavior it created cannot be read (swamp-club#6580)`, async () => {
+    await withFixture(async (
+      { store, outbox, storage, chunkStore, prepare, recover },
+    ) => {
+      const signal = new AbortController().signal;
+      const batch = chunkStore.beginBatch(SOLO_NAMESPACE);
+      const blob = await chunkStore.write(
+        SOLO_NAMESPACE,
+        new TextEncoder().encode("id: x\nname: ops\n"),
+        signal,
+        batch,
+      );
+      await batch.commit(signal);
+      await batch.discard();
+      for (const key of [...storage.chunks.keys()]) {
+        if (lost === "missing") storage.chunks.delete(key);
+        else storage.chunks.set(key, new TextEncoder().encode("damaged"));
+      }
+      await prepare(modelCommit(1, [
+        await putOp({
+          intent: createIntent({
+            kind: "definition.create",
+            definition: { kind: "model", name: "ops" },
+          }),
+          key: RecordKey.create("config/models/test/ops.yaml"),
+          blob,
+        }),
+      ], {
+        partition: partitionOf({
+          kind: "config",
+          definitionKind: "model",
+          name: "ops",
+        }),
+        txnId: "authored",
+        writer: DEAD,
+        fence: 1,
+        at: NOW.toISOString(),
+      }));
+      await prepare(prepared(1, [await savePut("a", 1)], "t-data"));
+      const read: ContentReader = async (blob, signal) =>
+        new Uint8Array(
+          await new Response(chunkStore.read(SOLO_NAMESPACE, blob, signal))
+            .arrayBuffer(),
+        );
+      for (const fence of [2, 3]) {
+        const report = await recover(fence, () => false, namesOf(store, read));
+        assertEquals(report.landed, 0);
+        assert(
+          !report.drops.some((drop) => drop.entry.commit.txnId === "t-data"),
+        );
+        assertEquals(await commitsOf(store), []);
+      }
+      const kept = (await outbox.entries()).entries.find((entry) =>
+        entry.commit.txnId === "t-data"
+      );
+      assert(kept !== undefined);
+      if (lost === "missing") {
+        assertEquals([kept.state, kept.stateCode], [
+          "rejected",
+          "create-refused",
+        ]);
+      }
+    });
+  });
+}

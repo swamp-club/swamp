@@ -503,6 +503,8 @@ class UnlandedCreates {
   readonly #creates = new Map<string, string>();
   /** the behaviors each unit created */
   readonly #createdBy = new Map<string, string[]>();
+  /** the unread creates that may be the one a behavior's data needs */
+  readonly #mayNeed = new Map<string, string[]>();
 
   static async of(
     port: Pick<OfflineFlushPort, "head" | "readContent">,
@@ -515,7 +517,8 @@ class UnlandedCreates {
       const { commit } = entry;
       const exists = async (partition: PartitionKey) =>
         await port.head(commit.namespace, partition) > 0;
-      const id = await behaviorCreatedBy(entry, port.readContent, exists);
+      const created = await behaviorCreatedBy(entry, port.readContent, exists);
+      const id = created === null ? unreadCreate(commit.txnId) : created;
       // changes queued after a create share its base, so the first one is it.
       // An authored name's partition may have moved for another behavior
       if (
@@ -536,6 +539,17 @@ class UnlandedCreates {
           ? behindRefused(entry.stateReason)
           : { kind: "waiting", reason: "create-not-landed" },
       );
+    }
+    for (const { unitId, commit: { partition: { identity } } } of entries) {
+      if (identity.kind !== "model") continue;
+      const unread = (creates.#createdBy.get(unitId) ?? []).filter((id) =>
+        id.startsWith(UNREAD_CREATE)
+      );
+      if (unread.length === 0) continue;
+      creates.#mayNeed.set(identity.id, [
+        ...creates.#mayNeed.get(identity.id) ?? [],
+        ...unread,
+      ]);
     }
     return creates;
   }
@@ -574,10 +588,19 @@ class UnlandedCreates {
     }
     const { identity } = entry.commit.partition;
     if (identity.kind !== "model") return undefined;
-    const outcome = this.#byId.get(identity.id);
+    const outcome = [identity.id, ...this.#mayNeed.get(identity.id) ?? []]
+      .map((id) => this.#byId.get(id))
+      .find((held) => held !== undefined);
     if (outcome !== undefined) this.#units.set(entry.unitId, outcome);
     return outcome;
   }
+}
+
+const UNREAD_CREATE = "unread create ";
+
+/** stands for the id of a create whose content cannot be read */
+function unreadCreate(txnId: string): string {
+  return `${UNREAD_CREATE}${txnId}`;
 }
 
 function behindRefused(reason: string | undefined): EntryOutcome {

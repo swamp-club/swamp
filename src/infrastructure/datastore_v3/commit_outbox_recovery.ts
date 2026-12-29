@@ -48,7 +48,10 @@ import {
   sameHead,
 } from "../../domain/datastore_v3/commit_outbox.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
-import { isRetryableRejection } from "../../domain/datastore_v3/rejected_write.ts";
+import {
+  CREATE_REFUSED_CODE,
+  isRetryableRejection,
+} from "../../domain/datastore_v3/rejected_write.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import {
@@ -375,19 +378,36 @@ export async function recoverCommitOutbox(
       await outbox.settle([outboxKeyOf(commit)]);
       continue;
     }
+    const created = await createdId(entry);
+    const withIt = dropsAfterRefusal(
+      entry,
+      remaining,
+      outcome.reason,
+      created,
+    );
+    remaining = remaining.filter((other) => !withIt.includes(other));
+    if (created === null && withIt.length > 0) {
+      // some of it may belong to a behavior that exists, so it is kept, and
+      // marked first: a cut-off here must not leave it to be sent
+      await outbox.markState(
+        withIt.map((other) => outboxKeyOf(other.commit)),
+        "rejected",
+        `the behavior it is recorded under may not have been created: ${
+          outcome.detail ?? "its stored content cannot be read"
+        }`,
+        CREATE_REFUSED_CODE,
+      );
+      damaged += withIt.length;
+      logger
+        .warn`${withIt.length} change(s) recorded with a behavior whose stored content is missing or damaged were not saved, since that behavior may not exist. They are kept in this checkout's outbox and are never sent`;
+    }
     await drop(
       entry,
       outcome.reason,
       outcome.detail,
       unreadable.has(entry),
     );
-    const withIt = dropsAfterRefusal(
-      entry,
-      remaining,
-      outcome.reason,
-      await createdId(entry),
-    );
-    remaining = remaining.filter((other) => !withIt.includes(other));
+    if (created === null) continue;
     for (const other of withIt) await drop(other, "unit-dropped");
   }
   // what the checkout queued while serve was unreachable goes last, once

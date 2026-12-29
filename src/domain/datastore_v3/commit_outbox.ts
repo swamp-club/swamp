@@ -306,24 +306,33 @@ export function planOutboxRecovery(
 /**
  * what goes with an entry that did not land: its unit's run entries, and when
  * it created a behavior (`createdId`), what is recorded under that id and the
- * run entries that name it. A partition that moved on has the behavior, so its data stays
+ * run entries that name it. A null id could not be read, so it may be any its
+ * unit recorded under. A partition that moved on has the behavior, so its data
+ * stays
  */
 export function dropsAfterRefusal(
   dropped: OutboxEntry,
   remaining: readonly OutboxEntry[],
   reason?: OutboxDropReason,
-  createdId?: string,
+  createdId?: string | null,
 ): OutboxEntry[] {
   if (isRunEntry(dropped)) return [];
   const { identity } = dropped.commit.partition;
   // an authored name's partition moves on for whichever behavior took the name
-  const under = createdId === undefined ||
-      (identity.kind === "definition" && reason === "head-moved")
-    ? []
-    : remaining.filter(({ commit: { partition } }) =>
-      partition.identity.kind === "model" &&
-      partition.identity.id === createdId
-    );
+  const ids = new Set<string>();
+  if (createdId === null) {
+    for (const { unitId, commit: { partition } } of remaining) {
+      if (unitId === dropped.unitId && partition.identity.kind === "model") {
+        ids.add(partition.identity.id);
+      }
+    }
+  } else if (
+    createdId !== undefined &&
+    !(identity.kind === "definition" && reason === "head-moved")
+  ) ids.add(createdId);
+  const under = remaining.filter(({ commit: { partition } }) =>
+    partition.identity.kind === "model" && ids.has(partition.identity.id)
+  );
   const units = new Set([dropped, ...under].map((entry) => entry.unitId));
   return remaining.filter((entry) =>
     under.includes(entry) || (isRunEntry(entry) && units.has(entry.unitId))
