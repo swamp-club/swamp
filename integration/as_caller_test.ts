@@ -35,6 +35,7 @@ import {
   runWithVaultAccess,
 } from "../src/domain/vaults/run_vault_access.ts";
 import { Workflow } from "../src/domain/workflows/workflow.ts";
+import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
 import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
@@ -43,7 +44,11 @@ import { z } from "zod";
 import type { CeilingEntry } from "../src/domain/access/ceiling.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { RunningAgents } from "../src/domain/agents/running_agents.ts";
+import { Data } from "../src/domain/data/data.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
+import { ModelOutput } from "../src/domain/models/model_output.ts";
+import { CATALOG_TOOLS } from "../src/serve/agent/request_catalog.ts";
+import { toolArguments } from "../src/serve/agent/tool_schema.ts";
 import type { AsCaller } from "../src/domain/models/caller_access.ts";
 import {
   type MethodContext,
@@ -63,6 +68,7 @@ import {
   grant,
   saveData,
   saveModel,
+  saveWorkflow,
   sendRequest,
   type ServeRepo,
   withServeRepo,
@@ -506,6 +512,107 @@ Deno.test("asCaller: its ready-made tools show what the caller may read, under s
     await askLocally();
     assertStringIncludes(replies[0], "closed-item");
   });
+});
+
+Deno.test("asCaller: a behavior's last run, made inside another run, is found by behavior_run_search and not run_search", async () => {
+  const found = new Map<string, { id: string; triggeredBy?: string }[]>();
+  let earlier = "";
+  await withAsker({
+    act: async (asCaller) => {
+      assert((await asCaller.runModel(RUN_TOOL)).ok);
+      for (
+        const [name, args] of [
+          ["run_search", { query: "tool" }],
+          ["behavior_run_search", { model: "tool" }],
+        ] as const
+      ) {
+        const reply = await asCaller.callTool(name, args);
+        assert(reply.ok, reply.text);
+        found.set(
+          name,
+          JSON.parse(reply.text).data.results.map((
+            run: { id?: string; runId?: string; triggeredBy?: string },
+          ) => ({ id: run.id ?? run.runId, triggeredBy: run.triggeredBy })),
+        );
+      }
+    },
+  }, async ({ repo, ask }) => {
+    const { definitionRepo, outputRepo } = repo.repoContext;
+    const tool = (await definitionRepo.findByNameGlobal("tool"))!;
+    const run = ModelOutput.create({
+      definitionId: tool.definition.id,
+      methodName: "look",
+      status: "succeeded",
+      startedAt: new Date(Date.UTC(2026, 0, 1)),
+      provenance: {
+        definitionHash: "hash",
+        modelVersion: "2026.01.01.1",
+        triggeredBy: "manual",
+      },
+    });
+    earlier = run.id;
+    await outputRepo.save(tool.type, "look", run);
+    await outputRepo.directRuns.refresh();
+    await ask([ADMIN]);
+  });
+  assertEquals(found.get("run_search")?.map((run) => run.id), [earlier]);
+  const runs = found.get("behavior_run_search") ?? [];
+  assertEquals(runs.map((run) => run.triggeredBy), ["model", "manual"]);
+  assertEquals(runs[1].id, earlier);
+});
+
+Deno.test("asCaller: every tool that offers a query applies it", async () => {
+  const counts: [string, number, number][] = [];
+  await withAsker({
+    ceiling: [...EVERYTHING, { actions: ["read"], resource: "workflow:*" }],
+    act: async (asCaller) => {
+      assert((await asCaller.runModel(RUN_TOOL)).ok);
+      const count = async (name: string, args: unknown) => {
+        const reply = await asCaller.callTool(name, args);
+        assert(reply.ok, `${name}: ${reply.text}`);
+        const { data } = JSON.parse(reply.text);
+        return (data.results ?? data.reports).length;
+      };
+      for (const entry of CATALOG_TOOLS) {
+        if (!("query" in toolArguments(entry).shape)) continue;
+        const { tool } = entry;
+        counts.push([
+          tool,
+          await count(tool, {}),
+          await count(tool, { query: "matches-nothing" }),
+        ]);
+      }
+    },
+  }, async ({ repo, ask }) => {
+    await saveTwo(repo);
+    const model = await saveModel(repo, "dev-db");
+    const workflow = await saveWorkflow(repo, "nightly", model);
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.repoContext.workflowRunRepo.save(workflow.id, run);
+    await repo.repoContext.unifiedDataRepo.save(
+      repo.modelType,
+      model.id,
+      Data.create({
+        name: "report-summary",
+        contentType: "text/markdown",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "report", reportName: "summary", reportScope: "method" },
+        ownerDefinition: {
+          ownerType: "model-method",
+          ownerRef: `${repo.modelType.normalized}:${model.id}`,
+        },
+      }),
+      new TextEncoder().encode("# Summary"),
+    );
+    await ask([ADMIN]);
+  });
+  assert(counts.length > 0);
+  for (const [tool, all, none] of counts) {
+    assert(all > 0, `${tool} found nothing to filter`);
+    assertEquals(none, 0, `${tool} ignores its query. Leave it out`);
+  }
 });
 
 Deno.test("asCaller: a behavior, method or argument named as an object's own parts is unknown", async () => {

@@ -29,6 +29,7 @@ import {
   toolArguments,
   toolInputSchema,
 } from "../src/serve/agent/tool_schema.ts";
+import { REPO_SEARCH } from "../src/serve/agent/tool_session.ts";
 
 const typeOf = (schema: z.ZodType) =>
   ((schema as z.ZodObject).shape.type as z.ZodLiteral<string>).value;
@@ -113,6 +114,17 @@ Deno.test("agent catalog rules: every tool has a name a provider accepts and eve
       assert(offered.has(name), `${tool.tool} explains ${name}, which is gone`);
     }
   }
+});
+
+Deno.test("agent catalog rules: a description names only tools that exist", () => {
+  const names = new Set([REPO_SEARCH, ...CATALOG_TOOLS.map((t) => t.tool)]);
+  const named = CATALOG_TOOLS.flatMap((tool) =>
+    [tool.description, ...Object.values(tool.args ?? {})].flatMap((text) =>
+      text?.match(/\b[a-z]+(?:_[a-z]+)+\b/g) ?? []
+    )
+  );
+  assert(named.includes("behavior_run_search"));
+  assertEquals(named.filter((name) => !names.has(name)), []);
 });
 
 Deno.test("agent catalog rules: no offered argument runs code or reveals a stored definition", () => {
