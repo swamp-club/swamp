@@ -2889,10 +2889,23 @@ run: a token that only expires, until token GC removes its record, and the end
 of an OAuth session, which records no token to re-check.
 
 A workflow's step acts for whoever started the workflow, a scheduled run for the
-scheduler, and a resumed run for its starter, unless someone else resumed it, in
-which case it is refused. So is a run with no recorded starter, one on a remote
-worker, and one on a serve with no authentication. Run by the CLI with no
-serve, the caller is whoever runs swamp, held only to the ceiling.
+scheduler, and a resumed run for its starter. When someone else asked for the
+resume, each decision must also be allowed to that person, by their own grants
+and memberships, so neither person reaches what only the other may (invariant:
+the pair may do exactly what each may do alone, within the ceiling). An access
+admin who resumes therefore adds no limit. It is still the starter who acts: the
+audit log and what the method records name them, and `workflow.resume` names who
+resumed. A resume that serve makes itself, after an approval, on its sweep or
+after a restart, has only the starter, and who approved never matters. Both
+people's tokens are re-read as above, and the error says whose is no longer
+valid. A refusal through the second person has the built-in id
+`builtin:agent-also-held` and names no grant of theirs, and `access.can-i`
+answers `callerMay` for both people together, so it tells neither what only the
+other may do.
+
+A run with no recorded starter is refused, and so is one on a remote worker or
+on a serve with no authentication. Run by the CLI with no serve, the caller is
+whoever runs swamp, held only to the ceiling.
 
 What it does is audited under the caller, with the behavior's name: see
 `design/enablers/serve-audit.md`.
@@ -2900,7 +2913,8 @@ What it does is audited under the caller, with the behavior's name: see
 Such a run is recorded like any other: what its method logs and saves is readable
 by whoever may read the behavior's runs and data, not only by the caller.
 
-Implementation: `src/domain/models/caller_access.ts`, `src/serve/agent/`.
+Implementation: `src/domain/models/caller_access.ts`, `src/serve/agent/`, and
+`alsoHeldTo` in `src/domain/access/agent_ceiling.ts` for the second person.
 
 ## Expression references
 

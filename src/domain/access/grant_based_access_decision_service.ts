@@ -38,9 +38,11 @@ import { principalToString } from "./principal.ts";
 import { isControlPlaneRecordResource } from "./control_plane_records.ts";
 import type { PrincipalContext } from "./principal_context.ts";
 import {
+  AGENT_ALSO_HELD_GRANT_ID,
   AGENT_CEILING_GRANT_ID,
   AGENT_UNKNOWN_GRANT_ID,
   type AgentLookup,
+  type AgentStanding,
 } from "./agent_ceiling.ts";
 import { readAccessFingerprint } from "./read_access_fingerprint.ts";
 import type { Subject } from "./subject.ts";
@@ -357,6 +359,8 @@ export function integrationRefusalReason(grantId: string): string | undefined {
       return "above the agent's ceiling";
     case AGENT_UNKNOWN_GRANT_ID:
       return "the agent is not defined";
+    case AGENT_ALSO_HELD_GRANT_ID:
+      return "whoever resumed the run may not do this";
     default:
       return undefined;
   }
@@ -394,7 +398,8 @@ function withoutAgent(principal: AccessPrincipal): AccessPrincipal {
 
 function isAgentRefusal(decision: AccessDecision): boolean {
   return decision.grantId === AGENT_CEILING_GRANT_ID ||
-    decision.grantId === AGENT_UNKNOWN_GRANT_ID;
+    decision.grantId === AGENT_UNKNOWN_GRANT_ID ||
+    decision.grantId === AGENT_ALSO_HELD_GRANT_ID;
 }
 
 const MAX_CACHED_FINGERPRINTS = 4096;
@@ -527,10 +532,11 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
   #narrowToAgent(
     agent: string,
     caller: AccessPrincipal,
-    callerDecision: AccessDecision | null,
+    decide: (person: AccessPrincipal) => AccessDecision | null,
     action: Action,
     resource: Pick<AccessResource, "kind" | "name">,
   ): AccessDecision | null {
+    const callerDecision = decide(caller);
     if (callerDecision?.effect === "deny") return callerDecision;
     const standing = this.#agents?.standingOf(agent) ??
       { kind: "unknown" as const };
@@ -543,9 +549,46 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     if (!standing.ceiling.allows(action, resource)) {
       return refuse(AGENT_CEILING_GRANT_ID);
     }
-    if (callerDecision !== null || action !== "read") return callerDecision;
-    const fallback = adminFallbackDecision(this, caller);
-    return fallback === null ? null : { ...fallback, adminFallback: true };
+    const second = standing.alsoHeldTo;
+    // refused outright: a null here could still become an admin caller's allow
+    const secondDecision = second &&
+      (decide(second) ?? adminFallbackDecision(this, second));
+    if (second !== undefined && secondDecision?.effect !== "allow") {
+      return refuse(AGENT_ALSO_HELD_GRANT_ID);
+    }
+    let decision = callerDecision;
+    if (decision === null && action === "read") {
+      const fallback = adminFallbackDecision(this, caller);
+      if (fallback !== null) decision = { ...fallback, adminFallback: true };
+    }
+    if (decision === null || !secondDecision?.dependsOn) return decision;
+    return {
+      ...decision,
+      dependsOn: [
+        ...new Set([
+          ...decision.dependsOn ?? [],
+          ...secondDecision.dependsOn,
+        ]),
+      ],
+    };
+  }
+
+  /** someone besides its caller whom the agent is held to */
+  alsoHeldTo(agent: string): AccessPrincipal | undefined {
+    const standing = this.#agents?.standingOf(agent);
+    return standing?.kind === "active" ? standing.alsoHeldTo : undefined;
+  }
+
+  /** whether somebody the agent is also held to could do this to anything of the kind */
+  #alsoHeldAllowsSomewhere(
+    standing: Extract<AgentStanding, { kind: "active" }>,
+    action: Action,
+    kind: ResourceKind,
+  ): boolean {
+    const second = standing.alsoHeldTo;
+    return second === undefined ||
+      this.hasAnyGrantForKind(second, action, kind) ||
+      adminFallbackDecision(this, second) !== null;
   }
 
   /** for showing a person's grants: what a ceiling could never let through */
@@ -558,7 +601,8 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       const standing = this.#agents?.standingOf(principal.agent);
       if (
         standing?.kind !== "active" ||
-        !standing.ceiling.overlaps(action, grant.resource)
+        !standing.ceiling.overlaps(action, grant.resource) ||
+        !this.#alsoHeldAllowsSomewhere(standing, action, grant.resource.kind)
       ) return false;
     }
     const integration = integrationOfClient(principal.client);
@@ -624,7 +668,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     }
     const principalKey = principalToString(principal.principal);
     const remembered = this.#rememberedMemberships?.(principal);
-    const agent = this.#agentFingerprint(principal.agent);
+    const agent = this.#agentFingerprint(principal.agent, restrictedTypes);
     const key = JSON.stringify([
       principalKey,
       [...principal.collectives].sort(),
@@ -652,12 +696,20 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
   }
 
   /** a ceiling changes without a new snapshot, so its content is part of the key */
-  #agentFingerprint(agent: string | undefined): string | undefined {
+  #agentFingerprint(
+    agent: string | undefined,
+    restrictedTypes: readonly string[],
+  ): string | undefined {
     if (agent === undefined) return undefined;
     const standing = this.#agents?.standingOf(agent);
+    if (standing?.kind !== "active") return JSON.stringify([agent, null]);
+    const { ceiling, alsoHeldTo } = standing;
     return JSON.stringify([
       agent,
-      standing?.kind === "active" ? standing.ceiling.canonical() : null,
+      ceiling.canonical(),
+      ...(alsoHeldTo === undefined
+        ? []
+        : [this.readAccessFingerprint(alsoHeldTo, restrictedTypes)]),
     ]);
   }
 
@@ -674,7 +726,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       return this.#narrowToAgent(
         principal.agent,
         caller,
-        this.decide(caller, action, resource),
+        (person) => this.decide(person, action, resource),
         action,
         resource,
       );
@@ -786,9 +838,13 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       const decision = this.decide(principal, action, resource);
       if (decision !== null && isAgentRefusal(decision)) return [decision];
       const explained = this.explain(caller, action, resource);
-      return decision === null
-        ? explained.filter((entry) => entry.adminFallback !== true)
-        : explained;
+      if (decision === null) {
+        return explained.filter((entry) => entry.adminFallback !== true);
+      }
+      if (decision.dependsOn === undefined) return explained;
+      // the deciding entry; someone else the agent is held to can add to it
+      const [first, ...rest] = explained;
+      return [{ ...first, dependsOn: decision.dependsOn }, ...rest];
     }
     const refusal = this.#integrationRefusal(principal, action, resource);
     if (refusal) return [refusal];
@@ -888,7 +944,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       return this.#narrowToAgent(
         principal.agent,
         caller,
-        this.decideAll(caller, action, kind),
+        (person) => this.decideAll(person, action, kind),
         action,
         { kind, name: "*" },
       );
@@ -941,7 +997,8 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       const standing = this.#agents?.standingOf(principal.agent);
       if (
         standing?.kind !== "active" ||
-        !standing.ceiling.allowsSomewhere(action, kind)
+        !standing.ceiling.allowsSomewhere(action, kind) ||
+        !this.#alsoHeldAllowsSomewhere(standing, action, kind)
       ) return false;
       const caller = withoutAgent(principal);
       return this.hasAnyGrantForKind(caller, action, kind) ||

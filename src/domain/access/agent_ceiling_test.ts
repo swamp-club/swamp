@@ -26,6 +26,7 @@ import {
   kindResource,
 } from "./access_decision_service.ts";
 import {
+  AGENT_ALSO_HELD_GRANT_ID,
   AGENT_CEILING_GRANT_ID,
   AGENT_UNKNOWN_GRANT_ID,
   type AgentStanding,
@@ -36,6 +37,7 @@ import {
   GrantBasedAccessDecisionService,
   type GrantBasedAccessDecisionServiceOptions,
   INTEGRATION_CEILING_GRANT_ID,
+  integrationRefusalReason,
 } from "./grant_based_access_decision_service.ts";
 import { createConditionEvaluator } from "./policy_snapshot_loader.ts";
 import { PolicySnapshot } from "./policy_snapshot.ts";
@@ -280,4 +282,67 @@ Deno.test("grantUsableThroughClient: shows an agent's caller only grants the cei
   const s = service([ADMIN, read], active(reading("workflow:deploy")));
   assert(s.grantUsableThroughClient(AGENT, read, "read"));
   assertEquals(s.grantUsableThroughClient(AGENT, ADMIN, "admin"), false);
+});
+
+const BOB: AccessPrincipal = {
+  ...ALICE,
+  principal: { kind: "user", id: "bob" },
+};
+const forBob = (grant: Grant): Grant => ({
+  ...grant,
+  subject: { kind: "user", name: "bob" },
+});
+
+Deno.test("agent held to a second person: a refusal through them has its own reason", () => {
+  const decisions = service(
+    [grant("allow", ["read"], "workflow", "*")],
+    { kind: "active", ceiling: reading("workflow:*"), alsoHeldTo: BOB },
+  );
+  const refused = decisions.decide(AGENT, "read", DEPLOY);
+  assertEquals(refused?.effect, "deny");
+  assertEquals(refused?.grantId, AGENT_ALSO_HELD_GRANT_ID);
+  assertEquals(
+    integrationRefusalReason(AGENT_ALSO_HELD_GRANT_ID),
+    "whoever resumed the run may not do this",
+  );
+});
+
+Deno.test("agent held to a second person: an allow depends on every field that either person's depends on", () => {
+  const onRun = (field: string): Grant => ({
+    ...grant("allow", ["read"], "workflow", "*"),
+    condition: `run.${field} == "x"`,
+  });
+  const pending = { ...DEPLOY, pending: ["run", "other"] };
+  const dependsOn = (...grants: Grant[]) => {
+    const s = service(grants, {
+      kind: "active",
+      ceiling: reading("workflow:*"),
+      alsoHeldTo: BOB,
+    });
+    const decided = s.decide(AGENT, "read", pending)?.dependsOn;
+    assertEquals(s.explain(AGENT, "read", pending)[0].dependsOn, decided);
+    return decided;
+  };
+  const always = grant("allow", ["read"], "workflow", "*");
+  assertEquals(dependsOn(always, forBob(always)), undefined);
+  assertEquals(dependsOn(always, forBob(onRun("id"))), ["run", "other"]);
+  assertEquals(dependsOn(onRun("id"), forBob(always)), ["run", "other"]);
+  assertEquals(dependsOn(onRun("id"), forBob(onRun("id"))), ["run", "other"]);
+});
+
+Deno.test("agent held to a second person: the read fingerprint changes with what they may read", () => {
+  const alices = grant("allow", ["read"], "workflow", "*");
+  const fingerprint = (...bobs: Grant[]) =>
+    service([alices, ...bobs.map(forBob)], {
+      kind: "active",
+      ceiling: reading("workflow:*"),
+      alsoHeldTo: BOB,
+    }).readAccessFingerprint(AGENT, []);
+  const one = grant("allow", ["read"], "workflow", "deploy");
+  assertEquals(fingerprint(one), fingerprint(one));
+  assertNotEquals(fingerprint(one), fingerprint());
+  assertNotEquals(
+    fingerprint(one),
+    fingerprint(grant("allow", ["read"], "workflow", "billing")),
+  );
 });

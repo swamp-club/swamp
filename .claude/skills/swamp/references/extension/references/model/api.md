@@ -652,7 +652,10 @@ const ran = await caller.runModel({ definition: "lookup-dns", method: "get" });
   what is still running. A run ends only when its own method watches
   `context.signal`.
 - It is not set on a remote worker. It throws on a serve with no authentication,
-  and in a run with no recorded starter.
+  in a run with no recorded starter, and once a token behind the run is revoked.
+- In a workflow run that someone else resumed, it still acts for the starter,
+  but reaches only what both people may reach. An admin who resumes adds no
+  limit.
 - With no serve, the caller is whoever runs swamp, held only to the ceiling.
 - The run is recorded like any other. Anyone who may read the behavior's runs
   and data can read what the method logs and saves, not only the caller.

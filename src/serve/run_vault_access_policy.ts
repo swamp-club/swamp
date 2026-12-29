@@ -542,10 +542,17 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
   }
 }
 
+export interface RunPerson {
+  readonly inputs: RunPrincipalInputs;
+  /** null once they are unknown or their token is no longer valid */
+  readonly standing: () => Promise<AccessPrincipal | null>;
+}
+
 export type RunCallerAccess = (
-  inputs: RunPrincipalInputs,
-  standing: () => Promise<AccessPrincipal | null>,
+  starter: RunPerson,
   runId: () => string | undefined,
+  /** someone else who asked for the run to go on */
+  resumer?: RunPerson,
 ) => CallerAccessPort;
 
 export interface RunVaultScopeContext extends RunVaultPolicyDeps {
@@ -683,8 +690,7 @@ export function createRunVaultScope(
       emitRunVaultDenial(ctx, inputs, policy.principal, denial, scope.runId),
     definitionApprovals: ctx.definitionApprovals,
     callerAccess: ctx.runCallerAccess?.(
-      inputs,
-      () => policy.accessPrincipal(),
+      { inputs, standing: () => policy.accessPrincipal() },
       () => scope.runId,
     ),
     ...runStepPolicy(ctx, policy, inputs, () => scope.runId),
@@ -743,14 +749,17 @@ export function resumeRunVaultScope(
     principal: resumerPolicy.principal,
     decide: (...args) => resumerPolicy.decide(...args),
   };
-  // one person's rights are never lent to another who resumes their run
-  const actsAs: RunPrincipalInputs =
-    resumerPolicy.principal === runPolicy.principal ? resumer : {
-      source: "missing",
-      label: "a run resumed by someone else",
-    };
   const runId = () => scope.runId;
   const scope: { access?: RunVaultAccess; runId?: string } = { runId: run.id };
+  const starter: RunPerson = {
+    inputs: runInputs,
+    standing: () => runPolicy.accessPrincipal(),
+  };
+  const resumedBy: RunPerson = {
+    inputs: resumer,
+    standing: () => resumerPolicy.accessPrincipal(),
+  };
+  const samePerson = resumerPolicy.principal === runPolicy.principal;
   scope.access = RunVaultAccess.create({
     policy: runPolicy,
     // one audit event, under the principal whose grants refused
@@ -766,10 +775,11 @@ export function resumeRunVaultScope(
       );
     },
     definitionApprovals: ctx.definitionApprovals,
+    // one person's rights are never lent to another who resumes their run
     callerAccess: ctx.runCallerAccess?.(
-      actsAs,
-      () => resumerPolicy.accessPrincipal(),
+      samePerson ? resumedBy : starter,
       runId,
+      samePerson ? undefined : resumedBy,
     ),
     ...runStepPolicy(ctx, runPolicy, runInputs, runId),
   }).narrowedBy(

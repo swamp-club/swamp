@@ -65,6 +65,7 @@ import {
 import {
   emitRunStepDenial,
   type RunCallerAccess,
+  type RunPerson,
   type RunPrincipalInputs,
 } from "../run_vault_access_policy.ts";
 import { type AgentRequester, createAgentRequester } from "./agent_request.ts";
@@ -98,35 +99,53 @@ function toolRunDecisions(
 
 /** context.asCaller under serve: every decision is serve's own, made at the call */
 export function runCallerAccess(ctx: ConnectionContext): RunCallerAccess {
-  return (inputs, standing, runId) =>
+  return (starter, runId, resumer) =>
     callerAccessPort(ctx, async () => {
-      const now = await standing();
-      if (inputs.source === "missing" || now === null) {
-        throw unavailable(
-          "whoever started this run is not known, or their token is no longer valid",
-        );
-      }
-      const { principal, tokenBinding, client, origin } = inputs;
+      const caller = await callerNow(
+        starter,
+        "nothing recorded says who started this run",
+        "the token this run was started with is no longer valid. Start the run again",
+      );
+      const second = resumer && await callerNow(
+        resumer,
+        "whoever resumed this run cannot be identified",
+        "the token this run was resumed with is no longer valid. Resume the run again",
+      );
       return {
-        principal,
-        caller: {
-          access: {
-            principal,
-            collectives: now.collectives,
-            groups: now.groups,
-            sourceIp: "",
-            ...origin,
-            client,
-            // an app's own limits hold, and an app with no delegation is refused
-            delegation: tokenBinding &&
-              delegationOfSessionName(tokenBinding.name),
-            agent: undefined,
-          },
-          principal: principalToString(principal),
-          ...(tokenBinding === undefined ? {} : { token: tokenBinding }),
-        },
+        ...caller,
+        alsoHeldTo: second &&
+          accessPrincipalOf(second.principal, second.caller),
       };
     }, runId);
+}
+
+async function callerNow(
+  { inputs, standing }: RunPerson,
+  unidentified: string,
+  ended: string,
+): Promise<Pick<Starter, "caller" | "principal">> {
+  if (inputs.source === "missing") throw unavailable(unidentified);
+  const now = await standing();
+  if (now === null) throw unavailable(ended);
+  const { principal, tokenBinding, client, origin } = inputs;
+  return {
+    principal,
+    caller: {
+      access: {
+        principal,
+        collectives: now.collectives,
+        groups: now.groups,
+        sourceIp: "",
+        ...origin,
+        client,
+        // an app's own limits hold, and an app with no delegation is refused
+        delegation: tokenBinding && delegationOfSessionName(tokenBinding.name),
+        agent: undefined,
+      },
+      principal: principalToString(principal),
+      ...(tokenBinding === undefined ? {} : { token: tokenBinding }),
+    },
+  };
 }
 
 function unavailable(reason: string): UserError {
@@ -136,9 +155,25 @@ function unavailable(reason: string): UserError {
   );
 }
 
+function accessPrincipalOf(
+  principal: Principal,
+  { access }: HttpCaller,
+): AccessPrincipal {
+  return {
+    principal,
+    collectives: access.collectives,
+    groups: [...access.groups],
+    client: access.client,
+    delegation: access.delegation,
+    agent: access.agent,
+  };
+}
+
 interface Starter {
   readonly caller: HttpCaller;
   readonly principal: Principal;
+  /** someone else who asked for the run to go on */
+  readonly alsoHeldTo?: AccessPrincipal;
 }
 
 export function callerAccessPort(
@@ -156,8 +191,9 @@ export function callerAccessPort(
         version: CEILING_FORMAT_VERSION,
         ceiling,
       });
-      const { caller, principal } = await starter();
+      const { caller, principal, alsoHeldTo } = await starter();
       return openAccess(ctx, running, caller, principal, {
+        alsoHeldTo,
         behavior,
         ceiling: parsed,
         signal,
@@ -173,16 +209,17 @@ function openAccess(
   running: RunningAgents,
   caller: HttpCaller,
   principal: Principal,
-  { behavior, ceiling, signal, runId, standing }: {
+  { behavior, ceiling, alsoHeldTo, signal, runId, standing }: {
     readonly behavior: { readonly name: string; readonly version: number };
     readonly ceiling: Ceiling;
+    readonly alsoHeldTo?: AccessPrincipal;
     readonly signal: AbortSignal;
     readonly runId: string;
     readonly standing: () => Promise<unknown>;
   },
 ): CallerAccess {
   const sourceIp = caller.access.sourceIp ?? "";
-  const agent = running.start({ ...behavior, ceiling }, runId);
+  const agent = running.start({ ...behavior, ceiling, alsoHeldTo }, runId);
   let request;
   let connection;
   try {
@@ -207,11 +244,7 @@ function openAccess(
     return (await canonical.dataOwners(owner)).every(readable);
   };
   const accessPrincipal: AccessPrincipal = {
-    principal,
-    collectives: caller.access.collectives,
-    groups: [...caller.access.groups],
-    client: caller.access.client,
-    delegation: caller.access.delegation,
+    ...accessPrincipalOf(principal, caller),
     agent: agent.key,
   };
   const requestId = crypto.randomUUID();

@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { AgentLookup, AgentStanding } from "../access/agent_ceiling.ts";
+import type { AccessPrincipal } from "../access/access_decision_service.ts";
 import type { Ceiling } from "../access/ceiling.ts";
 
 const RUN_KEY = /^(.+)@\d+\/([^/]+)\/[^/]+$/;
@@ -38,6 +39,7 @@ export interface StartedAgent {
   readonly name: string;
   readonly version: number;
   readonly ceiling: Ceiling;
+  readonly alsoHeldTo?: AccessPrincipal;
 }
 
 export interface RunningAgent {
@@ -53,11 +55,13 @@ export interface RunningAgent {
 export class RunningAgents implements AgentLookup {
   readonly #running = new Map<string, AgentStanding>();
 
-  start(definition: StartedAgent, runId: string): RunningAgent {
+  start(
+    { name, version, ...heldTo }: StartedAgent,
+    runId: string,
+  ): RunningAgent {
     // one run may act as its caller several times at once, so each has its own
-    const key =
-      `${definition.name}@${definition.version}/${runId}/${crypto.randomUUID()}`;
-    this.#running.set(key, { kind: "active", ceiling: definition.ceiling });
+    const key = `${name}@${version}/${runId}/${crypto.randomUUID()}`;
+    this.#running.set(key, { kind: "active", ...heldTo });
     return { key, release: () => void this.#running.delete(key) };
   }
 
