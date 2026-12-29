@@ -31,22 +31,21 @@ import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpe
 const ignore = Deno.build.os === "windows";
 
 // Answers each line typed with the size signals it had and the size it sees.
-// A signal can interrupt read, so only repeated failures mean the end.
+// Some shells hold a trap until read returns, so a child reads while this waits.
 const AGENT = `
 n=0
-bad=0
 seen=
 trap 'n=$((n+1)); seen="$seen,$(stty size | tr " " x)"' WINCH
 [ -z "$FILL" ] || head -c 700000 /dev/zero | tr '\\0' x
 echo "READY"
-while [ $bad -lt 100 ]; do
-  if read -r line; then
-    bad=0
-    [ "$line" != quit ] || exit 0
-    echo "GOT $line signals=$n size=$(stty size) seen=$seen."
-  else
-    bad=$((bad+1))
-  fi
+while :; do
+  { read -r line && echo "$line" > "$0.line"; } < /dev/tty &
+  reader=$!
+  while kill -0 $reader 2>/dev/null; do wait $reader; done
+  read -r line < "$0.line" || exit 1
+  rm "$0.line"
+  [ "$line" != quit ] || exit 0
+  echo "GOT $line signals=$n size=$(stty size) seen=$seen."
 done
 `;
 
