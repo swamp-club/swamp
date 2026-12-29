@@ -516,7 +516,7 @@ export function definitionNamesOf(options: {
             ...(file === undefined ? {} : { key: file }),
           });
         });
-        found.push(...files.map((file) => ({ ...file, tier })));
+        for (const file of files) found.push({ ...file, tier });
       };
       for (const { partition } of commitStore.definitionHeads(namespace)) {
         await read(partition, "auto");

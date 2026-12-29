@@ -121,6 +121,8 @@ const LOOKUPS_BY_A_TYPE_PASSED_IN: readonly string[] = [
   "src/domain/models/model_lookup.ts: findByName type",
   "src/domain/workflows/execution_service.ts: findByName modelType",
   "src/infrastructure/datastore_v3/trusted_evaluations.ts: findByName type",
+  // reads an evaluated copy; nothing is created through it
+  "src/infrastructure/persistence/yaml_evaluated_definition_repository.ts: findByName type",
   "src/libswamp/access/run_deps.ts: findByName type",
   "src/libswamp/worker/run_deps.ts: findByName type",
   "src/serve/capability_service.ts: findByName type",

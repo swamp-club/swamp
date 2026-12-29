@@ -477,6 +477,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes the datastore's own control-plane records byte for byte; nothing is evaluated from an expression.",
     "src/infrastructure/persistence/control_plane_copy.ts: markControlPlaneMoved":
       "Writes only the current time as the moved mark; never a value derived from an expression.",
+    "src/infrastructure/datastore_v3/v3_config_adoption.ts: heldNamesChanged":
+      "Writes the paths, names and holder ids of behavior files left out for a held name; never an argument value or a value derived from an expression.",
     "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts: writeProgress":
       "Writes the seed's id, step, counts and timings and the target's type, namespace and config digest; never the config or a value derived from an expression.",
     "src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts: probeFolding":
