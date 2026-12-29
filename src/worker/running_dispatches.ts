@@ -114,6 +114,14 @@ export class RunningDispatches {
     return this.#records.size + this.#running - this.active;
   }
 
+  /** a dispatch is waiting for this worker to come back within its hold */
+  get holding(): boolean {
+    for (const record of this.#records.values()) {
+      if (record.holdTimer !== undefined) return true;
+    }
+    return false;
+  }
+
   async start(
     id: string,
     connection: WorkerConnection,

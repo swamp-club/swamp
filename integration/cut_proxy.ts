@@ -32,6 +32,8 @@ export interface CutProxy {
   holdReplies(): () => void;
   /** while true, a new connection is cut as soon as it carries a request */
   loseNewRequests: boolean;
+  /** how a new connection fares; `ignore` accepts it and never answers */
+  newConnections: "serve" | "close" | "ignore" | "limit";
   /** requests sent into a cut connection, its control sockets left out */
   lostRequests(): number;
   dataRequests(): number;
@@ -51,7 +53,27 @@ export function startCutProxy(target: string): CutProxy {
   let dataRequests = 0;
   let held: Promise<void> | undefined;
 
+  const ignored = new Set<Deno.TcpConn>();
+  const refuse = async (
+    client: Deno.TcpConn,
+    how: "close" | "ignore" | "limit",
+  ) => {
+    if (how === "ignore") return void ignored.add(client);
+    if (how === "limit") {
+      await client.read(new Uint8Array(64 * 1024));
+      await client.write(
+        new TextEncoder().encode(
+          "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ),
+      );
+    }
+    closeQuietly(client);
+  };
+
   const serve = async (client: Deno.TcpConn) => {
+    if (proxy.newConnections !== "serve") {
+      return await refuse(client, proxy.newConnections);
+    }
     const upstream = await Deno.connect({
       hostname: "127.0.0.1",
       port: Number(port),
@@ -114,6 +136,7 @@ export function startCutProxy(target: string): CutProxy {
 
   const proxy: CutProxy = {
     loseNewRequests: false,
+    newConnections: "serve",
     url: `${protocol}//127.0.0.1:${listener.addr.port}`,
     cut: (lost, options) => {
       for (const connection of connections) {
@@ -131,6 +154,7 @@ export function startCutProxy(target: string): CutProxy {
     close: async () => {
       listener.close();
       for (const { conns } of connections) conns.forEach(closeQuietly);
+      ignored.forEach(closeQuietly);
       await accepting;
     },
   };

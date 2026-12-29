@@ -56,8 +56,9 @@ import {
   createTlsHttpClient,
   diagnoseTlsMessage,
   getDefaultHttpClient,
-  probeServeRestarting,
+  probeServe,
   RESTART_STATUSES,
+  type ServeProbe,
 } from "../cli/remote_run.ts";
 
 const logger = getSwampLogger(["worker", "connect"]);
@@ -69,13 +70,17 @@ const REFRESH_FRACTION = 2 / 3;
 
 const RECONNECT_BASE_DELAY_MS = 1_000;
 const RECONNECT_MAX_DELAY_MS = 30_000;
+// leaves several attempts inside the time serve holds a dispatch
+const HELD_RECONNECT_MAX_DELAY_MS = 10_000;
+// only while a dispatch is held: a proxy that first starts serve may take longer
+const HELD_CONNECT_TIMEOUT_MS = 10_000;
 
 // long enough to ride out a serve restart; measured from the first failure of a streak
 const PRE_ENROLL_RETRY_BUDGET_MS = 5 * 60_000;
 
 const MAX_PRE_ENROLL_FAILURES = 3;
 
-const ENROLL_BUSY_MIN_DELAY_MS = 1_000;
+const ASKED_MIN_DELAY_MS = 1_000;
 const ENROLL_BUSY_MAX_DELAY_MS = 30_000;
 
 export type WorkerStatusEvent =
@@ -136,8 +141,9 @@ export interface RunWorkerOptions {
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   random?: () => number;
-  isServeRestarting?: (failure: string) => Promise<boolean>;
+  probeServe?: (failure: string) => Promise<ServeProbe>;
   dispatchHoldMs?: number;
+  heldConnectTimeoutMs?: number;
   pingIntervalMs?: number;
   pingTimeoutMs?: number;
 }
@@ -297,12 +303,13 @@ async function runWorkerFrom(
   const sleep = options.sleep ?? abortableDelay;
   let failureStreakStartMs: number | null = null;
   let otherFailures = 0;
-  let lastFailureRestarting = false;
-  let busyDelayMs: number | undefined;
+  let lastFailureRiddenOut = false;
+  let hasEnrolled = false;
+  let askedDelayMs: number | undefined;
   const random = options.random ?? Math.random;
-  const isServeRestarting = options.isServeRestarting ??
+  const probe = options.probeServe ??
     ((failure: string) =>
-      serveRestartingFromFailure(
+      probeServeAfterFailure(
         failure,
         options.url,
         options.headers,
@@ -328,6 +335,9 @@ async function runWorkerFrom(
           gate,
           cacheDirPath: join(cacheDir, "bundles"),
           concurrency,
+          connectTimeoutMs: running.holding
+            ? options.heldConnectTimeoutMs ?? HELD_CONNECT_TIMEOUT_MS
+            : undefined,
           onDispatchHandlerRegistered: (handle, channel, close) => {
             currentDrainHandle = handle;
             currentChannel = channel;
@@ -350,10 +360,11 @@ async function runWorkerFrom(
             dispatches.active--;
           },
         }));
+      hasEnrolled = true;
       failureStreakStartMs = null;
       otherFailures = 0;
-      lastFailureRestarting = false;
-      busyDelayMs = undefined;
+      lastFailureRiddenOut = false;
+      askedDelayMs = undefined;
       options.onStatus?.({ kind: "disconnected", reason: outcome });
       delayMs = RECONNECT_BASE_DELAY_MS;
     } catch (error) {
@@ -370,13 +381,39 @@ async function runWorkerFrom(
         throw error;
       }
       const message = diagnoseTlsMessage(raw) ?? raw;
-      busyDelayMs = enrollBusyDelayMs(error, delayMs, random);
-      // a busy serve is waited out on the same budget as a restarting one
-      lastFailureRestarting = busyDelayMs !== undefined ||
-        await isServeRestarting(raw);
+      askedDelayMs = enrollBusyDelayMs(error, delayMs, random);
+      const serve: {
+        state: ServeProbe["state"] | "busy";
+        retryAfterMs?: number;
+      } = askedDelayMs !== undefined
+        ? { state: "busy" }
+        : error instanceof ConnectTimeoutError
+        ? { state: "unreachable" }
+        : await probe(raw);
+      // an unreachable serve may be a wrong address until one enrollment proves
+      // the address right
+      lastFailureRiddenOut = serve.state === "busy" ||
+        serve.state === "restarting" ||
+        (hasEnrolled &&
+          (serve.state === "unreachable" || serve.state === "limited"));
+      if (lastFailureRiddenOut && serve.retryAfterMs !== undefined) {
+        // a held dispatch is lost by waiting longer than serve holds it
+        askedDelayMs = running.holding
+          ? Math.min(
+            Math.max(ASKED_MIN_DELAY_MS, serve.retryAfterMs),
+            HELD_RECONNECT_MAX_DELAY_MS,
+          )
+          : spreadDelayMs(serve.retryAfterMs, random);
+      }
+      // the attempt has already waited longer than most backoffs would
+      if (error instanceof ConnectTimeoutError) {
+        askedDelayMs = RECONNECT_BASE_DELAY_MS;
+      }
       let giveUp: string | undefined;
-      if (lastFailureRestarting) {
-        otherFailures = 0;
+      if (lastFailureRiddenOut) {
+        // serve answers 429 to a credential it keeps refusing, so a 429 must not
+        // clear the count of those refusals
+        if (serve.state !== "limited") otherFailures = 0;
         const failedAtMs = now();
         failureStreakStartMs ??= failedAtMs;
         const elapsedMs = failedAtMs - failureStreakStartMs;
@@ -404,19 +441,22 @@ async function runWorkerFrom(
     ) {
       break;
     }
+    const backoffMs = running.holding
+      ? Math.min(delayMs, HELD_RECONNECT_MAX_DELAY_MS)
+      : delayMs;
     // the last sleep is cut short so one final attempt lands at the budget
-    const sleepMs = lastFailureRestarting && failureStreakStartMs !== null
+    const sleepMs = lastFailureRiddenOut && failureStreakStartMs !== null
       ? Math.min(
-        busyDelayMs ?? delayMs,
+        askedDelayMs ?? backoffMs,
         budgetMs - (now() - failureStreakStartMs),
       )
-      : delayMs;
+      : backoffMs;
     options.onStatus?.({ kind: "retrying", delayMs: sleepMs });
     await observeExecutionWork("enrollment.retry", {
       "swamp.enrollment.attempt": attempt,
       "swamp.retry.delay_ms": sleepMs,
     }, () => sleep(sleepMs, options.signal));
-    if (busyDelayMs === undefined) {
+    if (askedDelayMs === undefined) {
       delayMs = Math.min(delayMs * 2, RECONNECT_MAX_DELAY_MS);
     }
   }
@@ -475,11 +515,7 @@ function isPermanentEnrollmentFailure(error: unknown): boolean {
     message.includes("allowance exhausted");
 }
 
-/**
- * how long to wait out an ENROLL_BUSY refusal, spread over up to twice what
- * serve asked for so a refused burst does not return at once; undefined for any
- * other failure
- */
+/** how long to wait out an ENROLL_BUSY refusal; undefined for any other failure */
 function enrollBusyDelayMs(
   error: unknown,
   fallbackMs: number,
@@ -489,27 +525,38 @@ function enrollBusyDelayMs(
     return undefined;
   }
   const details = EnrollBusyDetailsSchema.safeParse(error.details);
-  const askedMs = Math.min(
-    ENROLL_BUSY_MAX_DELAY_MS,
-    Math.max(
-      ENROLL_BUSY_MIN_DELAY_MS,
+  return spreadDelayMs(
+    Math.min(
+      ENROLL_BUSY_MAX_DELAY_MS,
       details.success ? details.data.retryAfterMs : fallbackMs,
     ),
+    random,
   );
-  return Math.round(askedMs * (1 + random()));
+}
+
+/** up to twice what was asked for, so a refused burst does not return at once */
+function spreadDelayMs(askedMs: number, random: () => number): number {
+  return Math.round(Math.max(ASKED_MIN_DELAY_MS, askedMs) * (1 + random()));
 }
 
 // a status the upgrade carried decides; without one only the probe can tell a
 // refusal from a DNS failure or a timeout
-async function serveRestartingFromFailure(
+async function probeServeAfterFailure(
   failure: string,
   url: string,
   headers: Record<string, string> | undefined,
   caCerts: string[] | undefined,
-): Promise<boolean> {
+): Promise<ServeProbe> {
   const status = failure.match(/Invalid status code: (\d+)/);
-  if (status) return RESTART_STATUSES.has(Number(status[1]));
-  return await probeServeRestarting(url, headers, caCerts);
+  if (status === null) return await probeServe(url, headers, caCerts);
+  if (status[1] === "429") {
+    // the socket error does not carry Retry-After
+    const probed = await probeServe(url, headers, caCerts);
+    return probed.state === "limited" ? probed : { state: "limited" };
+  }
+  return {
+    state: RESTART_STATUSES.has(Number(status[1])) ? "restarting" : "answered",
+  };
 }
 
 function formatElapsed(ms: number): string {
@@ -570,6 +617,17 @@ export function enrolledDataPlaneUrl(
   return dataPlaneUrlFromConnectUrl(options.url, forwardedPrefix);
 }
 
+class ConnectTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(
+      `socket closed before enrollment: no answer within ${
+        formatElapsed(timeoutMs)
+      }`,
+    );
+    this.name = "ConnectTimeoutError";
+  }
+}
+
 interface ConnectOnceArgs {
   options: RunWorkerOptions;
   credential: WorkerCredential;
@@ -580,6 +638,7 @@ interface ConnectOnceArgs {
   gate: GateState;
   cacheDirPath: string;
   concurrency: number;
+  connectTimeoutMs: number | undefined;
   onDispatchHandlerRegistered: (
     handle: DispatchHandlerHandle,
     channel: RpcChannel,
@@ -612,6 +671,7 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
     let enrolled = false;
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     let pingTimer: ReturnType<typeof setTimeout> | undefined;
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
 
     const finish = (reason: string, error?: Error) => {
@@ -623,6 +683,7 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
         clearTimeout(refreshTimer);
       }
       clearTimeout(pingTimer);
+      clearTimeout(connectTimer);
       options.signal?.removeEventListener("abort", onShutdown);
       channel.close(reason);
       args.running.connectionClosed(connection, args.holdsDispatches());
@@ -640,6 +701,14 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
 
     const onShutdown = () => finish("shutdown requested");
     options.signal?.addEventListener("abort", onShutdown, { once: true });
+
+    const { connectTimeoutMs } = args;
+    if (connectTimeoutMs !== undefined) {
+      connectTimer = setTimeout(
+        () => finish("timed out", new ConnectTimeoutError(connectTimeoutMs)),
+        connectTimeoutMs,
+      );
+    }
 
     const scheduleRefresh = () => {
       const ttl = session.expiresAtMs - Date.now();
@@ -675,6 +744,7 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
     };
 
     socket.onopen = () => {
+      clearTimeout(connectTimer);
       // the orchestrator can dispatch before its enroll reply arrives, so the
       // handler exists from the start and holds each dispatch until enrollment
       // is complete; a failed enrollment refuses them

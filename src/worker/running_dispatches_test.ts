@@ -91,6 +91,47 @@ Deno.test("RunningDispatches: a drop holds the runner, and a resume answers with
   assertEquals(dispatches.size, 0);
 });
 
+Deno.test("RunningDispatches: holding is true from a drop until the dispatch resumes", async () => {
+  const dispatches = new RunningDispatches();
+  const first = connect();
+  const run = Promise.withResolvers<DispatchResult>();
+  const answered = dispatches.start(
+    "d1",
+    first.connection,
+    first.ctx,
+    () => run.promise,
+  );
+  assertEquals(dispatches.holding, false);
+  first.drop();
+  dispatches.connectionClosed(first.connection, true);
+  assertEquals(dispatches.holding, true);
+  const next = connect();
+  dispatches.reconnected(["d1"]);
+  const resumed = dispatches.resume("d1", 0, next.connection, next.ctx);
+  assertEquals(dispatches.holding, false);
+  run.resolve(RESULT);
+  await Promise.all([answered, resumed]);
+  dispatches.settle("d1");
+});
+
+Deno.test("RunningDispatches: holding ends with the hold, while the abandoned runner is still stopping", async () => {
+  const dispatches = new RunningDispatches({ holdMs: 1 });
+  const first = connect();
+  const run = Promise.withResolvers<DispatchResult>();
+  const answered = dispatches.start("d1", first.connection, first.ctx, (d) => {
+    d.signal.addEventListener("abort", () => stopping.resolve());
+    return run.promise;
+  });
+  const stopping = Promise.withResolvers<void>();
+  first.drop();
+  dispatches.connectionClosed(first.connection, true);
+  await stopping.promise;
+  assertEquals(dispatches.size, 1);
+  assertEquals(dispatches.holding, false);
+  run.resolve(RESULT);
+  await answered;
+});
+
 Deno.test("RunningDispatches: a result finished while disconnected is kept until settled", async () => {
   const dispatches = new RunningDispatches();
   const first = connect();
