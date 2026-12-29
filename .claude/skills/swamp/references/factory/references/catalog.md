@@ -488,7 +488,7 @@ crash never blocks for good.
   or when the item has moved on.
 - `release`: takes `subject` and `turn`. Idempotent.
 - `claim`: takes `item`, `state`, `minutes`. Claims an item's stage, so that its
-  work runs once. Never fails because another run has it: read `won`, `turn`,
+  work runs once. Doesn't fail when another run has it: read `won`, `turn`,
   `subject`, `entered` and `exhausted`. Needs no `open`, and nothing in the
   item's `leases`.
 - `keep` **[read]**: takes the claim's `turn`; answers `mayWork`, `mine` and
@@ -946,8 +946,8 @@ swamp behavior run acme-42-security check --input subject=plan:acme-42@v1#1
 
 **The agent always runs in its CLI's sandbox, without the project's or the
 user's own settings** (from 2026.12.26.3), so the code under review can't make
-the CLI run a program. That needs Claude Code 2.1.316 or later, or Codex
-0.156.0, and on Linux `bubblewrap` and `socat` (Claude) or user namespaces
+the CLI run a program. That needs Claude Code 2.1.316 or later, or Codex 0.156.0
+or later, and on Linux `bubblewrap` and `socat` (Claude) or user namespaces
 (Codex); without them the check is refused, naming what is missing. A runner of
 another type must accept `sandbox` and answer `sandboxed: true`, and, from
 2026.12.28.1, accept `reads` and answer `reads: workingDir` (not sent with

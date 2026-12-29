@@ -286,7 +286,12 @@ export const extension = {
           ? "method"
           : "workflow";
         const answer = {
-          ...{ state, entry, since: since ?? "", action, method, workflow },
+          state,
+          entry,
+          since: since ?? "",
+          action,
+          method,
+          workflow,
         };
         return {
           dataHandles: [

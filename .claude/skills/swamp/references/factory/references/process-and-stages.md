@@ -258,7 +258,8 @@ named after the item and the state (`lease-<item>-stage-<state>`):
    isn't paid for twice, and nothing is repaired once the claim is lost.
 4. `failed`, after the last steps with `condition: { type: always }`: when
    `keep` doesn't say `lost` and the item is still in the state, move it to
-   `needs_attention`.
+   `needs_attention`. A run that didn't win the claim reads `lost`, so it
+   doesn't stop the one at work.
 5. `end`, after `failed` with `always`: `release`, with the claim's `subject`
    and `turn`, when `keep` says `mine`.
 
