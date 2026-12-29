@@ -107,6 +107,7 @@ export function createServeEventSources(
           ...(notice.event !== undefined
             ? { event: JSON.parse(notice.event) }
             : {}),
+          ...(notice.worker !== undefined ? { worker: notice.worker } : {}),
           message: notice.message,
         }));
       }

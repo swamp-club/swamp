@@ -126,7 +126,13 @@ export class SourcePlacements {
       kind: "worker",
       placement: {
         worker: chosen.name,
-        channel: () => this.#deps.gateway.sourceChannel(chosen.name),
+        channel: () => {
+          // one that restarted since may not match any more
+          if (this.#instance(assignment) === undefined) {
+            throw new Error("it left before the source could start");
+          }
+          return this.#deps.gateway.sourceChannel(chosen.name);
+        },
         runs: this.#deps.runs,
         bundles: this.#deps.bundles,
         unconfirmed: () => this.#hold(name, assignment),
@@ -151,6 +157,14 @@ export class SourcePlacements {
     for (const [source, hold] of this.#holds) {
       if (isIts(hold)) this.#holds.delete(source);
     }
+  }
+
+  #instance(
+    of: Pick<Assignment, "worker" | "instanceUuid">,
+  ): SourceWorker | undefined {
+    return this.#deps.gateway.sourceCandidates().find((worker) =>
+      worker.name === of.worker && worker.instanceUuid === of.instanceUuid
+    );
   }
 
   #sourcesOn(worker: string): number {
@@ -180,9 +194,7 @@ export class SourcePlacements {
 
   /** a restarted worker is another instance, which knows nothing of the run */
   #ask(source: string, hold: Hold): void {
-    const channel = this.#deps.gateway.sourceCandidates().find((worker) =>
-      worker.name === hold.worker && worker.instanceUuid === hold.instanceUuid
-    )?.channel;
+    const channel = this.#instance(hold)?.channel;
     if (!channel || channel === hold.asked) return;
     hold.asked = channel;
     channel.call(WorkerMethod.sourceSettled, { source }).then(() => {

@@ -141,6 +141,18 @@ Deno.test("event source placement: a source that fails on one worker runs on ano
   });
 });
 
+Deno.test("event source placement: a source that an event stops says on which worker it ran", async () => {
+  await withPlacedSource(BY_LABEL, async ({ serve, status }) => {
+    await waitFor(() => status().state === "stopped", "it stops", SLOW);
+    const [line, ...others] = serve.jsonLines.map((text) => JSON.parse(text));
+    assertEquals(others, []);
+    assertEquals(
+      [line.status, line.worker, line.event],
+      ["event_source_stopped", "it-worker", "nan"],
+    );
+  }, { config: { mode: "nan" } });
+});
+
 Deno.test("event source placement: a reload with another entry starts it only once the old process is gone", async () => {
   await withPlacedSource(BY_LABEL, async ({ rig, serve, running }) => {
     await running("it-worker");

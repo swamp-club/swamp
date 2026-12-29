@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { channelPair } from "../../domain/remote/channel_pair_test_helpers.ts";
 import { WorkerMethod } from "../../domain/remote/protocol.ts";
@@ -174,6 +179,16 @@ Deno.test("SourcePlacements: a worker that fails to answer is asked again", asyn
   state.pool[0] = worker("a", { channel: serve });
   await waitFor(() => placements.take(entry).kind === "worker", "a place");
   assertEquals(asked, 2);
+});
+
+Deno.test("SourcePlacements: a worker that restarted after it was chosen is not given the source", () => {
+  const { state, placements } = fixture(worker("a"));
+  const { placement } = onWorker(
+    placements.take({ name: "orders", ...AT_SITE }),
+  );
+  assertEquals(placement.channel(), state.pool[0].channel);
+  state.pool[0] = worker("a", { instanceUuid: "another process", labels: {} });
+  assertThrows(() => placement.channel(), Error, "it left before");
 });
 
 Deno.test("SourcePlacements: a worker that stays away holds its source for the hold time and no longer", () => {
