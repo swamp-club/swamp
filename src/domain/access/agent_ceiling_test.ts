@@ -325,3 +325,19 @@ Deno.test("agent held to a second person: an allow depends on every field that e
   assertEquals(dependsOn(onRun("id"), forBob(always)), ["run", "other"]);
   assertEquals(dependsOn(onRun("id"), forBob(onRun("id"))), ["run", "other"]);
 });
+
+Deno.test("agent held to a second person: the read fingerprint changes with what they may read", () => {
+  const fingerprint = (...bobs: Grant[]) =>
+    service([grant("allow", ["read"], "workflow", "*"), ...bobs.map(forBob)], {
+      kind: "active",
+      ceiling: reading("workflow:*"),
+      alsoHeldTo: BOB,
+    }).readAccessFingerprint(AGENT, []);
+  const one = grant("allow", ["read"], "workflow", "deploy");
+  assertEquals(fingerprint(one), fingerprint(one));
+  assertNotEquals(fingerprint(one), fingerprint());
+  assertNotEquals(
+    fingerprint(one),
+    fingerprint(grant("allow", ["read"], "workflow", "billing")),
+  );
+});

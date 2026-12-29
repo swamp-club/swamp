@@ -662,7 +662,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     }
     const principalKey = principalToString(principal.principal);
     const remembered = this.#rememberedMemberships?.(principal);
-    const agent = this.#agentFingerprint(principal.agent);
+    const agent = this.#agentFingerprint(principal.agent, restrictedTypes);
     const key = JSON.stringify([
       principalKey,
       [...principal.collectives].sort(),
@@ -690,12 +690,20 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
   }
 
   /** a ceiling changes without a new snapshot, so its content is part of the key */
-  #agentFingerprint(agent: string | undefined): string | undefined {
+  #agentFingerprint(
+    agent: string | undefined,
+    restrictedTypes: readonly string[],
+  ): string | undefined {
     if (agent === undefined) return undefined;
     const standing = this.#agents?.standingOf(agent);
+    if (standing?.kind !== "active") return JSON.stringify([agent, null]);
+    const { ceiling, alsoHeldTo } = standing;
     return JSON.stringify([
       agent,
-      standing?.kind === "active" ? standing.ceiling.canonical() : null,
+      ceiling.canonical(),
+      ...(alsoHeldTo === undefined
+        ? []
+        : [this.readAccessFingerprint(alsoHeldTo, restrictedTypes)]),
     ]);
   }
 
