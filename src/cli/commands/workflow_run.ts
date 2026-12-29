@@ -922,6 +922,7 @@ async function runWorkflowViaServer(
     handler: () => abort.abort(),
     forceExitOnRepeat: true,
     stopsCatchUps: true,
+    leaveHangup: true,
   });
 
   const inputSets: Record<string, unknown>[] = stdinItems

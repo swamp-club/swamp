@@ -46,6 +46,12 @@ export interface ShutdownHandlerOptions {
    */
   includePosixSignals?: boolean;
   /**
+   * leaves SIGHUP to the system, which ends the process: a closed terminal or
+   * a lost SSH session only stops watching a run on serve, as a lost
+   * connection does
+   */
+  leaveHangup?: boolean;
+  /**
    * a second signal force-exits with code 130, preventing a stuck process when
    * in-flight work ignores the abort the handler fires
    */
@@ -88,6 +94,8 @@ export interface ShutdownHandlerDeps {
   os?: typeof Deno.build.os;
   listenForStopRequests?: (handler: () => void) => (() => void) | undefined;
   exit?: (code: number) => void;
+  addSignalListener?: typeof Deno.addSignalListener;
+  removeSignalListener?: typeof Deno.removeSignalListener;
 }
 
 const POSIX_ONLY_SIGNALS: readonly Deno.Signal[] = ["SIGTERM", "SIGHUP"];
@@ -103,11 +111,14 @@ export function registerShutdownHandler(
     os = Deno.build.os,
     listenForStopRequests: listen = listenForStopRequests,
     exit = Deno.exit,
+    addSignalListener = Deno.addSignalListener,
+    removeSignalListener = Deno.removeSignalListener,
   }: ShutdownHandlerDeps = {},
 ): ShutdownHandlerHandle {
   const {
     handler,
     includePosixSignals = true,
+    leaveHangup = false,
     forceExitOnRepeat = false,
     dataWrites,
     beforeForceExit,
@@ -158,7 +169,7 @@ export function registerShutdownHandler(
     : signalled;
   const wrappedHandler = () => runtime.run(inRuntime);
 
-  Deno.addSignalListener("SIGINT", wrappedHandler);
+  addSignalListener("SIGINT", wrappedHandler);
   registered.push("SIGINT");
 
   let stopListening: (() => void) | undefined;
@@ -166,7 +177,8 @@ export function registerShutdownHandler(
     stopListening = listen(wrappedHandler);
   } else if (includePosixSignals) {
     for (const signal of POSIX_ONLY_SIGNALS) {
-      Deno.addSignalListener(signal, wrappedHandler);
+      if (leaveHangup && signal === "SIGHUP") continue;
+      addSignalListener(signal, wrappedHandler);
       registered.push(signal);
     }
   }
@@ -179,7 +191,7 @@ export function registerShutdownHandler(
     stopListening?.();
     for (const signal of registered) {
       try {
-        Deno.removeSignalListener(signal, wrappedHandler);
+        removeSignalListener(signal, wrappedHandler);
       } catch {
         // Listener may have already been removed (e.g. if Deno's
         // signal infrastructure tore it down). Best-effort cleanup.

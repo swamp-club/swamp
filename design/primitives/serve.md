@@ -1636,6 +1636,22 @@ server needs an upgrade (`requestNewerServerResponse`,
   confirms the run exists or names its resource. The denial is audited, and
   so is a refusal for a missing policy snapshot or principal, which on this
   path also sends no reply.
+
+  So a cancel by the request's own id only stops watching, which the dashboard
+  uses when a page closes. A client that means to stop the run names the run.
+  Ctrl-C, SIGTERM and `--timeout` do that on a run through `--server`
+  (`RunStop`, `src/cli/remote_run.ts`; swamp-club#6560):
+  - The client learns the run id from `run.accepted` or `started`, or has it
+    from the resume. It keeps the stop across reconnections, and reconnects to
+    cancel if the connection is down.
+  - Serve ignores a cancel for a run it has not registered yet, so the client
+    sends it up to four times over the whole stop.
+  - No answer can mean a refusal, a run that ignores its signal or a lost run.
+    After 10 s the client says the run may still be going and closes the
+    connection. It says cancelled only when serve did. A serve from before every
+    run was detached never answers, and stops the run at that close.
+  - Closing the terminal (SIGHUP) ends the client like a lost connection, and
+    the run goes on.
 - The WebSocket `workflow.cancel` request cancels a run by id: one this
   instance is driving through the registry, an attached, scheduled or webhook
   run (aborted and answered `cancellation_requested`), otherwise a persisted

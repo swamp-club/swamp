@@ -45,6 +45,7 @@ import {
   DECIDED_ON_SERVE_OPTION_TEXTS,
   DECIDED_ON_SERVE_SERVER_DESCRIPTION,
   DECIDED_ON_SERVE_TOKEN_DESCRIPTION,
+  delay,
   describeStatuslessFailure,
   diagnoseTlsMessage,
   formatCommandTarget,
@@ -588,49 +589,580 @@ Deno.test({
   },
 });
 
-Deno.test({
-  name:
-    "remote run: abort sends cancel and settles as AbortError on the server's confirmation",
-  sanitizeOps: false,
-  sanitizeResources: false,
-  fn: async () => {
-    const server = scriptedServer((request, reply) => {
-      if (request.type === "cancel") {
+type Frame = Record<string, unknown>;
+interface StopScript {
+  /** what serve does with a cancel; `runRequest` is the id of the run request */
+  onCancel?: (
+    cancel: { id: string; nth: number },
+    reply: (frame: Frame) => void,
+    runRequest: string,
+    socket: WebSocket,
+  ) => void;
+  onRun?: (
+    request: { type: string; id: string; payload: Frame },
+    reply: (frame: Frame) => void,
+    socket: WebSocket,
+  ) => void;
+}
+
+const startedEvent = (
+  id: string,
+  runId = "run-1",
+  more: Frame = {},
+): Frame => ({
+  type: "event",
+  id,
+  event: { kind: "started", workflowName: "wf", runId, ...more },
+});
+const cancelledError = (id: string): Frame => ({
+  type: "error",
+  id,
+  error: { code: "cancelled", message: "Operation was cancelled" },
+});
+
+/**
+ * follows a workflow run on a scripted serve and aborts it, by default at its
+ * started event; resolves with how it ended and what serve was sent
+ */
+async function stopRun(script: StopScript, options: {
+  abortWhen?: (event: { kind: string }) => boolean;
+  abort?: (controller: AbortController) => void;
+  request?: "workflow" | "method" | "resume" | "detach";
+  /** short only where nothing confirms, so a slow machine cannot run out of it */
+  confirmMs?: number;
+  log?: (message: string) => void;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onController?: (controller: AbortController) => void;
+} = {}) {
+  let cancels = 0;
+  let runRequest = "";
+  const server = scriptedServer((request, reply, socket) => {
+    if (request.type === "cancel") {
+      cancels++;
+      script.onCancel?.(
+        { id: request.id, nth: cancels },
+        reply,
+        runRequest,
+        socket,
+      );
+      return;
+    }
+    runRequest = request.id;
+    if (script.onRun) script.onRun(request, reply, socket);
+    else reply(startedEvent(request.id));
+  });
+  const controller = new AbortController();
+  options.onController?.(controller);
+  const notices: string[] = [];
+  const events: string[] = [];
+  const common = {
+    server: server.url,
+    signal: controller.signal,
+    stopConfirmMs: options.confirmMs ?? 10_000,
+    log: (message: string) => {
+      notices.push(message);
+      options.log?.(message);
+    },
+    ...(options.sleep ? { sleep: options.sleep } : {}),
+  };
+  const kind = options.request ?? "workflow";
+  const stream = kind === "method"
+    ? runModelMethodOverServer({
+      ...common,
+      payload: { modelIdOrName: "m", methodName: "go" },
+    })
+    : kind === "resume"
+    ? resumeWorkflowOverServer({
+      ...common,
+      payload: { workflowIdOrName: "wf", runId: "run-1" },
+    })
+    : runWorkflowOverServer({
+      ...common,
+      detach: kind === "detach",
+      payload: { workflowIdOrName: "wf" },
+    });
+  let error: Error | undefined;
+  try {
+    for await (const event of stream) {
+      events.push(event.kind);
+      if ((options.abortWhen ?? ((e) => e.kind === "started"))(event)) {
+        (options.abort ?? ((c) => c.abort()))(controller);
+      }
+    }
+  } catch (err) {
+    error = err as Error;
+  } finally {
+    await server.shutdown();
+  }
+  const sent = server.received as { type: string; id: string }[];
+  return {
+    error,
+    events,
+    notices,
+    runRequest,
+    types: sent.map(({ type }) => type),
+    cancelIds: sent.filter(({ type }) => type === "cancel").map(({ id }) => id),
+  };
+}
+
+function stopTest(name: string, fn: () => Promise<void>): void {
+  Deno.test({
+    name: `remote run stop: ${name}`,
+    // the scripted server's sockets close after the test's own
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn,
+  });
+}
+
+stopTest(
+  "an abort cancels the run by its own id, and ends as cancelled once serve says so",
+  async () => {
+    const run = await stopRun({
+      onCancel: (_cancel, reply, runRequest) =>
+        reply(cancelledError(runRequest)),
+    });
+    assertEquals(run.error?.name, "AbortError");
+    assertEquals(run.cancelIds, ["run-1"]);
+    assertEquals(run.notices.length, 1);
+    assertStringIncludes(run.notices[0], "Stopping run run-1");
+    assertStringIncludes(run.notices[0], "Ctrl-C again");
+  },
+);
+
+stopTest(
+  "a method run is cancelled by the id its accepted event names",
+  async () => {
+    const run = await stopRun({
+      onRun: (request, reply) => {
+        reply({
+          type: "event",
+          id: request.id,
+          event: { kind: "run.accepted", runId: "run-m" },
+        });
+        reply({ type: "event", id: request.id, event: { kind: "resolving" } });
+      },
+      onCancel: (_cancel, reply, runRequest) => {
+        reply({
+          type: "event",
+          id: runRequest,
+          event: { kind: "cancelled", run: {} },
+        });
+        reply({ type: "done", id: runRequest });
+      },
+    }, { request: "method", abortWhen: (e) => e.kind === "resolving" });
+    assertEquals(run.error, undefined);
+    assertEquals(run.events, ["resolving", "cancelled"]);
+    assertEquals(run.cancelIds, ["run-m"]);
+  },
+);
+
+stopTest(
+  "an abort before the run id is known is sent when it arrives",
+  async () => {
+    let abort = () => {};
+    const run = await stopRun({
+      onRun: (request, reply) => {
+        abort();
+        setTimeout(() => reply(startedEvent(request.id)), 60);
+      },
+      onCancel: (_cancel, reply, runRequest) =>
+        reply(cancelledError(runRequest)),
+    }, {
+      onController: (c) => abort = () => c.abort(),
+      abortWhen: () => false,
+    });
+    assertEquals(run.error?.name, "AbortError");
+    assertEquals(run.types, ["workflow.run", "cancel"]);
+    assertEquals(run.cancelIds, ["run-1"]);
+    assertStringIncludes(run.notices.join("\n"), "Stopping run run-1");
+  },
+);
+
+stopTest(
+  "a cancel serve ignored is sent again, four times at most, and never under the request id",
+  async () => {
+    const run = await stopRun({}, { confirmMs: 2_000 });
+    assertEquals(run.cancelIds, ["run-1", "run-1", "run-1", "run-1"]);
+    assertStringIncludes(run.error!.message, "run run-1");
+    assertStringIncludes(run.error!.message, "may still be going");
+    assertStringIncludes(
+      run.error!.message,
+      "swamp workflow cancel --run run-1 --server",
+    );
+    assertEquals(run.error!.message.includes("was cancelled"), false);
+  },
+);
+
+stopTest(
+  "a cancel sent before serve registered the run works on the next one",
+  async () => {
+    const run = await stopRun({
+      onRun: () => {},
+      onCancel: ({ nth }, reply, runRequest) => {
+        if (nth === 2) reply(cancelledError(runRequest));
+      },
+    }, {
+      request: "resume",
+      onController: (c) => setTimeout(() => c.abort(), 80),
+    });
+    assertEquals(run.error?.name, "AbortError");
+    assertEquals(run.cancelIds, ["run-1", "run-1"]);
+  },
+);
+
+stopTest(
+  "the connection is closed when nothing confirms, which stops the run on a serve from before runs were detached",
+  async () => {
+    const closed = Promise.withResolvers<void>();
+    const run = await stopRun({
+      onRun: (request, reply, socket) => {
+        socket.onclose = () => closed.resolve();
+        reply(startedEvent(request.id));
+      },
+    }, { confirmMs: 500 });
+    await closed.promise;
+    assertStringIncludes(run.error!.message, "may still be going");
+  },
+);
+
+stopTest(
+  "a run that takes most of the time to stop is still reported as cancelled",
+  async () => {
+    const run = await stopRun({
+      onCancel: ({ nth }, reply, runRequest) => {
+        if (nth === 1) {
+          setTimeout(() => reply(cancelledError(runRequest)), 350);
+        }
+      },
+    });
+    assertEquals(run.error?.name, "AbortError");
+  },
+);
+
+stopTest(
+  "a run that ends by itself after the cancel shows its own end",
+  async () => {
+    const completes = await stopRun({
+      onCancel: (_cancel, reply, runRequest) => {
+        reply({
+          type: "event",
+          id: runRequest,
+          event: { kind: "completed", run: {} },
+        });
+        reply({ type: "done", id: runRequest });
+      },
+    });
+    assertEquals(completes.error, undefined);
+    assertEquals(completes.events, ["started", "completed"]);
+
+    const fails = await stopRun({
+      onCancel: (_cancel, reply, runRequest) =>
         reply({
           type: "error",
-          id: request.id,
-          error: { code: "cancelled", message: "Operation was cancelled" },
-        });
-        return;
-      }
-      reply({
-        type: "event",
-        id: request.id,
-        event: { kind: "started", workflowName: "wf" },
-      });
+          id: runRequest,
+          error: { code: "workflow_execution_failed", message: "step broke" },
+        }),
     });
-    try {
-      const controller = new AbortController();
-      const error = await assertRejects(async () => {
-        for await (
-          const event of runWorkflowOverServer({
-            server: server.url,
-            signal: controller.signal,
-            payload: { workflowIdOrName: "wf" },
-          })
-        ) {
-          if (event.kind === "started") {
-            controller.abort();
-          }
-        }
-      }, DOMException);
-      assertEquals(error.name, "AbortError");
-      const types = server.received.map((r) => (r as { type: string }).type);
-      assertEquals(types, ["workflow.run", "cancel"]);
-    } finally {
-      await server.shutdown();
-    }
+    assertStringIncludes(fails.error!.message, "step broke");
+    assertEquals(fails.error?.name === "AbortError", false);
   },
+);
+
+stopTest(
+  "a cancel serve says failed is not reported as cancelled",
+  async () => {
+    const run = await stopRun({
+      onCancel: ({ id }, reply) =>
+        reply({
+          type: "error",
+          id,
+          error: { code: "run_cancel_failed", message: "no such definition" },
+        }),
+    });
+    assertStringIncludes(run.error!.message, "no such definition");
+    assertStringIncludes(run.error!.message, "may still be going");
+  },
+);
+
+stopTest(
+  "a method that was not confirmed stopped names no command that cannot stop it",
+  async () => {
+    const run = await stopRun({
+      onRun: (request, reply) => {
+        reply({
+          type: "event",
+          id: request.id,
+          event: { kind: "run.accepted", runId: "run-m" },
+        });
+        reply({ type: "event", id: request.id, event: { kind: "resolving" } });
+      },
+    }, {
+      request: "method",
+      confirmMs: 500,
+      abortWhen: (e) => e.kind === "resolving",
+    });
+    assertStringIncludes(run.error!.message, "run run-m");
+    assertStringIncludes(
+      run.error!.message,
+      "/api/v1/cancel/method-run/run-m",
+    );
+    assertStringIncludes(
+      run.error!.message,
+      "swamp run history --server",
+    );
+    assertStringIncludes(run.error!.message, "POST http://127.0.0.1:");
+    assertEquals(run.error!.message.includes("workflow cancel"), false);
+  },
+);
+
+stopTest("aborting twice sends one cancel and prints one notice", async () => {
+  const run = await stopRun({
+    onCancel: (_cancel, reply, runRequest) => reply(cancelledError(runRequest)),
+  }, {
+    abort: (c) => {
+      c.abort();
+      c.abort();
+    },
+  });
+  assertEquals(run.cancelIds, ["run-1"]);
+  assertEquals(run.notices.length, 1);
+});
+
+stopTest(
+  "a timeout stops the run the same way and says it timed out",
+  async () => {
+    const run = await stopRun({
+      onCancel: (_cancel, reply, runRequest) =>
+        reply(cancelledError(runRequest)),
+    }, { abort: (c) => c.abort(new DOMException("late", "TimeoutError")) });
+    assertEquals(run.cancelIds, ["run-1"]);
+    assertStringIncludes(run.notices[0], "Timed out.");
+    // no signal has arrived yet, and only the second one ends the client
+    assertStringIncludes(run.notices[0], "Press Ctrl-C twice to leave");
+  },
+);
+
+stopTest("a nested workflow's id is never the one cancelled", async () => {
+  const run = await stopRun({
+    onRun: (request, reply) => {
+      reply(startedEvent(request.id));
+      reply(startedEvent(request.id, "child", { parentRunId: "run-1" }));
+    },
+    onCancel: (_cancel, reply, runRequest) => reply(cancelledError(runRequest)),
+  }, { abortWhen: (e) => "parentRunId" in e });
+  assertEquals(run.cancelIds, ["run-1"]);
+});
+
+/** drops the first connection after the run started; `onAttach` answers the rest */
+function droppingServe(
+  onAttach: (id: string, reply: (frame: Frame) => void) => void,
+): NonNullable<StopScript["onRun"]> {
+  return (request, reply, socket) => {
+    if (request.type === "run.attach") return onAttach(request.id, reply);
+    reply(startedEvent(request.id));
+    setTimeout(() => socket.close(), 20);
+  };
+}
+
+stopTest(
+  "an abort while waiting to reconnect reconnects at once and cancels the run",
+  async () => {
+    let waitCutShort = false;
+    let controller: AbortController | undefined;
+    const run = await stopRun({
+      onRun: droppingServe((id, reply) =>
+        reply({ type: "run.attached", id, payload: { runId: "run-1" } })
+      ),
+      onCancel: (_cancel, reply, runRequest) =>
+        reply(cancelledError(runRequest)),
+    }, {
+      abortWhen: () => false,
+      onController: (c) => controller = c,
+      sleep: (_ms, signal) => {
+        setTimeout(() => controller!.abort(), 20);
+        return delay(30_000, signal).catch((reason) => {
+          waitCutShort = true;
+          throw reason;
+        });
+      },
+    });
+    assertEquals(run.types, ["workflow.run", "run.attach", "cancel"]);
+    assertEquals(run.cancelIds, ["run-1"]);
+    assertEquals(run.error?.name, "AbortError");
+    assertEquals(waitCutShort, true);
+  },
+);
+
+stopTest("an abort after a reconnect cancels the run", async () => {
+  const run = await stopRun({
+    onRun: droppingServe((id, reply) =>
+      reply({ type: "event", id, event: { kind: "job_started" } })
+    ),
+    onCancel: (_cancel, reply, runRequest) => reply(cancelledError(runRequest)),
+  }, {
+    abortWhen: (e) => e.kind === "job_started",
+    sleep: () => Promise.resolve(),
+  });
+  assertEquals(run.cancelIds, ["run-1"]);
+  assertEquals(run.error?.name, "AbortError");
+});
+
+stopTest(
+  "a serve that stays away after the abort is reported as not confirmed",
+  async () => {
+    const run = await stopRun({
+      onRun: droppingServe(() => {}),
+    }, {
+      confirmMs: 500,
+      abortWhen: () => false,
+      sleep: () => Promise.resolve(),
+      onController: (c) => setTimeout(() => c.abort(), 150),
+    });
+    assertStringIncludes(run.error!.message, "may still be going");
+    assertStringIncludes(run.error!.message, "run-1");
+  },
+);
+
+stopTest(
+  "a run serve no longer knows after a reconnect is reported as not confirmed",
+  async () => {
+    let controller: AbortController | undefined;
+    const run = await stopRun({
+      onRun: droppingServe((id, reply) =>
+        reply({
+          type: "error",
+          id,
+          error: { code: "not_found", message: "No active run" },
+        })
+      ),
+    }, {
+      abortWhen: () => false,
+      onController: (c) => controller = c,
+      sleep: () => {
+        controller!.abort();
+        return Promise.resolve();
+      },
+    });
+    assertStringIncludes(run.error!.message, "No active run");
+    assertStringIncludes(run.error!.message, "Could not confirm");
+  },
+);
+
+stopTest(
+  "a connection lost after the abort and before the id says the run may have started",
+  async () => {
+    let abort = () => {};
+    const run = await stopRun({
+      onRun: (_request, _reply, socket) => {
+        abort();
+        setTimeout(() => socket.close(), 30);
+      },
+    }, { onController: (c) => abort = () => c.abort() });
+    assertStringIncludes(run.error!.message, "may have started");
+    assertEquals(run.cancelIds, []);
+  },
+);
+
+stopTest(
+  "a session the server ended after the abort is reported as not confirmed",
+  async () => {
+    let socketOf: WebSocket | undefined;
+    const run = await stopRun({
+      onRun: (request, reply, socket) => {
+        socketOf = socket;
+        reply(startedEvent(request.id));
+      },
+      onCancel: () => socketOf!.close(4003, "revoked"),
+    });
+    assertStringIncludes(run.error!.message, "ended this session");
+    assertStringIncludes(run.error!.message, "may still be going");
+  },
+);
+
+stopTest("a dropped connection alone sends no cancel", async () => {
+  const run = await stopRun({
+    onRun: droppingServe((id, reply) => reply({ type: "done", id })),
+  }, { abortWhen: () => false, sleep: () => Promise.resolve() });
+  assertEquals(run.error, undefined);
+  assertEquals(run.types, ["workflow.run", "run.attach"]);
+});
+
+stopTest(
+  "aborting a detached run before its id is printed cancels it",
+  async () => {
+    let abort = () => {};
+    const run = await stopRun({
+      onRun: (request, reply) => {
+        abort();
+        setTimeout(() => reply(startedEvent(request.id)), 40);
+      },
+      onCancel: (_cancel, reply, runRequest) =>
+        reply(cancelledError(runRequest)),
+    }, {
+      request: "detach",
+      abortWhen: () => false,
+      onController: (c) => abort = () => c.abort(),
+    });
+    assertEquals(run.cancelIds, ["run-1"]);
+    assertEquals(run.error?.name, "AbortError");
+  },
+);
+
+stopTest(
+  "aborting a detached run once it started leaves it going, as its id is printed",
+  async () => {
+    const run = await stopRun({}, { request: "detach" });
+    assertEquals(run.error, undefined);
+    assertEquals(run.events, ["started"]);
+    assertEquals(run.types, ["workflow.run"]);
+    assertEquals(run.notices, []);
+  },
+);
+
+stopTest(
+  "an unconfirmed stop after serve ended a session is not reworded as a failed reconnect",
+  async () => {
+    const run = await stopRun({
+      onRun: (request, reply, socket) => {
+        if (request.type === "run.attach") return;
+        reply(startedEvent(request.id));
+        setTimeout(() => socket.close(4000, "going away"), 10);
+      },
+    }, {
+      abortWhen: () => false,
+      confirmMs: 500,
+      sleep: () => Promise.resolve(),
+      onController: (c) => setTimeout(() => c.abort(), 60),
+    });
+    assertEquals(run.error!.message.startsWith("Could not confirm"), true);
+  },
+);
+
+stopTest(
+  "a connection that keeps dropping does not add to the cancels",
+  async () => {
+    const run = await stopRun({
+      onRun: (request, reply, socket) => {
+        if (request.type === "run.attach") {
+          reply({ type: "run.attached", id: request.id, payload: {} });
+          setTimeout(() => socket.close(), 10);
+        } else reply(startedEvent(request.id));
+      },
+      onCancel: ({ nth }, _reply, _runRequest, socket) => {
+        if (nth === 1) socket.close();
+      },
+    }, { confirmMs: 1_000, sleep: (ms) => delay(Math.min(ms, 10)) });
+    assertEquals(run.types.filter((t) => t === "run.attach").length >= 2, true);
+    assertEquals(run.cancelIds.length <= 4, true);
+    assertStringIncludes(run.error!.message, "may still be going");
+  },
+);
+
+stopTest("no run is sent once the command was told to stop", async () => {
+  const run = await stopRun({}, { onController: (c) => c.abort() });
+  assertEquals(run.error?.name, "AbortError");
+  assertEquals(run.types, []);
 });
 
 Deno.test({

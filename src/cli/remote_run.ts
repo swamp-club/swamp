@@ -587,7 +587,12 @@ export async function requireDefinitionTags(
   }
 }
 
-const CANCEL_DRAIN_MS = 10_000;
+const STOP_CONFIRM_MS = 10_000;
+/**
+ * when a cancel is sent again, as shares of the time to confirm: serve ignores
+ * one for a run it has not registered yet, and audits each one it accepts
+ */
+const STOP_RESEND_RATIOS = [0.1, 0.3, 0.6];
 
 const CONNECT_TIMEOUT_MS = 15_000;
 
@@ -792,6 +797,7 @@ export interface ServerRunOptions extends RetryTiming {
   createSocket?: (url: string, headers?: Record<string, string>) => WebSocket;
   reattachBudgetMs?: number;
   connectTimeoutMs?: number;
+  stopConfirmMs?: number;
 }
 
 /** stored credentials are keyed by http(s) URL, but --server often uses ws(s) */
@@ -1202,10 +1208,11 @@ export function runWorkflowOverServer(
   },
 ): AsyncIterable<{ kind: string; [key: string]: unknown }> {
   if (options.detach) {
-    return untilRunStarted(streamServerRun(options, {
-      type: "workflow.run",
-      payload: { ...options.payload, eventKinds: [...FAN_OUT_EVENT_KINDS] },
-    }));
+    return untilRunStarted(options, (linked) =>
+      streamServerRun(linked, {
+        type: "workflow.run",
+        payload: { ...options.payload, eventKinds: [...FAN_OUT_EVENT_KINDS] },
+      }));
   }
   return streamServerRun(options, {
     type: "workflow.run",
@@ -1221,11 +1228,27 @@ export function runWorkflowOverServer(
  * stream
  */
 async function* untilRunStarted(
-  stream: AsyncIterable<{ kind: string; [key: string]: unknown }>,
+  options: ServerRunOptions,
+  open: (
+    options: ServerRunOptions,
+  ) => AsyncIterable<{ kind: string; [key: string]: unknown }>,
 ): AsyncIterable<{ kind: string; [key: string]: unknown }> {
-  for await (const event of stream) {
-    yield event;
-    if (event.kind === "started" && !("parentRunId" in event)) return;
+  const linked = new AbortController();
+  const forward = () => linked.abort(options.signal?.reason);
+  if (options.signal?.aborted) forward();
+  else options.signal?.addEventListener("abort", forward, { once: true });
+  const unlink = () => options.signal?.removeEventListener("abort", forward);
+  try {
+    for await (const event of open({ ...options, signal: linked.signal })) {
+      // an abort before this keeps the stream, as the user has no id to stop by
+      const detaches = event.kind === "started" && !("parentRunId" in event) &&
+        !linked.signal.aborted;
+      if (detaches) unlink();
+      yield event;
+      if (detaches) return;
+    }
+  } finally {
+    unlink();
   }
 }
 
@@ -2690,6 +2713,123 @@ type StreamOutcome =
   | { kind: "elsewhere"; instanceId: string }
   | { kind: "interrupted"; instanceId: string; reason: string };
 
+/**
+ * an abort of a run on serve, kept across reconnections. Serve takes a cancel
+ * that names a request as "stop watching"; only one that names the run stops it
+ */
+class RunStop {
+  readonly confirmMs: number;
+  /** learned from the stream, or given by the request that names a run */
+  runId: string | undefined;
+  /** the request reached serve, so a run may exist */
+  sent = false;
+  #deadline: number | undefined;
+  #cancelsSent = 0;
+  #firstCancelAt = 0;
+  readonly #options: ServerRunOptions;
+  readonly #request: OutboundRequest;
+  readonly #log: (message: string) => void;
+  readonly #listeners = new Set<() => void>();
+
+  constructor(options: ServerRunOptions, request: OutboundRequest) {
+    this.#options = options;
+    this.#request = request;
+    this.#log = options.log ?? getReconnectLogger();
+    this.confirmMs = options.stopConfirmMs ?? STOP_CONFIRM_MS;
+    if (request.type === "workflow.resume" && "runId" in request.payload) {
+      this.runId = request.payload.runId;
+    }
+    if (options.signal?.aborted) this.#onAbort();
+    else options.signal?.addEventListener("abort", this.#onAbort);
+  }
+
+  get requested(): boolean {
+    return this.#deadline !== undefined;
+  }
+
+  /** what is left to confirm the stop; everything while none was asked for */
+  remainingMs(): number {
+    return this.#deadline === undefined
+      ? Infinity
+      : this.#deadline - Date.now();
+  }
+
+  /**
+   * the run id to cancel now, or undefined when none is due. Counted over the
+   * whole stop, so a connection that keeps dropping does not add to them
+   */
+  takeDueCancel(): string | undefined {
+    if (!this.requested || !this.sent || this.runId === undefined) return;
+    if (this.#cancelsSent > STOP_RESEND_RATIOS.length) return;
+    const now = Date.now();
+    if (this.#cancelsSent === 0) {
+      this.#firstCancelAt = now;
+    } else {
+      const wait = this.confirmMs * STOP_RESEND_RATIOS[this.#cancelsSent - 1];
+      if (now < this.#firstCancelAt + wait) return;
+    }
+    this.#cancelsSent++;
+    return this.runId;
+  }
+
+  learnRunId(runId: string): void {
+    const isNew = this.runId !== runId;
+    this.runId = runId;
+    if (isNew && this.requested) this.#log(`Stopping run ${runId}...`);
+  }
+
+  onRequested(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  unconfirmed(detail?: string): UserError {
+    const why = detail ? ` (${detail})` : "";
+    const { server } = this.#options;
+    const target = formatCommandTarget({ server });
+    if (this.runId === undefined) {
+      return new RunStopUnconfirmedError(
+        `Could not confirm that the run stopped${why}. The server sent no run ID, ` +
+          `so it may have started. Check for it with: swamp run history${target}`,
+      );
+    }
+    const next = this.#request.type === "model.method.run"
+      ? `Check it with: swamp run history${target}. An admin of the server can cancel it: ` +
+        `POST ${
+          toHttpUrl(serverWithoutCredentials(server) ?? "")
+        }/api/v1/cancel/method-run/${this.runId}`
+      : `Cancel it with: swamp workflow cancel --run ${this.runId}${target}`;
+    return new RunStopUnconfirmedError(
+      `Could not confirm that run ${this.runId} stopped${why}, so it may still be going. ${next}`,
+    );
+  }
+
+  dispose(): void {
+    this.#options.signal?.removeEventListener("abort", this.#onAbort);
+  }
+
+  #onAbort = (): void => {
+    if (this.requested) return;
+    this.#deadline = Date.now() + this.confirmMs;
+    if (this.sent) {
+      const reason: unknown = this.#options.signal?.reason;
+      const timedOut = reason instanceof DOMException &&
+        reason.name === "TimeoutError";
+      this.#log(
+        `${timedOut ? "Timed out. " : ""}Stopping ${
+          this.runId === undefined ? "the run" : `run ${this.runId}`
+        }... Press Ctrl-C ${
+          timedOut ? "twice" : "again"
+        } to leave without waiting; the run may then go on.`,
+      );
+    }
+    for (const listener of this.#listeners) listener();
+  };
+}
+
+/** an abort that serve did not confirm: the run may still be going */
+class RunStopUnconfirmedError extends UserError {}
+
 /** the state object tracks the runId and last seen seq across reconnections */
 async function* singleConnectionStream(
   options: ServerRunOptions,
@@ -2698,6 +2838,7 @@ async function* singleConnectionStream(
     payload: { runId: string; afterSeq: number };
   },
   state: { runId: string | undefined; lastSeq: number },
+  stop: RunStop,
 ): AsyncGenerator<
   { kind: string; [key: string]: unknown },
   StreamOutcome
@@ -2732,7 +2873,11 @@ async function* singleConnectionStream(
       const message = JSON.parse(event.data) as ServerMessage;
       if (
         typeof message === "object" && message !== null &&
-        "id" in message && message.id === requestId
+        "id" in message &&
+        (message.id === requestId ||
+          // serve answers a cancel it could not carry out under the run's id
+          (stop.requested && message.type === "error" &&
+            message.id === stop.runId))
       ) {
         queue.push(message);
         notify();
@@ -2786,16 +2931,19 @@ async function* singleConnectionStream(
     };
   });
 
-  let cancelSent = false;
-  let cancelDeadline = Infinity;
-  const onAbort = () => {
-    if (!cancelSent && socket.readyState === WebSocket.OPEN) {
-      cancelSent = true;
-      cancelDeadline = Date.now() + CANCEL_DRAIN_MS;
-      socket.send(JSON.stringify({ type: "cancel", id: requestId }));
-      notify();
+  const attaching = request.type === "run.attach";
+  const cancelIfDue = () => {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    const runId = stop.takeDueCancel();
+    if (runId !== undefined) {
+      socket.send(JSON.stringify({ type: "cancel", id: runId }));
     }
   };
+  const stopListening = stop.onRequested(() => {
+    if (requestSent) cancelIfDue();
+    notify();
+  });
+  let requestSent = false;
 
   try {
     try {
@@ -2819,21 +2967,37 @@ async function* singleConnectionStream(
       }
       throw err;
     }
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    if (options.signal?.aborted) {
+    // nothing was sent, so nothing runs; a run already started is followed
+    // again so that it can be cancelled
+    if (stop.requested && !attaching) {
       throw new DOMException("Run was aborted", "AbortError");
     }
     socket.send(JSON.stringify({ ...request, id: requestId }));
+    requestSent = true;
+    stop.sent = true;
 
     while (true) {
+      cancelIfDue();
+      if (
+        stop.remainingMs() <= 0 &&
+        // an answer that has already arrived still counts
+        !queue.some((message) => message.type !== "event")
+      ) {
+        // a serve from before every run was detached never answers, and stops
+        // the run when this connection closes
+        throw stop.unconfirmed("the server did not confirm in time");
+      }
       const message = queue.shift();
       if (message !== undefined) {
         if (message.type === "done") {
           return { kind: "done" as const };
         }
         if (message.type === "error") {
-          if (cancelSent || message.error.code === "cancelled") {
+          if (message.error.code === "cancelled") {
             throw new DOMException("Run was cancelled", "AbortError");
+          }
+          if (message.id !== requestId) {
+            throw stop.unconfirmed(message.error.message);
           }
           throw new ServerResponseError(message.error);
         }
@@ -2861,6 +3025,8 @@ async function* singleConnectionStream(
             "runId" in event && !("parentRunId" in event)
           ) {
             state.runId = event.runId as string;
+            stop.learnRunId(state.runId);
+            cancelIfDue();
           }
           if (
             typeof message.event === "object" && message.event !== null &&
@@ -2882,6 +3048,9 @@ async function* singleConnectionStream(
       if (socketClosed) {
         // 4003: the server revoked this session's credential. Reconnecting
         // with the same credential cannot succeed, so report why instead.
+        if (stop.requested && closeCode === SESSION_REVOKED_CLOSE_CODE) {
+          throw stop.unconfirmed(`the server ended this session${closeDetail}`);
+        }
         if (state.runId && closeCode === SESSION_REVOKED_CLOSE_CODE) {
           throw new UserError(
             `The server ended this session${closeDetail}. ` +
@@ -2891,25 +3060,24 @@ async function* singleConnectionStream(
         if (state.runId) {
           return { kind: "disconnected" as const, closeDetail };
         }
+        if (stop.requested) {
+          throw stop.unconfirmed(`the connection closed${closeDetail}`);
+        }
         throw new UserError(
           `Connection to the server closed before the run completed${closeDetail}`,
         );
       }
-      if (cancelSent && Date.now() > cancelDeadline) {
-        throw new DOMException(
-          "Run was cancelled (server did not confirm in time)",
-          "AbortError",
-        );
-      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>((resolve) => {
         wake = resolve;
-        if (cancelSent) {
-          setTimeout(resolve, 250);
+        if (stop.requested) {
+          timer = setTimeout(resolve, Math.min(250, stop.confirmMs / 20));
         }
       });
+      clearTimeout(timer);
     }
   } finally {
-    options.signal?.removeEventListener("abort", onAbort);
+    stopListening();
     try {
       socket.close();
     } catch {
@@ -2921,6 +3089,22 @@ async function* singleConnectionStream(
 async function* streamServerRun(
   options: ServerRunOptions,
   request: OutboundRequest,
+): AsyncIterable<{ kind: string; [key: string]: unknown }> {
+  if (options.signal?.aborted) {
+    throw new DOMException("Run was aborted", "AbortError");
+  }
+  const stop = new RunStop(options, request);
+  try {
+    yield* followServerRun(options, request, stop);
+  } finally {
+    stop.dispose();
+  }
+}
+
+async function* followServerRun(
+  options: ServerRunOptions,
+  request: OutboundRequest,
+  stop: RunStop,
 ): AsyncIterable<{ kind: string; [key: string]: unknown }> {
   writeRemoteIndicator(options.server);
   const state = { runId: undefined as string | undefined, lastSeq: 0 };
@@ -2955,7 +3139,23 @@ async function* streamServerRun(
     let outcome: StreamOutcome;
     let receivedEvents = false;
     try {
-      const stream = singleConnectionStream(options, currentRequest, state);
+      const stream = singleConnectionStream(
+        stop.requested
+          ? {
+            ...options,
+            connectTimeoutMs: Math.max(
+              1,
+              Math.min(
+                options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+                stop.remainingMs(),
+              ),
+            ),
+          }
+          : options,
+        currentRequest,
+        state,
+        stop,
+      );
       try {
         while (true) {
           const result = await stream.next();
@@ -3000,7 +3200,17 @@ async function* streamServerRun(
           retryAfterSeconds: (refusal ?? leaderGone)?.retryAfterSeconds,
         };
       } else {
-        if (err instanceof UserError && lastCloseDetail && !receivedEvents) {
+        if (
+          stop.requested && state.runId && !receivedEvents &&
+          currentRequest !== request && err instanceof UserError &&
+          !(err instanceof RunStopUnconfirmedError)
+        ) {
+          throw stop.unconfirmed(err.message);
+        }
+        if (
+          err instanceof UserError && lastCloseDetail && !receivedEvents &&
+          !(err instanceof RunStopUnconfirmedError)
+        ) {
           // A reconnect after the server closed the session failed — most
           // often because the token expired. Say why the session ended, not
           // just why the reconnect was refused.
@@ -3045,6 +3255,10 @@ async function* streamServerRun(
       );
     }
 
+    if (stop.remainingMs() <= 0) {
+      throw stop.unconfirmed("could not reconnect in time");
+    }
+
     let wait: number | undefined;
     if (outcome.kind === "elsewhere") {
       wait = reattachWindow.nextWait(undefined, ELSEWHERE_RETRY_DELAY_MS);
@@ -3076,7 +3290,14 @@ async function* streamServerRun(
         }...`,
       );
     }
-    await sleep(wait, options.signal);
+    try {
+      await (stop.requested
+        ? sleep(Math.min(wait, stop.remainingMs()))
+        : sleep(wait, options.signal));
+    } catch (err) {
+      // told to stop while waiting: reconnect now, to cancel the run
+      if (!stop.requested) throw err;
+    }
     currentRequest = {
       type: "run.attach",
       payload: {

@@ -500,3 +500,27 @@ Deno.test("registerShutdownHandler: only a registration that stops catch-ups abo
     resetCommandStopForTesting();
   }
 });
+
+Deno.test("registerShutdownHandler: leaveHangup listens for every signal but SIGHUP", () => {
+  const listening = new Set<Deno.Signal>();
+  const deps = {
+    os: "linux" as const,
+    addSignalListener: (signal: Deno.Signal) => {
+      listening.add(signal);
+    },
+    removeSignalListener: (signal: Deno.Signal) => {
+      listening.delete(signal);
+    },
+  };
+  const handle = registerShutdownHandler(
+    { handler: () => {}, leaveHangup: true },
+    deps,
+  );
+  assertEquals([...listening], ["SIGINT", "SIGTERM"]);
+  handle.dispose();
+  assertEquals([...listening], []);
+
+  const usual = registerShutdownHandler({ handler: () => {} }, deps);
+  assertEquals([...listening], ["SIGINT", "SIGTERM", "SIGHUP"]);
+  usual.dispose();
+});

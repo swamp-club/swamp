@@ -605,7 +605,7 @@ function skippedFields({ run, instanceId }: ServeOwnedMethodRun) {
 
 const SERVE_CANCEL_GUIDANCE =
   "for a workflow step, cancel its workflow run with swamp workflow cancel --run <workflow-run-id> --server <url>; " +
-  "for a direct method run, stop the client that started it";
+  "for a direct method run, press Ctrl-C in the client that started it";
 
 function warnServeOwnedSkipped(
   logger: Logger,
