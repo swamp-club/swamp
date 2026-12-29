@@ -327,8 +327,9 @@ Deno.test("agent held to a second person: an allow depends on every field that e
 });
 
 Deno.test("agent held to a second person: the read fingerprint changes with what they may read", () => {
+  const alices = grant("allow", ["read"], "workflow", "*");
   const fingerprint = (...bobs: Grant[]) =>
-    service([grant("allow", ["read"], "workflow", "*"), ...bobs.map(forBob)], {
+    service([alices, ...bobs.map(forBob)], {
       kind: "active",
       ceiling: reading("workflow:*"),
       alsoHeldTo: BOB,
