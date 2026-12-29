@@ -1220,21 +1220,21 @@ function streamingClient(options: {
 Deno.test("DataPlaneClient.streamArtifact: a consumer slower than the read bound still gets every chunk", async () => {
   const parts = ["a", "b", "c"].map((p) => new TextEncoder().encode(p));
   const client = streamingClient({
-    timeoutMs: 10,
+    timeoutMs: 200,
     body: () => ReadableStream.from(parts),
   });
   const seen: string[] = [];
   for await (const chunk of client.streamArtifact("/data/t/m/n/1")) {
     seen.push(new TextDecoder().decode(chunk));
     // the caller holds each chunk past the bound before asking for the next
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => setTimeout(resolve, 300));
   }
   assertEquals(seen, ["a", "b", "c"]);
 });
 
 Deno.test("DataPlaneClient.streamArtifact: serve going quiet mid-body fails at the read bound with a named error", async () => {
   const client = streamingClient({
-    timeoutMs: 5,
+    timeoutMs: 200,
     body: () =>
       new ReadableStream<Uint8Array>({
         start(controller) {
@@ -1249,7 +1249,7 @@ Deno.test("DataPlaneClient.streamArtifact: serve going quiet mid-body fails at t
   }, Error);
   assertEquals(
     error.message,
-    "Serve sent no data for GET /data/t/m/n/1 within 0.005s; set SWAMP_WORKER_QUERY_TIMEOUT_MS on the worker to wait longer",
+    "Serve sent no data for GET /data/t/m/n/1 within 0.2s; set SWAMP_WORKER_QUERY_TIMEOUT_MS on the worker to wait longer",
   );
 });
 

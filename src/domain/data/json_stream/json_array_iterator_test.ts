@@ -102,3 +102,49 @@ Deno.test("iterateJsonArray: yields an element before reading the rest of the in
 Deno.test("iterateJsonArray: invalid JSON after the array still fails the iteration", async () => {
   await assertRejects(() => collect('{"a":[1,2],"b":}', "a"), JsonSyntaxError);
 });
+
+Deno.test("iterateJsonArray: a document given as one chunk is still built as it is consumed", async () => {
+  const list = Array.from({ length: 5000 }, (_, id) => ({
+    id,
+    text: "x".repeat(100),
+  }));
+  const text = JSON.stringify({ list });
+  const stats = { valuesBuilt: 0 };
+  let seen = 0;
+  for await (
+    const item of iterateJsonArray(
+      chunked(text, text.length).chunks,
+      "list",
+      { stats },
+    )
+  ) {
+    if (seen === 0) assertEquals(stats.valuesBuilt < list.length, true);
+    assertEquals(item, list[seen++]);
+  }
+  assertEquals(seen, list.length);
+});
+
+Deno.test("iterateJsonArray: long text at the path is checked before it is all read", async () => {
+  const { chunks, counter } = chunked(
+    JSON.stringify({ log: "x".repeat(10_000) }),
+    100,
+  );
+  await assertRejects(
+    async () => {
+      const items = iterateJsonArray(chunks, "log", {
+        watch: {
+          stepBytes: 1000,
+          onGrowth: () => {
+            throw new Error("no room");
+          },
+        },
+      });
+      for await (const _ of items) {
+        // drain
+      }
+    },
+    Error,
+    "no room",
+  );
+  assertEquals(counter.pulled < 50, true);
+});

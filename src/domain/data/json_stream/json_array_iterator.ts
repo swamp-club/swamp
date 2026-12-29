@@ -31,6 +31,9 @@ import {
 } from "./json_tokenizer.ts";
 import { ResourcePath } from "./resource_path.ts";
 
+// a store may yield a whole item as one chunk, which would build every element
+const SLICE_BYTES = 64 * 1024;
+
 interface Frame {
   readonly isArray: boolean;
   nextIndex: number;
@@ -44,6 +47,8 @@ class ArrayIteratingHandler implements JsonEventHandler {
   readonly #stats?: JsonBuildStats;
   readonly #onRoot?: (kind: JsonRootKind) => void;
   readonly #watch?: BuildWatch;
+  /** watches the text read on the way to the array */
+  readonly #outer: ProjectingBuilder;
   readonly #frames: Frame[] = [];
   #out: unknown[] = [];
   #element: ProjectingBuilder | null = null;
@@ -62,6 +67,7 @@ class ArrayIteratingHandler implements JsonEventHandler {
     this.#stats = stats;
     this.#onRoot = onRoot;
     this.#watch = watch;
+    this.#outer = new ProjectingBuilder(KEEP_ALL, undefined, watch);
   }
 
   drain(): unknown[] {
@@ -97,11 +103,11 @@ class ArrayIteratingHandler implements JsonEventHandler {
   }
 
   buffering(heldBytes: number): void {
-    this.#element?.buffering(heldBytes);
+    (this.#element ?? this.#outer).buffering(heldBytes);
   }
 
   decoding(bytes: number): void {
-    this.#element?.decoding(bytes);
+    (this.#element ?? this.#outer).decoding(bytes);
   }
 
   key(key: string): void {
@@ -202,8 +208,10 @@ export async function* iterateJsonArray(
   let bytes = 0;
   for await (const chunk of chunks) {
     bytes += chunk.length;
-    tokenizer.write(chunk);
-    yield* handler.drain();
+    for (let at = 0; at < chunk.length; at += SLICE_BYTES) {
+      tokenizer.write(chunk.subarray(at, at + SLICE_BYTES));
+      yield* handler.drain();
+    }
   }
   if (bytes === 0) return;
   tokenizer.end();

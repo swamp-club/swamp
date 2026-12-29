@@ -3041,10 +3041,6 @@ export function createResourceReader(
   };
 }
 
-/**
- * a method of its own rather than an option of readResource, whose second
- * argument older releases take as a version unchecked and read as missing
- */
 /** a bare version would otherwise be ignored and the latest one read */
 function assertReadOptions(call: string, options: unknown): void {
   if (options === undefined) return;
@@ -3054,6 +3050,10 @@ function assertReadOptions(call: string, options: unknown): void {
   );
 }
 
+/**
+ * a method of its own rather than an option of readResource, whose second
+ * argument older releases take as a version unchecked and read as missing
+ */
 export function createResourcePathReader(
   repo: UnifiedDataRepository,
   modelType: ModelType,

@@ -486,8 +486,9 @@ size does not refuse them: they are the way to read a resource a whole read
 refuses. What they keep is checked instead, as it grows (`BuildWatch`,
 `assertRoomToBuild`): once the value being built passes 64 MiB, the read stops
 unless the heap in use leaves room for twice the latest growth and
-`BUILD_HEADROOM_BYTES`, since V8 aborts well below the limit it reports. A long string is checked before it is decoded, and each iterated element
-is a build of its own. A refusal is
+`BUILD_HEADROOM_BYTES`, since V8 aborts well below the limit it reports. A long
+string is checked as its bytes arrive, and each iterated element is a build of
+its own. A refusal is
 `ResourceTooLargeToLoadError`, a user error naming the item and its size and
 pointing at `swamp data query ... --sort size:desc`, so a run ends with a
 diagnosis instead of a V8 abort. The heap figures go to the log only, as serve
