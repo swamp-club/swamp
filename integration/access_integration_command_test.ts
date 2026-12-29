@@ -362,10 +362,10 @@ Deno.test("access integration register: an unauthorized reply doesn't warn", asy
   }
 });
 
+// low, so port 0 never hands it to another process; fetch blocks port 1
+const REFUSED_PORT = 2;
+
 Deno.test("access integration register: an unreachable server doesn't warn that it may have registered", async () => {
-  const unused = Deno.listen({ port: 0, hostname: "127.0.0.1" });
-  const { port } = unused.addr as Deno.NetAddr;
-  unused.close();
   const error = await assertRejects(() =>
     run([
       "register",
@@ -374,7 +374,7 @@ Deno.test("access integration register: an unreachable server doesn't warn that 
       "App",
       "--empty",
       "--server",
-      `ws://127.0.0.1:${port}`,
+      `ws://127.0.0.1:${REFUSED_PORT}`,
       "--token",
       "t.s",
     ])

@@ -800,12 +800,12 @@ Deno.test("ServeDatastoreClient: over a real connection, a chunk upload carries 
   }
 });
 
+// low, so port 0 never hands it to another process; fetch blocks port 1
+const REFUSED_PORT = 2;
+
 Deno.test("ServeDatastoreClient: a refused connection to a real port is never sent", async () => {
-  const listener = Deno.listen({ port: 0, hostname: "127.0.0.1" });
-  const port = (listener.addr as Deno.NetAddr).port;
-  listener.close();
   const client = new ServeDatastoreClient({
-    baseUrl: `http://127.0.0.1:${port}`,
+    baseUrl: `http://127.0.0.1:${REFUSED_PORT}`,
   });
   const thrown = await assertRejects(
     () => client.changes(0, signal()),

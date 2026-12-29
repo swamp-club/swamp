@@ -876,14 +876,13 @@ Deno.test("ServeDatastoreClient.putChunkFile: a CA only fetch's trust holds is r
   }, { tls: true });
 });
 
+// low, so port 0 never hands it to another process; fetch blocks port 1
+const REFUSED_PORT = 2;
+
 Deno.test("ServeDatastoreClient.putChunkFile: a failure other than a refused certificate, or one after the upload began, is never sent again through fetch", async () => {
   const bytes = bytesOf(64 * 1024);
   const sha256 = await sha256Hex(bytes);
-  // a port nothing listens on: refused before any TLS
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const closedPort = (listener.addr as Deno.NetAddr).port;
-  listener.close();
-  const refused = retryingClient(`https://localhost:${closedPort}`, {
+  const refused = retryingClient(`https://localhost:${REFUSED_PORT}`, {
     node: TEST_CA,
     fetch: TEST_CA,
   });
