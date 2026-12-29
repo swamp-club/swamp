@@ -24,6 +24,7 @@ import {
   cleanupEmptyDirsTogether,
   cleanupEmptyParentDirs,
   type DirectoryCleanupFs,
+  isDirectoryGone,
   pruneOrphanFiles,
 } from "./directory_cleanup.ts";
 import { PathTraversalError } from "./safe_path.ts";
@@ -42,6 +43,18 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
     }
   }
 }
+
+Deno.test("isDirectoryGone: accepts NotFound and EINVAL, and nothing else", () => {
+  const withCode = (code: string) =>
+    Object.assign(new TypeError(code), { code });
+
+  assertEquals(isDirectoryGone(new Deno.errors.NotFound("gone")), true);
+  assertEquals(isDirectoryGone(withCode("EINVAL")), true);
+  assertEquals(isDirectoryGone(withCode("EIO")), false);
+  assertEquals(isDirectoryGone(new Deno.errors.AlreadyExists("taken")), false);
+  assertEquals(isDirectoryGone(new TypeError("no code")), false);
+  assertEquals(isDirectoryGone(null), false);
+});
 
 Deno.test("cleanupEmptyParentDirs removes empty parent directories", async () => {
   await withTempDir(async (tempDir) => {
