@@ -200,6 +200,8 @@ export const WorkerMethod = {
   settleDispatch: "worker.dispatch.settled",
   /** runs an event source, and is answered when it ends; a cancel stops it */
   runSource: "worker.source.run",
+  /** answered once no process of that source runs in this worker process */
+  sourceSettled: "worker.source.settled",
 } as const;
 
 /**
@@ -212,9 +214,12 @@ export const WorkerCapability = {
   enrollBusy: "enroll.busy",
   /** a dispatch outlives its socket: the worker answers resumeDispatch and settleDispatch */
   dispatchResume: "dispatch.resume",
-  /** the worker answers runSource */
+  /** the worker answers runSource and sourceSettled */
   eventSource: "event.source",
 } as const;
+
+/** the worker is stopping, so the work belongs on another one */
+export const WORKER_DRAINING = "worker_draining";
 
 /** the worker holds no such dispatch, so its attempt is lost */
 export const DISPATCH_UNKNOWN = "dispatch_unknown";
@@ -249,6 +254,12 @@ export const RunSourceParamsSchema = z.object({
 });
 
 export type RunSourceParams = z.infer<typeof RunSourceParamsSchema>;
+
+export const SourceSettledParamsSchema = RunSourceParamsSchema.pick({
+  source: true,
+});
+
+export type SourceSettledParams = z.infer<typeof SourceSettledParamsSchema>;
 
 export const RunSourceResultSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("returned") }),

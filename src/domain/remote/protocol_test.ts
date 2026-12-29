@@ -41,6 +41,7 @@ import {
   RotateTokenParamsSchema,
   RunModelParamsSchema,
   RunSourceParamsSchema,
+  SourceSettledParamsSchema,
   WorkerCapability,
 } from "./protocol.ts";
 import { SENTINEL_SOURCE } from "../vaults/secret_bag_registry.ts";
@@ -621,6 +622,13 @@ Deno.test("RunSourceParamsSchema: a fingerprint must be a hash, as it names a di
   assertEquals(accepts("0a".repeat(32)), true);
   assertEquals(accepts("../../etc"), false);
   assertEquals(accepts(""), false);
+});
+
+Deno.test("SourceSettledParamsSchema: names a source", () => {
+  assertEquals(SourceSettledParamsSchema.parse({ source: "orders" }), {
+    source: "orders",
+  });
+  assertEquals(SourceSettledParamsSchema.safeParse({}).success, false);
 });
 
 Deno.test("EmitEventParamsSchema: carries an event or a refusal, never both or neither", () => {

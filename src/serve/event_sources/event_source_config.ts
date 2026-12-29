@@ -21,10 +21,11 @@ import {
   type EventSignalMappingData,
   eventSignalMappingProblems,
 } from "../../domain/event_sources/event_signal_mapping.ts";
+import type { SourcePlacement } from "../../domain/remote/source_placement.ts";
 import { EVENT_SOURCE_TYPE_PATTERN } from "../../domain/event_sources/event_source_type_registry.ts";
 
 /** one entry of event-sources in serve.yaml; config may hold a secret as typed */
-export interface EventSourceConfigEntry {
+export interface EventSourceConfigEntry extends SourcePlacement {
   /** part of every event's idempotency key, so a new name sends old events again */
   readonly name: string;
   readonly type: string;
@@ -43,7 +44,15 @@ export interface EventSourceConfigChecks {
 }
 
 const SOURCE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const ENTRY_KEYS = new Set(["name", "type", "config", "signal"]);
+const ENTRY_KEYS = new Set([
+  "name",
+  "type",
+  "target",
+  "labels",
+  "platform",
+  "config",
+  "signal",
+]);
 const SIGNAL_KEYS = new Set(["workflow", "key", "filter", "scope", "payload"]);
 
 function isMapping(value: unknown): value is Record<string, unknown> {
@@ -83,6 +92,7 @@ export function validateEventSources(
         `Invalid ${at}.type: expected an event source extension type (@collective/name)`,
       );
     }
+    checkPlacement(entry, at, refused);
     if (config !== undefined) {
       if (!isMapping(config)) {
         throw refused(`Invalid ${at}.config: expected a mapping`);
@@ -120,6 +130,37 @@ export function validateEventSources(
       );
     }
   });
+}
+
+/** an empty value on a step means none; here it would move a source into serve */
+function checkPlacement(
+  { target, labels, platform }: Record<string, unknown>,
+  at: string,
+  refused: EventSourceConfigChecks["refused"],
+): void {
+  const isText = (value: unknown) =>
+    typeof value === "string" && value.trim() !== "";
+  if (target !== undefined && !isText(target)) {
+    throw refused(`Invalid ${at}.target: expected the name of a worker`);
+  }
+  if (platform !== undefined && !isText(platform)) {
+    throw refused(
+      `Invalid ${at}.platform: expected an operating system, such as linux or linux/x86_64`,
+    );
+  }
+  if (labels === undefined) return;
+  if (!isMapping(labels) || Object.keys(labels).length === 0) {
+    throw refused(
+      `Invalid ${at}.labels: expected a mapping with at least one label`,
+    );
+  }
+  for (const [key, value] of Object.entries(labels)) {
+    if (!isText(key) || !isText(value)) {
+      throw refused(
+        `Invalid ${at}.labels.${key}: expected text that is not empty; quote a number or true`,
+      );
+    }
+  }
 }
 
 function isJson(value: unknown): boolean {
