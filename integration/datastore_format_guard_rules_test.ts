@@ -142,6 +142,8 @@ const GUARDED_PINNED = [
   "src/infrastructure/persistence/v2_push_format_guard.ts:guardV2Pushes (x2)",
   "src/infrastructure/datastore_v3/v3_config_adoption.ts:planV3ConfigAdoption",
   "src/serve/handlers/admin_handlers.ts:handleDatastoreStatus",
+  // catches up the handle serve opened past the guard
+  "src/serve/handlers/admin_handlers.ts:handleDoctorDatastores",
   "src/cli/commands/datastore_lock.ts:datastoreLockReleaseCommand (x2)",
   "src/cli/commands/datastore_lock.ts:datastoreLockStatusCommand (x4)",
   "src/cli/commands/datastore_namespace.ts:buildMigrateDeps",

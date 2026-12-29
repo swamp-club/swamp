@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  compareCatalogToDisk,
+} from "../src/libswamp/datastores/datastore_scans.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { ensureDir } from "@std/fs";
@@ -30,10 +33,7 @@ import {
   CatalogStore,
 } from "../src/infrastructure/persistence/catalog_store.ts";
 import { FileSystemUnifiedDataRepository } from "../src/infrastructure/persistence/unified_data_repository.ts";
-import {
-  clearCatalogSurplus,
-  compareCatalogToDisk,
-} from "../src/cli/commands/doctor_datastores.ts";
+import { clearCatalogSurplus } from "../src/cli/commands/doctor_datastores.ts";
 import {
   repairCatalogIndex,
   type RepairCatalogIndexEvent,

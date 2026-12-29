@@ -7618,6 +7618,18 @@ nor its content recorded, so there is nothing it could lose. The tombstones are
 the ones every delete writes, so checkouts on an older swamp follow the repair.
 The copy is reported and never named in a command.
 
+### Which doctor checks run through serve
+
+`swamp doctor datastores` from a team member's checkout, or with `--server`,
+runs in serve's own checkout. Serve gives `doctorDatastores` every check that
+checkout can answer. The two that compare a checkout's cache with its format 2
+bucket, `namespace_contamination` and `unpushed_files`, stay with the CLI.
+
+The reply names each check that applies to the datastore but was not given, as
+`checksNotRun` (`doctor_datastores.ts`). It is shown in log mode, carried in
+JSON, and never fails the command. A reply without the field comes from an older
+serve, and the CLI warns that checks may be missing.
+
 ### Freezing a v2 bucket datastore for its move to v3
 
 A bucket's writers run on many machines, so the filesystem freeze's process

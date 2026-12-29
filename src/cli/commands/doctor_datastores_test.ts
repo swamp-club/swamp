@@ -18,6 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  compareCatalogToDisk,
+  findCatalogSurplus,
+} from "../../libswamp/datastores/datastore_scans.ts";
+import {
   assert,
   assertEquals,
   assertRejects,
@@ -41,10 +45,8 @@ import {
 import {
   catalogCompletenessDataDir,
   clearCatalogSurplus,
-  compareCatalogToDisk,
   createV2IndexDamageRepairDeps,
   doctorDatastoresCommand,
-  findCatalogSurplus,
   repairLostV3FormatMarker,
 } from "./doctor_datastores.ts";
 import type { CatalogRow } from "../../infrastructure/persistence/catalog_store.ts";

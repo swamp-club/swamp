@@ -22,7 +22,6 @@ import { Command } from "@cliffy/command";
 import {
   cacheWipeRefusal,
   type CatalogCompletenessSummary,
-  type CatalogShortfall,
   type CatalogSurplus,
   doctorDatastores,
   type DoctorDatastoresData,
@@ -99,6 +98,7 @@ import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
 import type { OutputMode } from "../../presentation/output/output.ts";
 import {
   requestServerResponse,
+  resolveRequestTimeoutMs,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
@@ -173,15 +173,14 @@ import {
 } from "../../domain/data/orphaned_logs.ts";
 import { scanMixedKindNames } from "../../infrastructure/persistence/mixed_kind_data_names.ts";
 import type { MixedKindDataName } from "../../domain/data/mixed_kind_data_name.ts";
+import type { RenameDamage } from "../../domain/data/rename_damage.ts";
 import {
-  type RenameDamage,
-  renameDamageOf,
-} from "../../domain/data/rename_damage.ts";
-import {
-  misnamedRenameMarkersIn,
-  unindexedVersions,
-} from "../../infrastructure/persistence/misnamed_rename_markers.ts";
-import { v3RenameTraces } from "../../infrastructure/datastore_v3/stray_rename_markers.ts";
+  compareCatalogToDisk,
+  findCatalogSurplus,
+  findUnmigratedData,
+  scanV2RenameDamage,
+  scanV3RenameDamage,
+} from "../../libswamp/datastores/datastore_scans.ts";
 import {
   SWAMP_SUBDIRS,
   swampPath,
@@ -212,7 +211,6 @@ import {
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import {
   compareFiles,
-  dirHasFiles,
   removeEmptyDirs,
 } from "../../infrastructure/persistence/directory_merge.ts";
 
@@ -356,6 +354,7 @@ async function createDoctorDatastoresDeps(
 ): Promise<DoctorDatastoresDeps> {
   await datastoreTypeRegistry.ensureLoaded();
   return {
+    engine,
     getDatastoreConfig: async () => {
       const markerRepo = new RepoMarkerRepository();
       const marker = await markerRepo.read(RepoPath.create(repoDir));
@@ -389,28 +388,7 @@ async function createDoctorDatastoresDeps(
         return [];
       }
     },
-    checkUnmigratedData: async (config) => {
-      if (!config.namespace) {
-        return { unmigrated: false, directories: [] };
-      }
-      const basePath = isCustomDatastoreConfig(config) && config.cachePath
-        ? config.cachePath
-        : isCustomDatastoreConfig(config)
-        ? config.datastorePath
-        : config.path;
-      const found: string[] = [];
-      for (const subdir of DEFAULT_DATASTORE_SUBDIRS) {
-        try {
-          const stat = await Deno.stat(join(basePath, subdir));
-          if (stat.isDirectory && await dirHasFiles(join(basePath, subdir))) {
-            found.push(subdir);
-          }
-        } catch {
-          // Directory doesn't exist — expected when migrated
-        }
-      }
-      return { unmigrated: found.length > 0, directories: found };
-    },
+    checkUnmigratedData: findUnmigratedData,
     checkNamespaceContamination: async (config) => {
       // a v3 datastore has no v2 namespace prefixes to contaminate.
       if (
@@ -494,94 +472,6 @@ async function createDoctorDatastoresDeps(
       }
       : {}),
   };
-}
-
-/**
- * reads the catalog directly, not via a data query: a query triggers the
- * catalog backfill, which repairs the very condition being measured. Surplus
- * is looked for only where the caller says the disk is authoritative.
- */
-export async function compareCatalogToDisk(
-  catalogStore: CatalogStore,
-  dataRepo: FileSystemUnifiedDataRepository,
-  namespace: Namespace,
-  options: { surplus: boolean } = { surplus: false },
-): Promise<CatalogCompletenessSummary> {
-  const diskByType = new Map<string, number>();
-  for (const record of await dataRepo.findAllGlobal()) {
-    const type = record.modelType.normalized;
-    diskByType.set(type, (diskByType.get(type) ?? 0) + 1);
-  }
-  const catalogByType = catalogStore.latestRowCountsByType(namespace);
-
-  const shortfalls: CatalogShortfall[] = [];
-  let diskRecords = 0;
-  let catalogRecords = 0;
-  for (const [typeNormalized, onDisk] of diskByType) {
-    const indexed = catalogByType.get(typeNormalized) ?? 0;
-    diskRecords += onDisk;
-    catalogRecords += indexed;
-    if (indexed < onDisk) {
-      shortfalls.push({
-        typeNormalized,
-        diskRecords: onDisk,
-        catalogRecords: indexed,
-      });
-    }
-  }
-
-  const surplus = options.surplus
-    ? (await findCatalogSurplus(catalogStore, dataRepo, namespace)).surplus
-    : [];
-  return { diskRecords, catalogRecords, shortfalls, surplus };
-}
-
-/**
- * names this namespace indexes with no name directory on disk, so a name whose
- * metadata is unreadable or missing is never surplus; a pending name belongs to
- * a write in flight
- */
-export async function findCatalogSurplus(
-  catalogStore: CatalogStore,
-  dataRepo: Pick<
-    FileSystemUnifiedDataRepository,
-    "iterateDataNames" | "hasDataNameDir"
-  >,
-  namespace: Namespace,
-): Promise<{ surplus: CatalogSurplus[]; names: CatalogDataName[] }> {
-  const keyOf = (type: string, modelId: string, dataName: string) =>
-    `${type}\0${modelId}\0${dataName}`;
-  const onDisk = new Set<string>();
-  for await (const name of dataRepo.iterateDataNames()) {
-    onDisk.add(keyOf(name.type.normalized, name.modelId, name.dataName));
-  }
-  const byType = new Map<string, CatalogSurplus>();
-  const names: CatalogDataName[] = [];
-  for (const name of catalogStore.dataNameCounts(namespace)) {
-    if (name.pending) continue;
-    if (
-      onDisk.has(keyOf(name.type_normalized, name.model_id, name.data_name))
-    ) {
-      continue;
-    }
-    // the walk skips a model directory whose versions hold neither metadata.yaml nor raw
-    if (
-      await dataRepo.hasDataNameDir(
-        name.type_normalized,
-        name.model_id,
-        name.data_name,
-      )
-    ) {
-      continue;
-    }
-    names.push(name);
-    const entry = byType.get(name.type_normalized) ??
-      { typeNormalized: name.type_normalized, dataNames: 0, catalogRecords: 0 };
-    entry.dataNames++;
-    entry.catalogRecords += name.rows;
-    byType.set(name.type_normalized, entry);
-  }
-  return { surplus: [...byType.values()], names };
 }
 
 /**
@@ -710,28 +600,16 @@ export async function scanRepoRenameDamage(
       repoDir,
       outputMode,
     });
-    const { strays, unfiled } = await v3RenameTraces(
+    return await scanV3RenameDamage(
       opened.repoDir,
       namespaceFromResolver(opened.datastoreResolver),
-    );
-    return renameDamageOf(
-      await misnamedRenameMarkersIn(
-        opened.repoContext.unifiedDataRepo,
-        unfiled,
-      ),
-      strays,
+      opened.repoContext.unifiedDataRepo,
     );
   }
   return await withCompletenessRepos(
     repoDir,
-    async ({ catalogStore, dataRepo, namespace }) =>
-      renameDamageOf(
-        await misnamedRenameMarkersIn(
-          dataRepo,
-          await unindexedVersions(dataRepo, catalogStore, namespace),
-        ),
-        [],
-      ),
+    ({ catalogStore, dataRepo, namespace }) =>
+      scanV2RenameDamage(dataRepo, catalogStore, namespace),
   );
 }
 
@@ -1625,6 +1503,9 @@ async function runDatastoreRepairs(
   }
 }
 
+/** serve reads every data record for some checks */
+const SERVER_SCAN_TIMEOUT_MS = 300_000;
+
 export const doctorDatastoresCommand = withRemoteOptions(
   new Command()
     .description(
@@ -1705,7 +1586,11 @@ export const doctorDatastoresCommand = withRemoteOptions(
       options,
     );
     const response = await requestServerResponse<DoctorDatastoresResponse>(
-      { server, token },
+      {
+        server,
+        token,
+        timeoutMs: Math.max(SERVER_SCAN_TIMEOUT_MS, resolveRequestTimeoutMs()),
+      },
       {
         type: "doctor.datastores",
         payload: options.retention ? { retention: true } : {},
@@ -1722,6 +1607,13 @@ export const doctorDatastoresCommand = withRemoteOptions(
       })(),
       renderer.handlers(),
     );
+    if (
+      (response.data as Partial<DoctorDatastoresData>).checksNotRun ===
+        undefined
+    ) {
+      cliCtx.logger
+        .warn`The server did not say which checks it left out, so it may be an older version that runs only some of them. Upgrade it, or run 'swamp doctor datastores' in the server's own checkout.`;
+    }
     // A serve older than --retention drops the option and answers without
     // the check, which must not read as a pass.
     if (
