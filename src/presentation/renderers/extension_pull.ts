@@ -392,6 +392,7 @@ class JsonExtensionPullRenderer implements ExtensionPullRenderer {
         if (e.missingDependencies) {
           console.log(JSON.stringify(
             {
+              status: "missing_dependencies",
               missingDependencies: e.missingDependencies,
               restoreWith: "swamp extension install",
             },

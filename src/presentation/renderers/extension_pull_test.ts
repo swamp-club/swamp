@@ -312,6 +312,7 @@ Deno.test("createExtensionPullRenderer: json mode adds one document for missing 
   const out = completed("json", MISSING);
   assert(out.startsWith(plain));
   assertEquals(JSON.parse(out.slice(plain.length)), {
+    status: "missing_dependencies",
     missingDependencies: MISSING,
     restoreWith: "swamp extension install",
   });
