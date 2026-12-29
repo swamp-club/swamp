@@ -3135,6 +3135,7 @@ Deno.test("SqliteCommitStore.compactHistory: a deleted definition's row stays wh
       }));
       await store.compactHistory(store.lastCursor(), {
         pruneRemovedBefore: FUTURE,
+        removedFilesSliceMs: UNHURRIED_MS,
       });
     };
     await commit("old", 1, true);

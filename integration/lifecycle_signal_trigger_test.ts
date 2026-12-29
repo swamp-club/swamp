@@ -93,6 +93,7 @@ import {
   type LifecycleTriggerAuditEvent,
 } from "../src/serve/trigger_audit.ts";
 import { createServeCtx, grant } from "./serve_request_harness.ts";
+import { settled, trackedRepoContext } from "./serve_signal_harness.ts";
 import { initializeTestRepo } from "./test_helpers.ts";
 
 await initializeLogging({});
@@ -117,6 +118,8 @@ interface Fixture {
   type: ModelType;
   workflowName: string;
   registry: ActiveRunRegistry;
+  /** calls into the serve's repositories still under way */
+  calls: { pending: number };
 }
 
 /** names the same item as the first trigger does, by an expression of its own */
@@ -147,6 +150,7 @@ async function withFixture(
     execute: () => Promise.resolve({} as MethodResult),
   });
   const registry = new ActiveRunRegistry();
+  const calls = { pending: 0 };
   let repo: Fixture["repo"] | undefined;
   try {
     await initializeTestRepo(repoDir);
@@ -180,11 +184,11 @@ async function withFixture(
         }, ...(options.second ? [secondTrigger(workflowName)] : [])],
       }),
     } as ModelDefinition);
-    await fn({ repo, type, workflowName, registry });
+    await fn({ repo, type, workflowName, registry, calls });
   } finally {
     try {
       // a run still writing would recreate the directory after its removal
-      await settled(registry);
+      await settled({ activeRunRegistry: registry, calls });
     } finally {
       modelRegistry.invalidateType(type);
       repo?.repoContext.catalogStore.close();
@@ -193,13 +197,6 @@ async function withFixture(
       });
     }
   }
-}
-
-function settled(registry: ActiveRunRegistry): Promise<void> {
-  return waitFor(
-    () => registry.list().length === 0,
-    "every run a signal moved has left the registry",
-  );
 }
 
 async function saveItem(
@@ -238,7 +235,7 @@ async function runMethod(
 
 /** the trigger service with the deps serve gives it, the sender included */
 function serveOf(fixture: Fixture, grants: Grant[]) {
-  const { repo, type, registry } = fixture;
+  const { repo, type, registry, calls } = fixture;
   const store = new FileSystemControlPlaneStore(swampPath(repo.repoDir));
   const audit: AuditEvent[] = [];
   const events: LifecycleTriggerAuditEvent[] = [];
@@ -251,7 +248,7 @@ function serveOf(fixture: Fixture, grants: Grant[]) {
     ...createServeCtx(
       {
         repoDir: repo.repoDir,
-        repoContext: repo.repoContext,
+        repoContext: trackedRepoContext(repo.repoContext, calls),
         datastoreConfig: repo.datastoreConfig,
         datastoreResolver: repo
           .datastoreResolver as ConnectionContext["datastoreResolver"],
@@ -335,7 +332,7 @@ function serveOf(fixture: Fixture, grants: Grant[]) {
     clock,
     outcomes,
     skips,
-    settled: () => settled(registry),
+    settled: () => settled({ activeRunRegistry: registry, calls }),
   };
 }
 

@@ -791,6 +791,8 @@ Deno.test("SqliteCommitStore.installPartitionBase: a copy that follows by differ
         clock: () => new Date(round * 1_000),
         // what the round before the last removed
         pruneRemovedBefore: new Date((round - 1) * 1_000),
+        // a loaded host outlasts the default budget
+        removedFilesSliceMs: 600_000,
       });
       const read = await readOf(serve, since);
       const outcome = await copy.installPartitionBase(

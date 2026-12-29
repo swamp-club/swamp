@@ -97,7 +97,10 @@ export class DurableWriteBatch {
       if (!whole) {
         return await Deno.open(tmpPath, { write: true, createNew: true });
       }
-      await Deno.writeFile(tmpPath, content, { createNew: true, signal });
+      signal.throwIfAborted();
+      // never given the signal: an aborted writeFile rejects while its write
+      // goes on, which can create the temp file after the cleanup removed it
+      await Deno.writeFile(tmpPath, content, { createNew: true });
       return undefined;
     };
     try {
