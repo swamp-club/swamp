@@ -124,6 +124,7 @@ function makeDeps(
         config: {},
       }),
     hydrateOutgoingCache: () => Promise.resolve(0),
+    outgoingRootHoldsRecords: () => Promise.resolve(false),
     stageCache: (cachePath: string) =>
       Promise.resolve({
         path: `${cachePath}.incoming`,
@@ -5489,4 +5490,418 @@ Deno.test("setup_test: no test writes under the shared fixture paths", async () 
     throw error;
   });
   assertEquals(created, false, `${FIXTURE_ROOT} was created by a test`);
+});
+
+const NAMESPACE_EXPRESSION = "${{ env.TEAM }}";
+
+const resolvesNamespaceTo =
+  (value: string) => (_repoDir: string, config: Record<string, unknown>) =>
+    Promise.resolve(
+      config.namespace === NAMESPACE_EXPRESSION
+        ? { ...config, namespace: value }
+        : config,
+    );
+
+const unsetVariable = (_repoDir: string, config: Record<string, unknown>) =>
+  config.namespace === NAMESPACE_EXPRESSION
+    ? Promise.reject(new UserError('Environment variable "TEAM" is not set'))
+    : Promise.resolve(config);
+
+function lastError(events: DatastoreSetupEvent[]): string {
+  const last = events.at(-1);
+  assertEquals(last?.kind, "error", JSON.stringify(last));
+  return last?.kind === "error" ? last.error.message : "";
+}
+
+Deno.test("datastoreSetupExtension: a namespace expression is used resolved and persisted as written, in formats 2 and 3 (swamp-club#6581)", async () => {
+  for (const format of [2, 3] as const) {
+    const type = `test-ext-ns-expr-${crypto.randomUUID()}`;
+    ensureTestExtensionType(type);
+    const saved: Record<string, unknown>[] = [];
+    const formatChecked: (string | undefined)[] = [];
+    const events = await collect<DatastoreSetupEvent>(
+      datastoreSetupExtension(
+        createLibSwampContext(),
+        makeDeps({
+          resolveConfigExpressions: resolvesNamespaceTo("infra"),
+          assertDatastoreFormat: (_repoDir, config) => {
+            formatChecked.push(config.namespace);
+            return Promise.resolve();
+          },
+          updateRepoConfig: (_repoDir, config) => {
+            saved.push(config);
+            return Promise.resolve();
+          },
+        }),
+        makeExtensionInput({
+          type,
+          format,
+          namespace: NAMESPACE_EXPRESSION,
+          namespaceAlreadyBound: true,
+        }),
+      ),
+    );
+    const last = events.at(-1);
+    assertEquals(last?.kind, "completed", JSON.stringify(last));
+    assertEquals(
+      last?.kind === "completed" && last.data.namespace,
+      "infra",
+      `format ${format}`,
+    );
+    assertEquals(formatChecked, ["infra"]);
+    assertEquals(saved.map((c) => c.namespace), [NAMESPACE_EXPRESSION]);
+  }
+});
+
+Deno.test("datastoreSetupExtension: a namespace expression that is unset, invalid or reserved stops setup before any write (swamp-club#6581)", async () => {
+  const cases: [string, DatastoreSetupDeps["resolveConfigExpressions"]][] = [
+    ['"TEAM" is not set', unsetVariable],
+    ["does not resolve to a valid name", resolvesNamespaceTo("../Secret")],
+    ["data", resolvesNamespaceTo("data")],
+  ];
+  for (const [expected, resolveConfigExpressions] of cases) {
+    const type = `test-ext-ns-bad-${crypto.randomUUID()}`;
+    ensureTestExtensionType(type);
+    let saved = false;
+    const message = lastError(
+      await collect<DatastoreSetupEvent>(
+        datastoreSetupExtension(
+          createLibSwampContext(),
+          makeDeps({
+            resolveConfigExpressions,
+            updateRepoConfig: () => {
+              saved = true;
+              return Promise.resolve();
+            },
+          }),
+          makeExtensionInput({
+            type,
+            namespace: NAMESPACE_EXPRESSION,
+            namespaceAlreadyBound: true,
+          }),
+        ),
+      ),
+    );
+    assertStringIncludes(message, expected);
+    assertEquals(message.includes("Secret"), false, "the value is not echoed");
+    assertEquals(saved, false);
+  }
+});
+
+Deno.test("datastoreSetupExtension: a literal namespace never reaches the expression resolver (swamp-club#6581)", async () => {
+  const type = `test-ext-ns-literal-${crypto.randomUUID()}`;
+  ensureTestExtensionType(type);
+  const asked: Record<string, unknown>[] = [];
+  const events = await collect<DatastoreSetupEvent>(
+    datastoreSetupExtension(
+      createLibSwampContext(),
+      makeDeps({
+        resolveConfigExpressions: (_repoDir, config) => {
+          asked.push(config);
+          return Promise.resolve(config);
+        },
+      }),
+      makeExtensionInput({ type, namespace: "infra" }),
+    ),
+  );
+  assertEquals(events.at(-1)?.kind, "completed");
+  assertEquals(asked.some((config) => "namespace" in config), false);
+});
+
+Deno.test("datastoreSetupFilesystem: setup after namespace set keeps a namespace expression, in formats 2 and 3 (swamp-club#6581)", async () => {
+  for (const format of [2, 3] as const) {
+    await withSetupTempDir(async (tmp) => {
+      const { repoDir, namespaceRoot } = await writeFreshNamespaceRepo(
+        tmp,
+        true,
+      );
+      await writeMarker(repoDir, {
+        type: "filesystem",
+        path: join(repoDir, ".swamp"),
+        namespace: NAMESPACE_EXPRESSION,
+      });
+      const datastorePath = join(tmp, "shared");
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            noTier,
+            resolvesNamespaceTo("team"),
+          ),
+          {
+            datastorePath,
+            repoDir,
+            skipMigration: false,
+            outgoingDatastorePath: namespaceRoot,
+            format,
+          },
+        ),
+      );
+      const last = events.at(-1);
+      assertEquals(last?.kind, "completed", JSON.stringify(last));
+      const block = await readDatastoreBlock(repoDir);
+      assertEquals(block?.namespace, NAMESPACE_EXPRESSION);
+      assertPathEquals(block?.path ?? "", datastorePath);
+      if (format === 2) {
+        assertEquals(
+          (await readNamespaceManifest(datastorePath, "team"))?.repoId,
+          "repo-2837",
+        );
+      }
+    });
+  }
+});
+
+Deno.test("datastoreSetupFilesystem: an unresolvable namespace stops setup, except a format 2 setup that moves nothing (swamp-club#6581)", async () => {
+  const run = (overrides: Partial<DatastoreSetupFilesystemInput>) =>
+    collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        makeDeps({
+          resolveConfigExpressions: unsetVariable,
+          currentDatastore: () =>
+            Promise.resolve({ engine: "v2", namespace: NAMESPACE_EXPRESSION }),
+        }),
+        makeFilesystemInput(overrides),
+      ),
+    );
+  for (
+    const refused of [
+      { format: 2 },
+      { format: 3, skipMigration: true },
+      { defaultV3: true, skipMigration: true },
+    ] as const
+  ) {
+    assertStringIncludes(lastError(await run(refused)), '"TEAM" is not set');
+  }
+  const escaped = await run({ format: 2, skipMigration: true });
+  assertEquals(escaped.at(-1)?.kind, "completed");
+});
+
+interface CacheMove {
+  events: DatastoreSetupEvent[];
+  copied: string[];
+  /** the given files still in the cache */
+  cached: string[];
+  /** the namespace each pull was scoped to */
+  pulls: (string | undefined)[];
+  type?: string;
+}
+
+async function moveOffCache(
+  files: readonly string[],
+  namespace: string | undefined,
+  input: Partial<DatastoreSetupFilesystemInput> = {},
+): Promise<CacheMove> {
+  let result: CacheMove | undefined;
+  const pulls: (string | undefined)[] = [];
+  await withSetupTempDir(async (tmp) => {
+    const repoDir = join(tmp, "repo");
+    const cache = join(tmp, "cache");
+    await writeMarker(repoDir, {
+      type: "@test/bucket",
+      config: {},
+      ...(namespace ? { namespace } : {}),
+    });
+    await Deno.mkdir(cache, { recursive: true });
+    for (const file of files) await writeTestFile(join(cache, file), file);
+    const datastorePath = join(tmp, "fs");
+    const events = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        {
+          ...createDatastoreSetupDeps(
+            repoDir,
+            noTier,
+            resolvesNamespaceTo("team"),
+          ),
+          readOutgoingControlPlane: makeDeps().readOutgoingControlPlane,
+          hydrateOutgoingCache: (_repoDir, _cache, scope) => {
+            pulls.push(scope);
+            return Promise.resolve(files.length);
+          },
+        },
+        {
+          datastorePath,
+          repoDir,
+          skipMigration: false,
+          outgoingCachePath: cache,
+          ...input,
+        },
+      ),
+    );
+    const copied: string[] = [];
+    for (const file of ["data/ns.json", "data/root.json"]) {
+      if (await pathExists(join(datastorePath, file))) copied.push(file);
+    }
+    const cached: string[] = [];
+    for (const file of files) {
+      if (await pathExists(join(cache, file))) cached.push(file);
+    }
+    result = {
+      events,
+      copied,
+      cached,
+      pulls,
+      type: (await readDatastoreBlock(repoDir))?.type,
+    };
+  });
+  return result!;
+}
+
+Deno.test("datastoreSetupFilesystem: off a bucket, records are copied from wherever the cache holds them (swamp-club#6584)", async () => {
+  const cases: [
+    string,
+    string[],
+    string | undefined,
+    string[],
+    (string | undefined)[],
+  ][] = [
+    ["namespace only", ["team/data/ns.json"], "team", ["data/ns.json"], [
+      "team",
+    ]],
+    [
+      "namespace expression",
+      ["team/data/ns.json"],
+      NAMESPACE_EXPRESSION,
+      ["data/ns.json"],
+      ["team"],
+    ],
+    [
+      "namespace set, not migrated",
+      ["team/.namespace.json", "data/root.json"],
+      "team",
+      ["data/root.json"],
+      ["team", undefined],
+    ],
+    [
+      "no namespace, another's records cached",
+      ["other/data/ns.json", "data/root.json"],
+      undefined,
+      ["data/root.json"],
+      [undefined],
+    ],
+  ];
+  for (const [name, files, namespace, expected, scopes] of cases) {
+    const { events, copied, pulls, type } = await moveOffCache(
+      files,
+      namespace,
+      {
+        format: 2,
+      },
+    );
+    const last = events.at(-1);
+    assertEquals(last?.kind, "completed", `${name}: ${JSON.stringify(last)}`);
+    assertEquals(last?.kind === "completed" && last.data.filesCopied, 1, name);
+    assertEquals(copied, expected, name);
+    assertEquals(pulls, scopes, name);
+    assertEquals(type, "filesystem", name);
+  }
+});
+
+Deno.test("datastoreSetupFilesystem: off a bucket with records inside and outside the namespace, setup moves the namespace's and warns about the rest, which stay cached (swamp-club#6584)", async () => {
+  const files = ["team/data/ns.json", "data/root.json"];
+  const { events, copied, cached, pulls, type } = await moveOffCache(
+    files,
+    "team",
+    { format: 2 },
+  );
+  assertEquals(events.at(-1)?.kind, "completed", JSON.stringify(events.at(-1)));
+  assertEquals(copied, ["data/ns.json"]);
+  assertEquals(cached, ["data/root.json"]);
+  assertEquals(pulls, ["team"]);
+  assertEquals(type, "filesystem");
+  const warnings = events.flatMap((e) => e.kind === "warning" ? [e.data] : []);
+  assertEquals(warnings.map((w) => w.code), ["records_outside_namespace"]);
+  assertStringIncludes(warnings[0].message, "outside namespace team");
+});
+
+Deno.test("datastoreSetupFilesystem: off a namespaced bucket with records, the default is format 2 and format 3 is refused (swamp-club#6584)", async () => {
+  const files = ["team/data/ns.json"];
+  const byDefault = await moveOffCache(files, "team", { defaultV3: true });
+  const last = byDefault.events.at(-1);
+  assertEquals(last?.kind, "completed", JSON.stringify(last));
+  assertEquals(last?.kind === "completed" && last.data.format, undefined);
+  assertEquals(byDefault.copied, ["data/ns.json"]);
+  assertEquals(
+    byDefault.events.some((e) =>
+      e.kind === "warning" && e.data.code === "format_2_default"
+    ),
+    true,
+  );
+
+  const asked = await moveOffCache(files, "team", { format: 3 });
+  assertStringIncludes(lastError(asked.events), "holds records");
+  assertEquals(asked.type, "@test/bucket");
+});
+
+Deno.test("datastoreSetupFilesystem: an empty namespace beside records at the bucket's root warns, and a namespace with records does not ask (swamp-club#6581)", async () => {
+  const warned = (events: DatastoreSetupEvent[]) =>
+    events.some((e) =>
+      e.kind === "warning" && e.data.code === "records_outside_namespace"
+    );
+  const run = async (
+    rootHoldsRecords: () => Promise<boolean>,
+    held: string,
+  ) => {
+    const events = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        makeDeps({
+          currentDatastore: () =>
+            Promise.resolve({
+              engine: "v2",
+              type: "@test/bucket",
+              namespace: "team",
+            }),
+          hasDatastoreRecords: (dir) => Promise.resolve(dir.endsWith(held)),
+          outgoingRootHoldsRecords: rootHoldsRecords,
+        }),
+        makeFilesystemInput({ format: 2, outgoingCachePath: CACHE_DIR }),
+      ),
+    );
+    assertEquals(events.at(-1)?.kind, "completed", JSON.stringify(events));
+    return warned(events);
+  };
+  assertEquals(await run(() => Promise.resolve(true), "nowhere"), true);
+  assertEquals(await run(() => Promise.resolve(false), "nowhere"), false);
+  assertEquals(
+    await run(() => Promise.reject(new Error("no access")), "nowhere"),
+    false,
+  );
+  assertEquals(await run(() => Promise.resolve(true), "team"), false);
+});
+
+Deno.test("datastoreSetupExtension: a caller that resolved the current namespace is not asked to resolve .swamp.yaml's again, as serve refuses to (swamp-club#6581)", async () => {
+  await withSetupTempDir(async (tmp) => {
+    const repoDir = join(tmp, "repo");
+    const shared = join(tmp, "shared");
+    await writeMarker(repoDir, {
+      type: "filesystem",
+      path: shared,
+      namespace: NAMESPACE_EXPRESSION,
+    });
+    await writeTestFile(join(shared, "team", "data", "a.json"), "{}");
+    const remoteDir = join(tmp, "remote");
+    const type = registerTempDirRemoteType(remoteDir, join(tmp, "cache"));
+    const events = await collect<DatastoreSetupEvent>(
+      datastoreSetupExtension(
+        createLibSwampContext(),
+        createDatastoreSetupDeps(repoDir, noTier, unsetVariable),
+        {
+          type,
+          config: {},
+          repoDir,
+          repoId: "repo-2837",
+          skipMigration: false,
+          outgoingDatastorePath: join(shared, "team"),
+          outgoingNamespace: "team",
+        },
+      ),
+    );
+    const last = events.at(-1);
+    assertEquals(last?.kind, "completed", JSON.stringify(last));
+    assertEquals(last?.kind === "completed" && last.data.filesCopied, 1);
+  });
 });

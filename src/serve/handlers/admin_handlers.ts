@@ -1829,9 +1829,9 @@ function refuseClientConfigExpressions(
     return Promise.reject(
       new UserError(
         "Datastore setup through serve does not resolve expressions in the " +
-          "config. Run the setup locally on the host that holds the " +
-          "repository (for example, swamp datastore setup extension without " +
-          "--server). Nothing was changed.",
+          "config or the namespace. Run the setup locally on the host that " +
+          "holds the repository (for example, swamp datastore setup " +
+          "extension without --server). Nothing was changed.",
       ),
     );
   }
@@ -1990,10 +1990,11 @@ export function serveSetupExtensionInput(
       }
       : {}),
     ...(current !== undefined && isCustomDatastoreConfig(current)
-      ? {
-        outgoingCachePath: current.cachePath,
-        outgoingNamespace: current.namespace,
-      }
+      ? { outgoingCachePath: current.cachePath }
+      : {}),
+    // already resolved: setup's own resolver refuses expressions through serve
+    ...(current?.namespace !== undefined
+      ? { outgoingNamespace: current.namespace }
       : {}),
     ...(serve.instanceId !== undefined
       ? { ownHeartbeatId: serve.instanceId }

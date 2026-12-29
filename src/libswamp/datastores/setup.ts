@@ -54,6 +54,7 @@ import {
   getMigrationSentinelPath,
   isConfigTierPopulated,
 } from "../../domain/datastore/managed_config_migration.ts";
+import { containsExpressions } from "../../domain/expressions/contains_expressions.ts";
 import {
   createNamespace,
   isReservedNamespaceName,
@@ -79,7 +80,10 @@ import {
   isCheckoutLocalKey,
   REPO_LOCAL_STREAM_SUBDIRS,
 } from "../../infrastructure/datastore_v3/record_path_guard.ts";
-import { hasDatastoreRecords } from "../../infrastructure/persistence/datastore_records.ts";
+import {
+  checkoutRecordSubdirs,
+  hasDatastoreRecords,
+} from "../../infrastructure/persistence/datastore_records.ts";
 import { acquireV3WriterLock } from "../../infrastructure/datastore_v3/v3_writer_lock.ts";
 import {
   hasV3Commits,
@@ -227,6 +231,12 @@ export type DatastoreSetupWarningData =
     code: "previous_cache_kept";
     message: string;
     path: string;
+  }
+  | {
+    /** a bucket's root can be another project's, so only the user can tell */
+    code: "records_outside_namespace";
+    message: string;
+    namespace: string;
   };
 
 /** tierPath is undefined when the named datastore cannot be resolved */
@@ -248,7 +258,7 @@ export interface DatastoreSetupFilesystemInput {
   directories?: string[];
   skipMigration: boolean;
   outgoingCachePath?: string;
-  /** resolved, as .swamp.yaml may hold an expression; that value when unset */
+  /** resolved; .swamp.yaml's namespace, resolved here, when unset */
   outgoingNamespace?: string;
   /**
    * migration reads from it instead of {repoDir}/.swamp, and setup stops when
@@ -385,6 +395,7 @@ export interface DatastoreSetupDeps {
   ) => Promise<
     {
       engine: DatastoreEngine;
+      /** as written in .swamp.yaml, expressions included */
       namespace?: string;
       repoId?: string;
       type?: string;
@@ -415,6 +426,12 @@ export interface DatastoreSetupDeps {
     namespace: string | undefined,
     signal: AbortSignal,
   ) => Promise<number>;
+  /** false when the current extension datastore cannot say */
+  outgoingRootHoldsRecords: (
+    repoDir: string,
+    cachePath: string,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
   stageCache: (cachePath: string) => Promise<StagedCache>;
 }
 
@@ -479,6 +496,28 @@ export async function* datastoreSetupFilesystem(
           carryLocalPlane = true;
         }
 
+        let bound: BoundNamespace | undefined;
+        try {
+          bound = await boundNamespace(deps, input.repoDir);
+        } catch (err) {
+          if (!(err instanceof UserError)) throw err;
+          // a v2 setup that moves nothing needs no namespace, and is the way off
+          // a datastore whose settings no longer resolve
+          const mayBeV3 = input.format === 3 ||
+            (input.format === undefined && input.defaultV3);
+          if (!input.skipMigration || mayBeV3) {
+            yield {
+              kind: "error",
+              error: { code: "validation_failed", message: err.message },
+            };
+            return;
+          }
+        }
+        input = {
+          ...input,
+          outgoingNamespace: input.outgoingNamespace ?? bound?.name,
+        };
+
         let targetEngine: DatastoreEngine | void = undefined;
         try {
           targetEngine = await deps.assertDatastoreFormat(input.repoDir, {
@@ -515,6 +554,7 @@ export async function* datastoreSetupFilesystem(
             yield hydrated.refusal;
             return;
           }
+          if (hydrated.warning) yield hydrated.warning;
         }
 
         if (input.format === undefined && input.defaultV3) {
@@ -523,6 +563,7 @@ export async function* datastoreSetupFilesystem(
             deps,
             input,
             targetEngine === "v3",
+            bound,
           );
           if (chosen.warning) {
             yield {
@@ -531,7 +572,12 @@ export async function* datastoreSetupFilesystem(
             };
           }
           if (chosen.format === 3) {
-            yield* setupV3Filesystem(ctx, deps, { ...input, format: 3 });
+            yield* setupV3Filesystem(
+              ctx,
+              deps,
+              { ...input, format: 3 },
+              bound,
+            );
             return;
           }
         }
@@ -552,7 +598,7 @@ export async function* datastoreSetupFilesystem(
         }
 
         if (input.format === 3) {
-          yield* setupV3Filesystem(ctx, deps, input);
+          yield* setupV3Filesystem(ctx, deps, input, bound);
           return;
         }
 
@@ -571,7 +617,7 @@ export async function* datastoreSetupFilesystem(
 
         // a missing filesystem datastore stops setup: migrating from .swamp/
         // instead would report success and leave the data behind
-        const source = await resolveMigrationSource(ctx, deps, input);
+        const source = await resolveMigrationSource(ctx, deps, input, bound);
         if (!input.skipMigration && "error" in source) {
           yield { kind: "error", error: source.error };
           return;
@@ -771,7 +817,7 @@ export async function* datastoreSetupFilesystem(
             type: "filesystem",
             path: collapsedPath,
             directories: input.directories ?? undefined,
-            ...(freshNamespace ? { namespace: freshNamespace } : {}),
+            ...(freshNamespace ? { namespace: bound?.written } : {}),
           });
           // back on a filesystem datastore, serve writes its plane here again
           await clearControlPlaneMoved(swampPath(input.repoDir));
@@ -948,15 +994,16 @@ async function defaultFilesystemFormat(
   deps: DatastoreSetupDeps,
   input: DatastoreSetupFilesystemInput,
   targetIsV3: boolean,
+  bound: BoundNamespace | undefined,
 ): Promise<DefaultFormat> {
   if (targetIsV3) return { format: 3 };
   if ((await deps.inspectV3Target(input.datastorePath)).kind === "refused") {
     return { format: 2 };
   }
-  const { namespace } = await deps.currentDatastore(input.repoDir);
+  const namespace = bound?.name;
   // v3 refuses a namespace it would write over a directory swamp keeps
   if (namespace && isReservedNamespaceName(namespace)) return { format: 2 };
-  const source = await resolveMigrationSource(ctx, deps, input);
+  const source = await resolveMigrationSource(ctx, deps, input, bound);
   // a current datastore that cannot be read may hold records
   if (!input.skipMigration && "error" in source) {
     return { format: 2, warning: HAS_DATA_V2_DEFAULT };
@@ -1037,6 +1084,7 @@ async function* setupV3Filesystem(
   ctx: LibSwampContext,
   deps: DatastoreSetupDeps,
   input: DatastoreSetupFilesystemInput,
+  bound: BoundNamespace | undefined,
 ): AsyncIterable<DatastoreSetupEvent> {
   const refuse = (message: string): DatastoreSetupEvent => ({
     kind: "error",
@@ -1046,7 +1094,7 @@ async function* setupV3Filesystem(
   // a v3 checkout materialises its namespace at .swamp/{namespace}/, so one
   // named after a directory swamp keeps there would be written over it; the
   // repo is not on v3 yet, so the v2 steps to move off the name still apply
-  const { namespace } = await deps.currentDatastore(input.repoDir);
+  const namespace = bound?.name;
   if (namespace && isReservedNamespaceName(namespace)) {
     yield refuse(layoutCollisionMessage(namespace));
     return;
@@ -1077,7 +1125,7 @@ async function* setupV3Filesystem(
   // records the repo uses now would be left behind with no commit naming them;
   // .swamp is where v3 materialises records, so it must hold none even under
   // --skip-migration
-  const source = await resolveMigrationSource(ctx, deps, input);
+  const source = await resolveMigrationSource(ctx, deps, input, bound);
   // a current datastore that cannot be read may hold records: refuse, as v2
   // setup does, rather than leave them behind
   if (!input.skipMigration && "error" in source) {
@@ -1131,7 +1179,7 @@ async function* setupV3Filesystem(
     directories: input.directories ?? undefined,
     // a namespace set before setup is the datastore's namespace: setup owns the
     // key, so leaving it out would drop it
-    ...(namespace ? { namespace } : {}),
+    ...(bound ? { namespace: bound.written } : {}),
     format: 3,
   });
   // The v2 catalog indexes the old datastore; the v3 one is the read model's.
@@ -1162,6 +1210,7 @@ async function* setupV3Extension(
   deps: DatastoreSetupDeps,
   input: DatastoreSetupExtensionInput,
   provider: DatastoreProvider,
+  writtenNamespace: string | undefined,
 ): AsyncIterable<DatastoreSetupEvent> {
   const refuse = (message: string): DatastoreSetupEvent => ({
     kind: "error",
@@ -1290,7 +1339,7 @@ async function* setupV3Extension(
     config: input.config,
     // a namespace set before setup is the datastore's namespace: setup owns the
     // key, so leaving it out would drop it
-    ...(input.namespace ? { namespace: input.namespace } : {}),
+    ...(input.namespace ? { namespace: writtenNamespace } : {}),
     format: 3,
   });
   // The v2 catalog indexes the old datastore; the v3 one is the read model's.
@@ -1318,6 +1367,7 @@ export interface DatastoreSetupExtensionInput {
   repoId?: string;
   skipMigration: boolean;
   hydrationStrategy?: "full" | "lazy";
+  /** as written, expressions included; .swamp.yaml keeps this text */
   namespace?: string;
   /**
    * true when namespace is the one the repo's config already holds, not one
@@ -1333,7 +1383,7 @@ export interface DatastoreSetupExtensionInput {
    * a v3 setup refuses when it holds any
    */
   outgoingCachePath?: string;
-  /** resolved, as .swamp.yaml may hold an expression; that value when unset */
+  /** resolved; .swamp.yaml's namespace, resolved here, when unset */
   outgoingNamespace?: string;
   /**
    * format 3 needs a provider that can host it, a new and empty bucket prefix
@@ -1363,6 +1413,40 @@ export async function* datastoreSetupExtension(
 
         try {
           await deps.requireUpgradedRepo(input.repoDir);
+        } catch (err) {
+          yield {
+            kind: "error",
+            error: {
+              code: "validation_failed",
+              message: err instanceof Error ? err.message : String(err),
+            },
+          };
+          return;
+        }
+
+        const writtenNamespace = input.namespace;
+        try {
+          if (writtenNamespace) {
+            input = {
+              ...input,
+              namespace: await resolveNamespace(
+                deps.resolveConfigExpressions,
+                input.repoDir,
+                writtenNamespace,
+              ),
+            };
+          }
+          if (
+            !input.skipMigration && input.outgoingNamespace === undefined &&
+            (input.outgoingCachePath !== undefined ||
+              input.outgoingDatastorePath !== undefined)
+          ) {
+            input = {
+              ...input,
+              outgoingNamespace: (await boundNamespace(deps, input.repoDir))
+                ?.name,
+            };
+          }
         } catch (err) {
           yield {
             kind: "error",
@@ -1614,6 +1698,7 @@ export async function* datastoreSetupExtension(
               yield hydrated.refusal;
               return;
             }
+            if (hydrated.warning) yield hydrated.warning;
             outgoingRoot = hydrated.root;
           }
         }
@@ -1632,12 +1717,19 @@ export async function* datastoreSetupExtension(
               deps,
               { ...input, format: 3 },
               provider,
+              writtenNamespace,
             );
             return;
           }
         }
         if (input.format === 3) {
-          yield* setupV3Extension(ctx, deps, input, provider);
+          yield* setupV3Extension(
+            ctx,
+            deps,
+            input,
+            provider,
+            writtenNamespace,
+          );
           return;
         }
 
@@ -1678,6 +1770,7 @@ export async function* datastoreSetupExtension(
             deps,
             input.repoDir,
             input.outgoingDatastorePath,
+            input.outgoingNamespace,
           );
           if (fresh && "error" in fresh) {
             yield { kind: "error", error: fresh.error };
@@ -2098,7 +2191,7 @@ export async function* datastoreSetupExtension(
             persistedConfig.hydrationStrategy = input.hydrationStrategy;
           }
           if (ns) {
-            persistedConfig.namespace = ns;
+            persistedConfig.namespace = writtenNamespace;
           }
           try {
             await deps.updateRepoConfig(input.repoDir, persistedConfig);
@@ -2312,6 +2405,48 @@ async function inaccessibleSourceError(
   };
 }
 
+/** a namespace expression is only ever written back, never used as a name */
+interface BoundNamespace {
+  readonly name: string;
+  readonly written: string;
+}
+
+async function resolveNamespace(
+  resolveConfigExpressions: ResolveConfigExpressions,
+  repoDir: string,
+  written: string,
+): Promise<string> {
+  if (!containsExpressions(written)) return written;
+  const { namespace } = await resolveConfigExpressions(repoDir, {
+    namespace: written,
+  });
+  try {
+    return restoreNamespace(typeof namespace === "string" ? namespace : "");
+  } catch {
+    // the value is left out: it may have come from a vault
+    throw new UserError(
+      `Invalid namespace: ${written} does not resolve to a valid name. Use ` +
+        "at most 64 lowercase letters, digits and hyphens, starting and " +
+        "ending with a letter or digit. Nothing was changed.",
+    );
+  }
+}
+
+/** throws a UserError when .swamp.yaml's namespace does not resolve */
+async function boundNamespace(
+  deps: DatastoreSetupDeps,
+  repoDir: string,
+): Promise<BoundNamespace | undefined> {
+  const { namespace: written } = await deps.currentDatastore(repoDir);
+  if (!written) return undefined;
+  const name = await resolveNamespace(
+    deps.resolveConfigExpressions,
+    repoDir,
+    written,
+  );
+  return { name, written };
+}
+
 /**
  * a fresh start: the repo's own .swamp/<namespace> is absent or holds no
  * datastore subdir, so setup has nothing to move; undefined for anything else,
@@ -2321,8 +2456,8 @@ async function freshNamespaceStart(
   deps: DatastoreSetupDeps,
   repoDir: string,
   root: string,
+  namespace: string | undefined,
 ): Promise<{ namespace: string } | { error: SwampError } | undefined> {
-  const { namespace } = await deps.currentDatastore(repoDir);
   if (!namespace || !await isSamePath(root, swampPath(repoDir, namespace))) {
     return undefined;
   }
@@ -2390,7 +2525,13 @@ async function outgoingRecordRoot(
 ): Promise<string> {
   const namespace = input.outgoingNamespace ??
     (await deps.currentDatastore(input.repoDir)).namespace;
-  return namespace ? join(cachePath, namespace) : cachePath;
+  if (!namespace) return cachePath;
+  const root = join(cachePath, namespace);
+  // a namespace set but not yet migrated leaves the records at the cache root
+  return !await anyHoldRecords(deps, [root]) &&
+      await anyHoldRecords(deps, [cachePath])
+    ? cachePath
+    : root;
 }
 
 const LEAVE_RECORDS_HINT =
@@ -2403,6 +2544,37 @@ function recordsLeftBehind(reason: string): DatastoreSetupEvent {
       code: "datastore_records_not_carried",
       message: `${reason}, so its records would be left behind. Nothing was ` +
         `changed. ${LEAVE_RECORDS_HINT}.`,
+    },
+  };
+}
+
+/** root records may be copies a teammate's migrate already moved, so no refusal */
+function recordsOutsideNamespace(namespace: string): DatastoreSetupEvent {
+  return {
+    kind: "warning",
+    data: {
+      code: "records_outside_namespace",
+      message: `This checkout's cache of the current datastore also holds ` +
+        `records outside namespace ${namespace}. Setup moves only the ` +
+        `namespace's, and the others stay in the current datastore. They may ` +
+        `be old copies of records already moved into the namespace; any that ` +
+        `never were are missing from the new datastore.`,
+      namespace,
+    },
+  };
+}
+
+function recordsAtBucketRoot(namespace: string): DatastoreSetupEvent {
+  return {
+    kind: "warning",
+    data: {
+      code: "records_outside_namespace",
+      message: `Namespace ${namespace} of the current datastore holds no ` +
+        `records, so setup moves none. That datastore also holds records ` +
+        `outside the namespace, which stay there. If they are this ` +
+        `repository's, its namespace was set but never migrated: run setup ` +
+        `from a checkout that has them in its local cache.`,
+      namespace,
     },
   };
 }
@@ -2431,25 +2603,51 @@ async function hydrateOutgoingBucket(
   input: OutgoingBucketInput,
   cachePath: string,
   timeoutMs: number,
-): Promise<{ root: string } | { refusal: DatastoreSetupEvent }> {
-  const root = await outgoingRecordRoot(deps, input, cachePath);
+): Promise<
+  | { root: string; warning?: DatastoreSetupEvent }
+  | { refusal: DatastoreSetupEvent }
+> {
+  let root = await outgoingRecordRoot(deps, input, cachePath);
   // format 3 refuses any record, so one is enough to know
   if (input.format === 3 && await anyHoldRecords(deps, [root])) return { root };
   const current = await deps.currentDatastore(input.repoDir);
   const type = current.type ?? "current";
-  try {
-    const pulled = await runBoundedSync(
+  const namespace = input.outgoingNamespace ?? current.namespace;
+  const pull = (scope: string | undefined) =>
+    runBoundedSync(
       type,
       "pull",
       timeoutMs,
       (signal) =>
-        deps.hydrateOutgoingCache(
-          input.repoDir,
-          cachePath,
-          input.outgoingNamespace ?? current.namespace,
-          signal,
-        ),
+        deps.hydrateOutgoingCache(input.repoDir, cachePath, scope, signal),
     );
+  // advisory: a root that cannot be read never stops the move
+  const rootHoldsRecords = () =>
+    runBoundedSync(
+      type,
+      "pull",
+      timeoutMs,
+      (signal) =>
+        deps.outgoingRootHoldsRecords(input.repoDir, cachePath, signal),
+    ).catch(() => false);
+  try {
+    let pulled = await pull(namespace);
+    let warning: DatastoreSetupEvent | undefined;
+    if (namespace && await anyHoldRecords(deps, [cachePath])) {
+      root = await outgoingRecordRoot(deps, input, cachePath);
+      if (root === cachePath) {
+        // a pull scoped to the namespace leaves these records incomplete
+        pulled = await pull(undefined);
+      } else {
+        warning = recordsOutsideNamespace(namespace);
+      }
+    }
+    if (
+      namespace && !await anyHoldRecords(deps, [root]) &&
+      await rootHoldsRecords()
+    ) {
+      warning = recordsAtBucketRoot(namespace);
+    }
     if (pulled > 0 && await inaccessibleSourceError(root)) {
       return {
         refusal: recordsLeftBehind(
@@ -2459,7 +2657,7 @@ async function hydrateOutgoingBucket(
     }
     // an empty namespace has no directory, and a missing root reads as .swamp/
     await deps.ensureDir(root);
-    return { root };
+    return { root, ...(warning ? { warning } : {}) };
   } catch (error) {
     return {
       refusal: recordsLeftBehind(
@@ -2489,13 +2687,23 @@ async function resolveMigrationSource(
   ctx: LibSwampContext,
   deps: DatastoreSetupDeps,
   input: DatastoreSetupFilesystemInput,
+  bound: BoundNamespace | undefined,
 ): Promise<
-  | { sourceDir: string; fromOutgoingCache: boolean; freshNamespace?: string }
+  | {
+    sourceDir: string;
+    fromOutgoingCache: boolean;
+    freshNamespace?: string;
+  }
   | { error: SwampError; currentPath: string }
 > {
   if (input.outgoingDatastorePath) {
     const path = input.outgoingDatastorePath;
-    const fresh = await freshNamespaceStart(deps, input.repoDir, path);
+    const fresh = await freshNamespaceStart(
+      deps,
+      input.repoDir,
+      path,
+      bound?.name,
+    );
     if (fresh && "error" in fresh) {
       return { error: fresh.error, currentPath: path };
     }
@@ -2973,6 +3181,16 @@ export function createDatastoreSetupDeps(
       const service = (await openOutgoing(repoDir)).syncService(cachePath);
       await ensureDir(cachePath);
       return await pullWholeDatastore(service, namespace, signal);
+    },
+    outgoingRootHoldsRecords: async (repoDir, cachePath, signal) => {
+      const service = (await openOutgoing(repoDir)).syncService(cachePath);
+      const root = await service.readRemoteIndex?.({ signal });
+      if (root === undefined) return false;
+      const subdirs = checkoutRecordSubdirs();
+      for await (const { relPath } of root.entries) {
+        if (subdirs.includes(relPath.split("/")[0])) return true;
+      }
+      return false;
     },
     stageCache,
     createV3Datastore: (path) =>
