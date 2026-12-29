@@ -60,6 +60,7 @@ import {
   type SignalStartItem,
 } from "../domain/workflows/signal_start_claim.ts";
 import type { SignalStartPayload } from "../domain/workflows/signal_start_payload.ts";
+import { assertRunCommitted } from "../domain/workflows/accepted_run.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
@@ -163,6 +164,7 @@ export function signalTriggerStartDeps(
       }
       // a record only this process has is lost with it; a failure keeps the
       // payload for the next sweep
+      await assertRunCommitted(ctx.repoContext.workflowRunRepo, start);
       await ctx.confirmReplicated?.();
       return true;
     },
@@ -720,7 +722,10 @@ class SignalStartPass {
     holds: "ended" | "absent" | WorkflowRun,
   ): Promise<boolean> {
     // the release counts at once, and a run whose end is lost goes on
-    if (holds !== "absent") await this.#confirmSaved();
+    if (holds !== "absent") {
+      await assertRunCommitted(this.ctx.repoContext.workflowRunRepo, start);
+      await this.#confirmSaved();
+    }
     const released = holds === "absent"
       ? await releaseUnrecordedSignalStart(this.store, start, this.now, {
         notStarted: false,
@@ -838,6 +843,7 @@ async function payloadIsSpent(
     return kept.kind === "found" && !kept.record.lost;
   }
   if (await recordOf(ctx, start) === null) return false;
+  await assertRunCommitted(ctx.repoContext.workflowRunRepo, start);
   await confirmSaved();
   return true;
 }
@@ -944,10 +950,12 @@ async function releaseAfterLaunch(
   if (
     run !== null && (!isEndedRunStatus(run.status) || cancelledByShutdown(run))
   ) return;
-  // both count at once; unconfirmed, the sweep does them later
+  // both count at once; uncommitted or unconfirmed, the sweep does them later
   if (
     run !== null &&
-    await confirmRunReplicated(ctx, "workflow_execution_failed") !== undefined
+    (!await signalRunRecorded(ctx, start) ||
+      await confirmRunReplicated(ctx, "workflow_execution_failed") !==
+        undefined)
   ) return;
   if (!launch.started) await dropPayloadOf(ctx, start);
   await releaseSignalStart(deps, start, { unrecorded: run === null });

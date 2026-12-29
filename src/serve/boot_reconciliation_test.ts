@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { configure, type LogRecord, reset } from "@logtape/logtape";
-import { PendingRunEntries } from "./pending_run_entries.ts";
+import { entryRunRecorded, PendingRunEntries } from "./pending_run_entries.ts";
 import {
   assert,
   assertEquals,
@@ -4024,4 +4024,24 @@ Deno.test("replayPendingRuns: a record committed after an earlier entry's confir
   };
   assertEquals(await replayPendingRuns(h.deps), 0);
   assertEquals(coveredWhenForgotten, { a: true, b: true });
+});
+
+Deno.test("replayPendingRuns: an entry whose run has a record no commit holds is kept and not started, then dropped once it is committed", async () => {
+  let committed = false;
+  const h = judged(
+    [queued("a")],
+    () => Promise.resolve(false),
+    {
+      isRecorded: entryRunRecorded(
+        () => Promise.resolve({ workflowId: crypto.randomUUID() }),
+        { isRunCommitted: () => Promise.resolve(committed) },
+      ),
+    },
+  );
+  assertEquals(await replayPendingRuns(h.deps), 0);
+  assertEquals(h.forgotten, []);
+  committed = true;
+  assertEquals(await replayPendingRuns(h.deps), 0);
+  assertEquals(h.forgotten, ["a"]);
+  assertEquals(h.webhookReplays, []);
 });

@@ -25,9 +25,10 @@ import {
   type WorkflowSignalDeps,
   type WorkflowSignalEvent,
 } from "../libswamp/workflows/signal.ts";
-import type {
-  SignalRunStart,
-  SignalRunStarter,
+import {
+  releaseUnrecordedStart,
+  type SignalRunStart,
+  type SignalRunStarter,
 } from "../libswamp/workflows/signal_trigger_start.ts";
 import { Workflow } from "../domain/workflows/workflow.ts";
 import { Job } from "../domain/workflows/job.ts";
@@ -49,6 +50,7 @@ import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.
 import type { ConnectionContext } from "./handlers/shared.ts";
 import { SERVE_INSTANCE_CAPABILITIES } from "./instance_heartbeat.ts";
 import {
+  createSignalRunStarter,
   newSignalStartSweepState,
   SIGNAL_START_ABSENT_GRACE_MS,
   SIGNAL_START_REMOVAL_CAPABILITY,
@@ -966,4 +968,76 @@ Deno.test("sweepSignalStarts: an absent run another serve released as lost meanw
   await sweepWith(f, past, { ownerAlive: () => Promise.resolve(true) });
   const kept = await f.waits.findSignalStartPayload(start);
   assert(kept.kind === "found" && kept.record.lost);
+});
+
+/** the run repository answers that the record is, or is not, committed */
+function commits(f: Fixture, committed: () => boolean): void {
+  Object.assign(f.ctx.repoContext.workflowRunRepo, {
+    isRunCommitted: () => Promise.resolve(committed()),
+  });
+}
+
+Deno.test("sweepSignalStarts: a record whose commit failed frees no item and removes no payload until it is committed", async () => {
+  for (const status of ["succeeded", "running"]) {
+    const f = sharedFixture();
+    let committed = false;
+    commits(f, () => committed);
+    assertEquals((await signal(f, "one", { owner: HERE })).kind, "started");
+    const { start } = f.started[0];
+    f.runStatus.set(start.runId, status);
+    const kept = async () =>
+      (await f.waits.findSignalStartPayload(start)).kind === "found";
+    await sweepWith(f, SOON, thereGone);
+    assertEquals(await kept(), true);
+    assertEquals((await currentSignalStart(f.waits, item(f))).kind, "held");
+    committed = true;
+    await sweepWith(f, SOON, thereGone);
+    assertEquals(await kept(), false);
+    assertEquals(
+      (await currentSignalStart(f.waits, item(f))).kind,
+      status === "succeeded" ? "free" : "held",
+    );
+    assertEquals(f.started.length, 1);
+  }
+});
+
+Deno.test("sweepSignalStarts: a lost run's payload outlives a record whose commit failed, and starts the run once that file is gone", async () => {
+  const f = sharedFixture();
+  commits(f, () => false);
+  assertEquals((await signal(f, "one", { owner: THERE })).kind, "started");
+  const { start } = f.started[0];
+  await releaseUnrecordedStart(f.waits, start, SOON, { restart: true });
+  f.runStatus.set(start.runId, "failed");
+  await sweepWith(f, SOON, thereGone);
+  assertEquals((await f.waits.findSignalStartPayload(start)).kind, "found");
+  assertEquals(f.started.length, 1);
+  f.runStatus.clear();
+  await sweepWith(f, SOON, thereGone);
+  assertEquals(f.started.map((s) => s.start.runId), [start.runId, start.runId]);
+});
+
+Deno.test("createSignalRunStarter: a run that ends with its record uncommitted keeps its item and payload", async () => {
+  for (const committed of [false, true]) {
+    const f = sharedFixture();
+    commits(f, () => committed);
+    Object.assign(f.ctx, { repoDir: "/none", authConfig: { mode: "none" } });
+    const ended = Promise.withResolvers<void>();
+    f.startRun = createSignalRunStarter(
+      f.ctx,
+      { principal: undefined, sourceIp: "test" },
+      (_dir, _repo, _config, input) => {
+        f.runStatus.set(input.runId!, "failed");
+        ended.resolve();
+        return Promise.resolve();
+      },
+    );
+    assertEquals((await signal(f, "one", { owner: HERE })).kind, "started");
+    await ended.promise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(
+      (await currentSignalStart(f.waits, item(f))).kind,
+      committed ? "free" : "held",
+    );
+    assertEquals(f.waits.signalStartPayloads.size, committed ? 0 : 1);
+  }
 });

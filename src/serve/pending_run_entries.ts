@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
+import { assertRunCommitted } from "../domain/workflows/accepted_run.ts";
 import { withDeadline } from "../infrastructure/persistence/datastore_format_marker_reader.ts";
 import type {
   PendingRunEntry,
@@ -58,6 +59,21 @@ export function confirmingOncePerPass(
       failed = { error };
       throw error;
     }
+  };
+}
+
+/** rejects for a record no commit holds, so its entry is kept and judged again */
+export function entryRunRecorded(
+  findRecord: (
+    row: { id: string; workflowName: string },
+  ) => Promise<{ readonly workflowId: string } | null>,
+  runs: Parameters<typeof assertRunCommitted>[0],
+): (entry: PendingRunEntry) => Promise<boolean> {
+  return async ({ id, workflowIdOrName }) => {
+    const found = await findRecord({ id, workflowName: workflowIdOrName });
+    if (found === null) return false;
+    await assertRunCommitted(runs, { workflowId: found.workflowId, runId: id });
+    return true;
   };
 }
 

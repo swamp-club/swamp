@@ -17,8 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { PendingRunEntries } from "../../serve/pending_run_entries.ts";
-import type { PendingRunEntry } from "../../infrastructure/persistence/run_tracker_store.ts";
+import {
+  entryRunRecorded,
+  PendingRunEntries,
+} from "../../serve/pending_run_entries.ts";
 import { runCallerAccess } from "../../serve/agent/caller_access.ts";
 import { RunningAgents } from "../../domain/agents/running_agents.ts";
 import { FIRE_CLAIM_TTL_MS } from "../../serve/fire_claim_ttl.ts";
@@ -10116,11 +10118,10 @@ export const serveCommand = new Command()
       pendingRuns,
       ...(keepsUntilSaved
         ? {
-          isRecorded: async (entry: PendingRunEntry) =>
-            await findRunRecord({
-              id: entry.id,
-              workflowName: entry.workflowIdOrName,
-            }) !== null,
+          isRecorded: entryRunRecorded(
+            findRunRecord,
+            repoContext.workflowRunRepo,
+          ),
         }
         : {}),
       ...(confirmReplicated !== undefined

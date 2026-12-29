@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { UserError } from "../errors.ts";
+import type { WorkflowRunRepository } from "./repositories.ts";
+import { createWorkflowId, createWorkflowRunId } from "./workflow_id.ts";
 
 /**
  * what became of a run a webhook, a scheduled fire or a signal started.
@@ -26,6 +28,23 @@ import { UserError } from "../errors.ts";
  * a step may have done its work, so starting it again could repeat that
  */
 export type AcceptedRunOutcome = "saved" | "over" | "over-after-work";
+
+/**
+ * asked before what started a run is removed because the run has a record: a
+ * record whose commit failed is a file only, which a restart removes
+ */
+export async function assertRunCommitted(
+  runs: Pick<WorkflowRunRepository, "isRunCommitted">,
+  run: { readonly workflowId: string; readonly runId: string },
+): Promise<void> {
+  const committed = await runs.isRunCommitted?.(
+    createWorkflowId(run.workflowId),
+    createWorkflowRunId(run.runId),
+  );
+  if (committed === false) {
+    throw new Error(`the record of run ${run.runId} is not committed yet`);
+  }
+}
 
 export const ASSIGNED_RUN_ID_CODE = "workflow_run_id_unavailable";
 

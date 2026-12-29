@@ -50,7 +50,7 @@ import {
 } from "../libswamp/workflows/signal.ts";
 import { replayPendingRuns } from "./boot_reconciliation.ts";
 import type { ConnectionContext } from "./handlers/shared.ts";
-import { PendingRunEntries } from "./pending_run_entries.ts";
+import { entryRunRecorded, PendingRunEntries } from "./pending_run_entries.ts";
 import { createSignalRunStarter, sweepSignalStarts } from "./signal_start.ts";
 import { RUN_ID_HEADER, WebhookService } from "./webhook.ts";
 
@@ -134,7 +134,12 @@ const settle = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
 };
 
-type GateWay = "go" | "drop";
+/**
+ * drop: stopped before it was recorded, as by an outage; uncommitted and
+ * failed: the record's file is written, saying running or failed, and its
+ * commit fails
+ */
+type GateWay = "go" | "drop" | "uncommitted" | "failed";
 interface RunGate {
   readonly runId: string;
   readonly go: (how: GateWay) => void;
@@ -152,6 +157,8 @@ abstract class Serve {
   readonly owner: PendingRunOwner;
   readonly gates: RunGate[] = [];
   readonly #committed: Set<string>;
+  /** records in this checkout alone, which a restart's recovery removes */
+  readonly #files = new Map<string, "running" | "failed">();
   readonly #runtime: ProcessRuntime;
   #stalled: PromiseWithResolvers<void> | undefined;
   /** another serve leads, so nothing more is published here */
@@ -216,12 +223,20 @@ abstract class Serve {
       : Promise.resolve(work());
   }
 
-  protected isRecorded(id: string): Promise<boolean> {
-    if (this.dead) return never();
-    return this.world.readsFail
-      ? Promise.reject(new Error("record unreadable"))
-      : Promise.resolve(this.#committed.has(id));
-  }
+  /** the run repository as serve uses it: a record can be a file only */
+  protected readonly runs = {
+    findById: async (_workflowId: string, id: string) => {
+      if (this.dead) return await never();
+      if (this.world.readsFail) throw new Error("record unreadable");
+      if (this.#committed.has(id)) {
+        return { status: this.world.begun.has(id) ? "succeeded" : "running" };
+      }
+      const status = this.#files.get(id);
+      return status === undefined ? null : { status };
+    },
+    isRunCommitted: (_workflowId: string, id: string) =>
+      this.dead ? never() : Promise.resolve(this.#committed.has(id)),
+  };
 
   /** covers what is committed when it is asked, and nothing later */
   protected confirmSaved(): Promise<void> {
@@ -240,13 +255,18 @@ abstract class Serve {
   protected async execute(run: Execution): Promise<void> {
     const { runId } = run;
     if (this.dead) return await never();
-    if (await this.isRecorded(runId)) {
+    if (await this.runs.findById("", runId) !== null) {
       throw new AssignedRunIdError(runId, "it is already recorded");
     }
     const gate = () =>
       new Promise<GateWay>((go) => this.gates.push({ runId, go }));
-    // drop: stopped before it was saved, as by an outage
-    if (await gate() === "drop") return;
+    const how = await gate();
+    if (how === "drop") return;
+    if (how !== "go") {
+      this.#files.set(runId, how === "failed" ? "failed" : "running");
+      if (how === "uncommitted") run.onStarted?.();
+      return;
+    }
     this.#committed.add(runId);
     run.onStarted?.();
     if (await gate() === "drop") return;
@@ -320,7 +340,11 @@ abstract class QueueServe extends Serve {
       ownerAlive: this.ownerAlive,
       replayedRuns: this.#replayed,
       pendingRuns: this.entries,
-      isRecorded: ({ id }) => this.isRecorded(id),
+      isRecorded: entryRunRecorded(
+        async ({ id }) =>
+          await this.runs.findById("", id) && { workflowId: SIGNALLED.id },
+        this.runs,
+      ),
       confirmSaved: () => this.confirmSaved(),
       sweep: !boot,
     });
@@ -475,12 +499,7 @@ class SignalServe extends Serve {
           localRunAbsenceIsAuthoritative: true,
         },
         workflowRepo: { findById: () => Promise.resolve(SIGNALLED) },
-        workflowRunRepo: {
-          findById: async (_workflowId: string, id: string) =>
-            await this.isRecorded(id)
-              ? { status: world.begun.has(id) ? "succeeded" : "running" }
-              : null,
-        },
+        workflowRunRepo: this.runs,
       },
     } as unknown as ConnectionContext;
   }
@@ -569,7 +588,13 @@ const arbOp = fc.oneof(
     arbitrary: fc.record({
       kind: fc.constant("advance" as const),
       pick: fc.nat(7),
-      drop: fc.integer({ min: 0, max: 3 }).map((n) => n === 0),
+      how: fc.oneof(
+        { weight: 5, arbitrary: fc.constant<GateWay>("go") },
+        {
+          weight: 3,
+          arbitrary: fc.constantFrom<GateWay>("drop", "uncommitted", "failed"),
+        },
+      ),
     }),
   },
   {
@@ -602,7 +627,7 @@ function acceptedOnce<S extends Serve>(
 ): void {
   Deno.test({
     name:
-      `accepted ${what}: in any order of arrivals, publishes, outages, sweeps and takeovers, each accepted one's run begins exactly once, and nothing is deleted before its run is saved`,
+      `accepted ${what}: in any order of arrivals, publishes, failed commits, outages, sweeps and takeovers, each accepted one's run begins exactly once, and nothing is deleted before its run is saved`,
     // a killed serve's promises and deadline timers are abandoned, as a kill does
     sanitizeOps: false,
     sanitizeResources: false,
@@ -644,7 +669,7 @@ function acceptedOnce<S extends Serve>(
               if (open.length > 0) {
                 const { gates } = open[op.pick % open.length];
                 gates.splice(op.pick % gates.length, 1)[0]
-                  .go(op.drop ? "drop" : "go");
+                  .go(op.how);
               }
             }
             await reach(ticks);

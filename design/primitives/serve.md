@@ -2614,7 +2614,9 @@ stopped keeps its entry.
   the entry's id. Starting it repeats nothing, since a run a takeover does not
   find never started a step (see "A workflow run serve executes publishes as it
   goes" in `design/enablers/datastore-litestream.md`). Unreadable: the entry is
-  kept, a warning names it and the error, and the next pass tries again. A run
+  kept, a warning names it and the error, and the next pass tries again. So is
+  one whose run has a record that no commit holds (`assertRunCommitted`): a
+  restart removes that file, and the run then starts. A run
   whose commits failed while its steps went on is missing too, so if serve then
   dies its steps are done again rather than lost.
 - **One set of held ids per process** (`PendingRunEntries`), shared by the

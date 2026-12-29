@@ -416,7 +416,8 @@ about line 270); serve's `startRun` where it builds its signal deps
   by its process on the same host, and by its heartbeat elsewhere.
 - **When a kept payload is removed.** The store has no conditional delete, and a
   serve that lost the lead can stall just before a delete and make it long after.
-  So a payload is removed only on a fact that stays true: its run is saved or was
+  So a payload is removed only on a fact that stays true: its run is saved (its
+  record is committed, not only a file, and a published head covers it) or was
   cancelled, its signal was accepted again and that start is over, or its start
   has an end after which the run never starts again. A live start is no such fact,
   since its run can still be lost. A run is given up on under a claim of its own,
