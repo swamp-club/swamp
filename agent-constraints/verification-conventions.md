@@ -40,6 +40,14 @@ and it loses Deno's final error details, though the per-test lines stay in the
 run log. If a test runs far past its neighbours before the cap, capture a stack
 with `gdb -batch -p <pid> -ex 'thread apply all bt 25'` before killing it.
 
+## Step Scripts
+
+`command/shell` runs every step script with `sh -c`, and `sh` is dash on Debian
+and Ubuntu. Write the scripts in `verification/` as plain POSIX `sh`: no
+`set -o pipefail`, arrays or `[[ ]]`. To check a command's exit status, write its
+output to a file and print the file afterwards instead of piping the command.
+On macOS `sh` is bash, so try a changed script under `/bin/dash` as well.
+
 ## Agent Reviews (Host Workflow)
 
 Reviews run as a swamp workflow on the host (not in a container) so the reviewer
