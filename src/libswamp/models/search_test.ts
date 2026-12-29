@@ -18,8 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { z } from "zod";
+import type { LifecycleDefinition } from "../../domain/models/lifecycle.ts";
+import { modelRegistry } from "../../domain/models/model.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
+import { lookUpLifecycleStates } from "./lifecycle_states.ts";
 import {
   filterModelSearchItems,
   modelSearch,
@@ -474,7 +480,7 @@ Deno.test("modelSearch: with state, only behaviors the lookup returns are kept, 
             every: allDefinitions?.map((d) => d.id).length,
           });
           return Promise.resolve({
-            states: new Map([["def-2", {
+            states: new Map([[definitions[1], {
               state: "draft",
               noRecord: true as const,
             }]]),
@@ -569,4 +575,123 @@ Deno.test("modelSearch: without state, the data carries no state and no lifecycl
     done.data.warnings?.some((w) => w.code === "undeclared_lifecycle_state"),
     false,
   );
+});
+
+/** a search by state through the real lookup, over behaviors with no record */
+async function searchSharedId(
+  behaviors: Array<{ name: string; type: ModelType }>,
+  bearing: ModelType[],
+  state: string[],
+): Promise<Array<[string, string | null | undefined]>> {
+  const events = await collect<ModelSearchEvent>(
+    modelSearch(
+      createLibSwampContext(),
+      makeDeps({
+        findAllGlobal: () =>
+          Promise.resolve(behaviors.map(({ name, type }) => ({
+            definition: { id: "shared-id", name },
+            type: { normalized: type.normalized },
+          }))),
+        lifecycleStates: (definitions, input) =>
+          lookUpLifecycleStates(
+            {
+              bearingTypes: () => ({
+                bearing: new Set(bearing.map((t) => t.normalized)),
+                unverified: new Set(),
+              }),
+              typeDefinition: (type) =>
+                Promise.resolve(modelRegistry.get(type)),
+              queryLatest: () => Promise.resolve([]),
+              adoptState: () => Promise.reject(new Error("not asked")),
+            },
+            definitions,
+            input,
+          ),
+      }),
+      { state },
+    ),
+  );
+  const done = events.find((e) => e.kind === "completed");
+  if (done?.kind !== "completed") throw new Error("no completed event");
+  return done.data.results.map((r) => [r.name, r.lifecycle?.state]);
+}
+
+function registerForSharedId(label: string, lifecycle?: LifecycleDefinition) {
+  const type = ModelType.create(
+    `@test/shared-${label}-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  withMockedEnv({}, () =>
+    modelRegistry.register({
+      type,
+      version: "2026.12.29.1",
+      methods: {
+        submit: {
+          description: "Submit",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
+      },
+      ...(lifecycle ? { lifecycle } : {}),
+    }));
+  return type;
+}
+
+function twoStates(initial: string, final: string): LifecycleDefinition {
+  return {
+    states: [initial, final],
+    initial,
+    final: [final],
+    transitions: { submit: { from: [initial], to: final } },
+  };
+}
+
+Deno.test("modelSearch: with state, a behavior without a lifecycle is not listed with the state of one of another type sharing its id", async () => {
+  const withLifecycle = registerForSharedId("life", twoStates("draft", "done"));
+  const plain = registerForSharedId("plain");
+  try {
+    assertEquals(
+      await searchSharedId(
+        [{ name: "original", type: withLifecycle }, {
+          name: "copy",
+          type: plain,
+        }],
+        [withLifecycle],
+        ["draft"],
+      ),
+      [["original", "draft"]],
+    );
+  } finally {
+    modelRegistry.invalidateType(withLifecycle);
+    modelRegistry.invalidateType(plain);
+  }
+});
+
+Deno.test("modelSearch: with state, copies of one type sharing an id each show the state of the lifecycle that selects them", async () => {
+  const type = registerForSharedId("attached");
+  for (
+    const [prefix, lifecycle] of [
+      ["a", twoStates("draft", "done")],
+      ["b", twoStates("open", "closed")],
+    ] as const
+  ) {
+    modelRegistry.recordLifecycleAttachment(type, {
+      sourcePath: `/ext/${prefix}.ts`,
+      owner: `@test/${prefix}`,
+      lifecycle,
+      select: { name: `${prefix}-*` },
+    });
+  }
+  try {
+    assertEquals(
+      await searchSharedId(
+        [{ name: "a-1", type }, { name: "b-1", type }],
+        [type],
+        ["draft", "open"],
+      ),
+      [["a-1", "draft"], ["b-1", "open"]],
+    );
+  } finally {
+    modelRegistry.removeLifecycleAttachments(type);
+    modelRegistry.invalidateType(type);
+  }
 });

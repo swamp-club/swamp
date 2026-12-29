@@ -134,6 +134,11 @@ function serveCtx(
 
 interface World {
   opened: Opened;
+  /** a type of its own, whose adopt also reports through adopted */
+  other: ModelType;
+  /** copies a behavior's file as a person would, so the copy keeps its id */
+  copy(name: string, to: { type: ModelType; name: string }): Promise<void>;
+  open: ModelType;
   adopted: string[];
   search(
     grants: Grant[] | "none",
@@ -168,8 +173,18 @@ async function withWorldIn(fn: (w: World) => Promise<void>): Promise<void> {
   const hidden = ModelType.create(
     `@test/hidden-${crypto.randomUUID().slice(0, 8)}`,
   );
+  const other = ModelType.create(
+    `@test/other-${crypto.randomUUID().slice(0, 8)}`,
+  );
   const adopted: string[] = [];
   try {
+    behaviorType(
+      other,
+      lifecycle(["draft", "review", "done"], (context) => {
+        adopted.push(context.behavior.name);
+        return "review";
+      }),
+    );
     behaviorType(
       open,
       lifecycle(["draft", "review", "done"], (context) => {
@@ -208,6 +223,20 @@ async function withWorldIn(fn: (w: World) => Promise<void>): Promise<void> {
     await fn({
       opened,
       adopted,
+      open,
+      other,
+      copy: async (name, to) => {
+        const fileOf = (type: ModelType, behavior: string) =>
+          join(repoDir, "models", type.toDirectoryPath(), `${behavior}.yaml`);
+        const text = await Deno.readTextFile(fileOf(open, name));
+        const copied = text
+          .replace(`name: ${name}`, `name: ${to.name}`)
+          .replaceAll(open.normalized, to.type.normalized);
+        await Deno.mkdir(join(repoDir, "models", to.type.toDirectoryPath()), {
+          recursive: true,
+        });
+        await Deno.writeTextFile(fileOf(to.type, to.name), copied);
+      },
       search: async (grants, payload, restricted = false) => {
         const sent: string[] = [];
         const socket = {
@@ -229,6 +258,7 @@ async function withWorldIn(fn: (w: World) => Promise<void>): Promise<void> {
   } finally {
     modelRegistry.invalidateType(open);
     modelRegistry.invalidateType(hidden);
+    modelRegistry.invalidateType(other);
     opened.repoContext.catalogStore.close();
     await Deno.remove(repoDir, { recursive: true }).catch((error) => {
       if (Deno.build.os !== "windows") throw error;
@@ -331,6 +361,44 @@ Deno.test("serve state search: --adopt on a restricted type needs admin, as runn
     assertEquals(w.adopted, []);
   });
 });
+
+for (const sameType of [false, true]) {
+  Deno.test(
+    `serve state search: the right to run a behavior never lets adopt run for a copy that kept its id, ${
+      sameType ? "of the same type" : "of another type"
+    }`,
+    async () => {
+      await withWorld(async (w) => {
+        const type = sameType ? w.open : w.other;
+        await w.copy("open-adopt", { type, name: "copied" });
+        const reply = await w.search(
+          [
+            ...READ_OPEN,
+            grant(["read"], "copied"),
+            grant(["run"], "open-*"),
+          ],
+          { state: ["draft", "review"], adopt: true },
+        );
+        const data = reply.payload.data as {
+          results: Array<
+            { id: string; name: string; lifecycle?: Record<string, unknown> }
+          >;
+        };
+        const original = data.results.find((r) => r.name === "open-adopt");
+        const copied = data.results.find((r) => r.name === "copied");
+        assertEquals(copied?.id, original?.id);
+        assertEquals(copied?.lifecycle, {
+          state: "draft",
+          noRecord: true,
+          reason: "adopt_not_permitted",
+        });
+        assertEquals(original?.lifecycle, { state: "review", noRecord: true });
+        assertEquals(w.adopted.includes("copied"), false);
+        assertEquals(w.adopted.includes("open-adopt"), true);
+      });
+    },
+  );
+}
 
 async function searchThroughServe(
   data: Record<string, unknown>,
