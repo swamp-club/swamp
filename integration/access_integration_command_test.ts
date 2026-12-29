@@ -31,6 +31,7 @@ import {
   pullLatestForIntegrationChange,
   runIntegrationChange,
 } from "../src/cli/commands/access_integration.ts";
+import { setReattachBudgetForTesting } from "../src/cli/remote_run.ts";
 
 import "../src/domain/models/models.ts";
 
@@ -230,13 +231,18 @@ Deno.test("access integration register: a stream that ends with no record warns 
 });
 
 Deno.test("access integration register: a connection lost after the run was accepted warns that it may have registered", async () => {
+  const requested: string[] = [];
   const server = Deno.serve(
     { port: 0, hostname: "127.0.0.1", onListen: () => {} },
     (req) => {
       const { socket, response } = Deno.upgradeWebSocket(req);
       socket.onmessage = (message) => {
         if (answeredList(socket, message.data as string)) return;
-        const { id } = JSON.parse(message.data as string) as { id: string };
+        const { id, type } = JSON.parse(message.data as string) as {
+          id: string;
+          type: string;
+        };
+        requested.push(type);
         socket.send(JSON.stringify({
           type: "event",
           id,
@@ -247,6 +253,8 @@ Deno.test("access integration register: a connection lost after the run was acce
       return response;
     },
   );
+  // any budget above 0 still reattaches once
+  setReattachBudgetForTesting(300);
   try {
     const error = await assertRejects(() =>
       run([
@@ -262,7 +270,10 @@ Deno.test("access integration register: a connection lost after the run was acce
       ])
     ) as Error;
     assertStringIncludes(error.message, "may still have registered");
+    assertEquals(requested[0], "model.method.run");
+    assert(requested.includes("run.attach"), requested.join(", "));
   } finally {
+    setReattachBudgetForTesting(undefined);
     await server.shutdown();
   }
 });

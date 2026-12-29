@@ -1,7 +1,6 @@
 {
   "secondsByFile": {
     "integration/access_delegation_command_test.ts": 1,
-    "integration/access_integration_command_test.ts": 120.1,
     "integration/access_poll_phase_telemetry_test.ts": 2.8,
     "integration/auth_trusted_keys_rules_test.ts": 2.1,
     "integration/auto_resolver_held_output_test.ts": 1.1,
@@ -311,7 +310,7 @@
     "integration/serve_v3_feed_catalog_test.ts": 1.3,
     "integration/serve_v3_follower_replay_hold_test.ts": 90,
     "integration/serve_v3_history_compact_test.ts": 1,
-    "integration/serve_v3_offline_flush_test.ts": 212.4,
+    "integration/serve_v3_offline_flush_test.ts": 36,
     "integration/serve_v3_outcome_after_commit_test.ts": 1.9,
     "integration/serve_v3_quarantine_flush_test.ts": 2,
     "integration/serve_v3_recovery_refused_read_test.ts": 37.7,
@@ -322,7 +321,9 @@
     "integration/serve_v3_stalled_serve_test.ts": 29,
     "integration/serve_v3_step_start_refusal_test.ts": 1.8,
     "integration/serve_v3_team_bucket_policy_test.ts": 27,
-    "integration/serve_v3_team_fenced_leader_test.ts": 198,
+    "integration/serve_v3_team_fenced_leader_after_loss_test.ts": 72,
+    "integration/serve_v3_team_fenced_leader_member_test.ts": 37,
+    "integration/serve_v3_team_fenced_leader_test.ts": 89,
     "integration/serve_v3_team_forwarded_commit_during_compaction_test.ts": 2,
     "integration/serve_v3_team_forwarding_test.ts": 1.4,
     "integration/serve_v3_team_leader_cannot_commit_test.ts": 37,

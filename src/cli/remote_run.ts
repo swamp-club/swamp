@@ -108,11 +108,18 @@ const remoteRunState = processRuntimeSlot<{
    */
   implicitServeRouting: boolean;
   remoteIndicatorSilent: boolean;
+  reattachBudgetMsForTesting: number | undefined;
 }>(() => ({
   cachedMarkerServerAddress: undefined,
   implicitServeRouting: true,
   remoteIndicatorSilent: false,
+  reattachBudgetMsForTesting: undefined,
 }));
+
+/** undefined restores the default */
+export function setReattachBudgetForTesting(ms: number | undefined): void {
+  remoteRunState().reattachBudgetMsForTesting = ms;
+}
 
 export function setMarkerServerAddress(value: string | undefined): void {
   remoteRunState().cachedMarkerServerAddress = value;
@@ -2925,7 +2932,8 @@ async function* streamServerRun(
   startWindow.begin();
   const notifyRestart = restartNotifier(options);
   const reattachWindow = new RetryWindow(
-    options.reattachBudgetMs ?? REATTACH_BUDGET_MS,
+    options.reattachBudgetMs ?? remoteRunState().reattachBudgetMsForTesting ??
+      REATTACH_BUDGET_MS,
     options,
   );
   let currentRequest: OutboundRequest | {

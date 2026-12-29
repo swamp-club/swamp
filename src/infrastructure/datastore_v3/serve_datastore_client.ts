@@ -166,8 +166,10 @@ const serveClientState = processRuntimeSlot<{
 
 const refusalBudgetState = processRuntimeSlot<{
   readRefusalBudgetForTesting: number | undefined;
+  lockRefusalBudgetForTesting: number | undefined;
 }>(() => ({
   readRefusalBudgetForTesting: undefined,
+  lockRefusalBudgetForTesting: undefined,
 }));
 
 /** undefined restores the default */
@@ -175,6 +177,13 @@ export function setServeReadRefusalBudgetForTesting(
   ms: number | undefined,
 ): void {
   refusalBudgetState().readRefusalBudgetForTesting = ms;
+}
+
+/** undefined restores the default */
+export function setServeLockRefusalBudgetForTesting(
+  ms: number | undefined,
+): void {
+  refusalBudgetState().lockRefusalBudgetForTesting = ms;
 }
 
 const FIRST_REFUSAL_RETRY_MS = 250;
@@ -784,6 +793,7 @@ export class ServeDatastoreClient {
       refusalBudgetState().readRefusalBudgetForTesting ??
       SERVE_READ_REFUSAL_BUDGET_MS;
     this.#lockRefusalBudgetMs = options.lockRefusalBudgetMs ??
+      refusalBudgetState().lockRefusalBudgetForTesting ??
       SERVE_TAKEOVER_RIDE_OUT_MS;
     this.#promptResponseBaseMs = options.promptResponseBaseMs ??
       SERVE_PROMPT_RESPONSE_BASE_MS;
