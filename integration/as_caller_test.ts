@@ -1106,6 +1106,19 @@ Deno.test("asCaller: a run with no recorded starter is refused whoever resumes i
   assertStringIncludes(said.join(), "who started this run");
 });
 
+Deno.test("asCaller: a run resumed by someone who cannot be identified is refused, and says so", async () => {
+  const { said, toolRan } = await resumedByOther(
+    [may("read", "data", "*"), may(...TOOL)],
+    undefined,
+    { resumer: { source: "missing", label: "the agent helper" } },
+  );
+  assertEquals([said.length, toolRan], [1, 0]);
+  assertStringIncludes(
+    said[0],
+    "whoever resumed this run cannot be identified",
+  );
+});
+
 for (const whose of ["caller", "other"]) {
   for (const when of ["before", "while"]) {
     Deno.test(`asCaller: ${whose}'s token revoked ${when} a run that other resumed does its work ends its rights`, async () => {

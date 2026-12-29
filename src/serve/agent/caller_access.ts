@@ -103,10 +103,12 @@ export function runCallerAccess(ctx: ConnectionContext): RunCallerAccess {
     callerAccessPort(ctx, async () => {
       const caller = await callerNow(
         starter,
+        "nothing recorded says who started this run",
         "the token this run was started with is no longer valid. Start the run again",
       );
       const second = resumer && await callerNow(
         resumer,
+        "whoever resumed this run cannot be identified",
         "the token this run was resumed with is no longer valid. Resume the run again",
       );
       return {
@@ -119,11 +121,10 @@ export function runCallerAccess(ctx: ConnectionContext): RunCallerAccess {
 
 async function callerNow(
   { inputs, standing }: RunPerson,
+  unidentified: string,
   ended: string,
 ): Promise<Pick<Starter, "caller" | "principal">> {
-  if (inputs.source === "missing") {
-    throw unavailable("nothing recorded says who started this run");
-  }
+  if (inputs.source === "missing") throw unavailable(unidentified);
   const now = await standing();
   if (now === null) throw unavailable(ended);
   const { principal, tokenBinding, client, origin } = inputs;
