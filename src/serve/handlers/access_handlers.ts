@@ -161,10 +161,12 @@ import {
 import {
   createServerTokenRevokeDeps,
   serverTokenRevoke,
+  type ServerTokenRevokeData,
 } from "../../libswamp/access/token_revoke.ts";
 import {
   createServerTokenRotateDeps,
   serverTokenRotate,
+  type ServerTokenRotateData,
 } from "../../libswamp/access/token_rotate.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
 import {
@@ -281,11 +283,9 @@ export async function handleAccessGrantList(
 
     if (unresolvedSubs.size > 0) {
       const libCtx = handlerLibSwampContext(ctx);
-      const deps = createServerTokenListDeps(
-        ctx.repoContext.dataQueryService,
-      );
+      const { query } = createServerTokenListDeps(ctx.repoContext);
       await consumeStream(
-        serverTokenList(libCtx, deps),
+        serverTokenList(libCtx, { query }),
         withDefaults({
           completed: (e) => {
             for (const token of e.data.tokens) {
@@ -1285,9 +1285,7 @@ export async function handleAccessTokenList(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = createServerTokenListDeps(
-      ctx.repoContext.dataQueryService,
-    );
+    const deps = createServerTokenListDeps(ctx.repoContext);
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
@@ -1344,6 +1342,7 @@ export async function handleAccessTokenReveal(
       await VaultService.fromRepository(ctx.repoDir, {
         vaultsDir: ctx.vaultsDir,
       }),
+      ctx.repoContext.definitionRepo,
     );
 
     let revealed: ServerTokenRevealData | undefined;
@@ -1509,12 +1508,12 @@ export async function handleAccessTokenRevoke(
           ctx.repoContext,
         );
 
-        let result: Record<string, unknown> | undefined;
+        let result: ServerTokenRevokeData | undefined;
         await consumeStream(
           serverTokenRevoke(libCtx, deps, { name: payload.name }),
           withDefaults({
             completed: (e) => {
-              result = e.data as unknown as Record<string, unknown>;
+              result = e.data;
             },
             error: (e) => {
               throw new Error(e.error.message);
@@ -1528,14 +1527,17 @@ export async function handleAccessTokenRevoke(
           send(socket, {
             type: "access.token.revoke",
             id: requestId,
-            payload: { data: result ?? {} },
+            payload: { data: { ...result } },
           });
         }
+
+        // login never reaches it, so the open sessions of the name are another token's
+        if (result === undefined || result.resolution === "shadowed") return;
 
         // the revoke is persisted even if the request was cancelled, so every
         // session opened with any mint of the name ends; runs after the reply
         // so a caller revoking their own token still gets it
-        terminateTokenSessions(payload.name, {
+        terminateTokenSessions(result.name, {
           code: 4003,
           reason: TOKEN_REVOKED_REASON,
           cause: "revoked",
@@ -1581,7 +1583,7 @@ export async function handleAccessTokenRotate(
           ctx.repoContext,
         );
 
-        let result: Record<string, unknown> | undefined;
+        let result: ServerTokenRotateData | undefined;
         await consumeStream(
           serverTokenRotate(libCtx, deps, {
             name: payload.name,
@@ -1589,7 +1591,7 @@ export async function handleAccessTokenRotate(
           }),
           withDefaults({
             completed: (e) => {
-              result = e.data as unknown as Record<string, unknown>;
+              result = e.data;
             },
             error: (e) => {
               throw new Error(e.error.message);
@@ -1603,13 +1605,13 @@ export async function handleAccessTokenRotate(
           send(socket, {
             type: "access.token.rotate",
             id: requestId,
-            payload: { data: result ?? {} },
+            payload: { data: { ...result } },
           });
         }
 
         // the rotation is persisted even if the request was cancelled
         await terminateRotatedSessions(
-          payload.name,
+          result?.name ?? payload.name,
           ctx,
           requestId,
           principal,

@@ -1002,6 +1002,7 @@ export {
   type ServerTokenRotateInput,
 } from "./access/token_rotate.ts";
 export { createServerTokenRunDeps } from "./access/run_deps.ts";
+export { serverTokenTargetRefusal } from "./access/token_holders.ts";
 export {
   explainedAccessResource,
   type ExplainedResourceDeps,

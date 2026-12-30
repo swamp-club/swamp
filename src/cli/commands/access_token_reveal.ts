@@ -130,6 +130,7 @@ export const accessTokenRevealCommand = withRemoteOptions(
   const deps = createServerTokenRevealDeps(
     repoContext.dataQueryService,
     vaultService,
+    repoContext.definitionRepo,
   );
 
   if (!(await confirmReveal())) return;

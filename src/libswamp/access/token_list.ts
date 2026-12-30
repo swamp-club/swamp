@@ -20,7 +20,13 @@
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
-import type { DataQueryService } from "../../domain/data/data_query_service.ts";
+import type { ServerTokenResolution } from "../../domain/access/server_token_holders.ts";
+import { ownNamespaceTerm } from "../../domain/data/namespace.ts";
+import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
+import {
+  createServerTokenHolderDeps,
+  createServerTokenResolutionLookup,
+} from "./token_holders.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import {
   SERVER_TOKEN_MODEL_TYPE,
@@ -32,6 +38,9 @@ const TOKEN_DATA_NAME = "token-main";
 
 export interface ServerTokenListItem {
   name: string;
+  definitionId: string;
+  /** absent when the token's definition could not be read */
+  resolution?: ServerTokenResolution;
   state: ServerTokenState;
   effectiveState: ServerTokenState;
   principalId: string;
@@ -52,16 +61,30 @@ export type ServerTokenListEvent =
   | { kind: "error"; error: SwampError };
 
 export interface ServerTokenListDeps {
+  /** lists every namespace's tokens when absent */
+  namespace?: string;
   query: (predicate: string) => Promise<DataRecord[]>;
+  /** leaves every row unmarked when absent */
+  resolutionOf?: (
+    definitionId: string,
+    tokenName: string,
+  ) => Promise<ServerTokenResolution | undefined>;
   now?: () => number;
 }
 
 export function createServerTokenListDeps(
-  dataQueryService: DataQueryService,
+  repoContext: Pick<
+    RepositoryContext,
+    "definitionRepo" | "unifiedDataRepo" | "dataQueryService"
+  >,
 ): ServerTokenListDeps {
   return {
+    namespace: repoContext.unifiedDataRepo.namespace,
+    resolutionOf: createServerTokenResolutionLookup(
+      createServerTokenHolderDeps(repoContext),
+    ),
     query: async (predicate) => {
-      const results = await dataQueryService.query(predicate, {
+      const results = await repoContext.dataQueryService.query(predicate, {
         loadAttributes: true,
       });
       return results as DataRecord[];
@@ -92,7 +115,10 @@ export async function* serverTokenList(
       try {
         const records = await deps.query(
           `modelType == "${SERVER_TOKEN_MODEL_TYPE.normalized}" && ` +
-            `name == "${TOKEN_DATA_NAME}"`,
+            `name == "${TOKEN_DATA_NAME}"` +
+            (deps.namespace === undefined
+              ? ""
+              : ` && ${ownNamespaceTerm(deps.namespace)}`),
         );
         const nowMs = (deps.now ?? Date.now)();
         const tokens: ServerTokenListItem[] = [];
@@ -102,6 +128,8 @@ export async function* serverTokenList(
           const token = parsed.data;
           tokens.push({
             name: token.name,
+            definitionId: record.modelId,
+            resolution: await deps.resolutionOf?.(record.modelId, token.name),
             state: token.state,
             effectiveState: effectiveTokenState(
               token.state,
@@ -115,7 +143,10 @@ export async function* serverTokenList(
             lastUsedAt: token.lastUsedAt,
           });
         }
-        tokens.sort((a, b) => a.name.localeCompare(b.name));
+        tokens.sort((a, b) =>
+          a.name.localeCompare(b.name) ||
+          a.definitionId.localeCompare(b.definitionId)
+        );
         yield {
           kind: "completed" as const,
           data: { tokens, count: tokens.length },

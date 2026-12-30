@@ -56,6 +56,7 @@ function makeDeps(
   overrides?: Partial<ServerTokenRevealDeps>,
 ): ServerTokenRevealDeps {
   return {
+    findCurrentId: (name) => Promise.resolve(name),
     query: () => Promise.resolve([tokenRecord("test-token")]),
     readSecret: () => Promise.resolve("abc123secret"),
     ...overrides,
@@ -243,4 +244,30 @@ Deno.test("serverTokenReveal: a local reveal still reveals a login token", async
     serverTokenReveal(createLibSwampContext(), deps, "oauth-1a2b3c4d"),
   );
   assertEquals(events[1].kind, "completed");
+});
+
+Deno.test("serverTokenReveal: reads the record login reaches when two share the name, and advises rotating it by id", async () => {
+  const shadowed = {
+    ...tokenRecord("my-ui", { state: "revoked" }),
+    modelId: "def-old",
+  } as DataRecord;
+  const current = {
+    ...tokenRecord("my-ui", {
+      secretFingerprint: await serverTokenSecretFingerprint("other-secret"),
+    }),
+    modelId: "def-new",
+  } as DataRecord;
+  const deps = makeDeps({
+    findCurrentId: () => Promise.resolve("def-new"),
+    query: () => Promise.resolve([shadowed, current]),
+  });
+  const events = await collect<ServerTokenRevealEvent>(
+    serverTokenReveal(createLibSwampContext(), deps, "my-ui"),
+  );
+  const error = events[1] as Extract<ServerTokenRevealEvent, { kind: "error" }>;
+  assertEquals(error.error.code, "token_inconsistent");
+  assertStringIncludes(
+    error.error.message,
+    "swamp access token rotate def-new",
+  );
 });

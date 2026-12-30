@@ -99,6 +99,7 @@ export function renderServerTokenCreate(
 export function renderServerTokenList(
   data: ServerTokenListData,
   mode: OutputMode,
+  commandTarget = "",
 ): void {
   if (mode === "json") {
     console.log(JSON.stringify(data.tokens, null, 2));
@@ -115,18 +116,54 @@ export function renderServerTokenList(
     );
     return;
   }
+  // an older serve sends neither a resolution nor an id
+  const unreachable = data.tokens.filter((token) =>
+    token.resolution === "shadowed" || token.resolution === "orphaned"
+  );
+  const names = new Set(data.tokens.map((token) => token.name));
+  const showIds = unreachable.length > 0 || names.size < data.tokens.length;
   const rows = data.tokens.map((token) => [
     token.name,
     token.effectiveState,
     token.principalId,
     token.expiresAt,
     token.lastUsedAt ?? "-",
+    ...(showIds ? [token.resolution ?? "-", token.definitionId ?? "-"] : []),
   ]);
   const lines = tableLines(
-    ["NAME", "STATE", "PRINCIPAL", "EXPIRES", "LAST USED"],
+    [
+      "NAME",
+      "STATE",
+      "PRINCIPAL",
+      "EXPIRES",
+      "LAST USED",
+      ...(showIds ? ["LOGIN", "ID"] : []),
+    ],
     rows,
     (column, value) => (column === 1 ? colorTokenState(value) : value),
   );
+  const explained = new Set(
+    unreachable.filter((token) => token.effectiveState === "active")
+      .map((token) => token.resolution),
+  );
+  if (explained.has("shadowed")) {
+    lines.push(
+      "",
+      dim(
+        "shadowed: another definition has the name, so no one can log in with " +
+          `this token. Revoke it with: swamp access token revoke <id>${commandTarget}`,
+      ),
+    );
+  }
+  if (explained.has("orphaned")) {
+    lines.push(
+      "",
+      dim(
+        "orphaned: the token has no definition, so no one can log in with it " +
+          "and it cannot be revoked. A running serve deletes it once it has expired.",
+      ),
+    );
+  }
   writeOutput(lines.join("\n"));
 }
 

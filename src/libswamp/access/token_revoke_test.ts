@@ -30,6 +30,14 @@ import {
 const DEFINITION_ID = "3f1c2a4e-8b9d-4c6e-9a7f-1b2c3d4e5f60";
 const REVOKED_AT = "2026-06-20T12:00:00.000Z";
 
+const found: ServerTokenRevokeDeps["resolveToken"] = (name) =>
+  Promise.resolve({
+    kind: "found",
+    id: DEFINITION_ID,
+    name,
+    resolution: "current",
+  });
+
 function completedEvent(
   name: string,
   artifacts: Array<{ name: string; attributes?: Record<string, unknown> }>,
@@ -55,7 +63,7 @@ function completedEvent(
 
 Deno.test("serverTokenRevoke: yields revoking then completed with state", async () => {
   const deps: ServerTokenRevokeDeps = {
-    findTokenDefinition: (name) => Promise.resolve({ id: DEFINITION_ID, name }),
+    resolveToken: found,
     runRevoke: async function* ({ name }) {
       yield await Promise.resolve(
         completedEvent(name, [
@@ -78,6 +86,8 @@ Deno.test("serverTokenRevoke: yields revoking then completed with state", async 
   >;
   assertEquals(completed.data, {
     name: "adam-token",
+    definitionId: DEFINITION_ID,
+    resolution: "current",
     state: "revoked",
     revokedAt: REVOKED_AT,
     alreadyRevoked: false,
@@ -86,7 +96,7 @@ Deno.test("serverTokenRevoke: yields revoking then completed with state", async 
 
 Deno.test("serverTokenRevoke: reports already-revoked tokens as a no-op", async () => {
   const deps: ServerTokenRevokeDeps = {
-    findTokenDefinition: (name) => Promise.resolve({ id: DEFINITION_ID, name }),
+    resolveToken: found,
     runRevoke: async function* ({ name }) {
       yield await Promise.resolve(completedEvent(name, []));
     },
@@ -104,7 +114,7 @@ Deno.test("serverTokenRevoke: reports already-revoked tokens as a no-op", async 
 
 Deno.test("serverTokenRevoke: rewrites model_not_found as token-specific error", async () => {
   const deps: ServerTokenRevokeDeps = {
-    findTokenDefinition: (name) => Promise.resolve({ id: DEFINITION_ID, name }),
+    resolveToken: found,
     runRevoke: async function* () {
       yield await Promise.resolve(
         {
@@ -132,7 +142,7 @@ Deno.test("serverTokenRevoke: rewrites model_not_found as token-specific error",
 
 Deno.test("serverTokenRevoke: forwards non-model_not_found errors unchanged", async () => {
   const deps: ServerTokenRevokeDeps = {
-    findTokenDefinition: (name) => Promise.resolve({ id: DEFINITION_ID, name }),
+    resolveToken: found,
     runRevoke: async function* () {
       yield await Promise.resolve(
         {
@@ -158,7 +168,7 @@ Deno.test("serverTokenRevoke: forwards non-model_not_found errors unchanged", as
 
 Deno.test("serverTokenRevoke: errors when the stream ends without completing", async () => {
   const deps: ServerTokenRevokeDeps = {
-    findTokenDefinition: (name) => Promise.resolve({ id: DEFINITION_ID, name }),
+    resolveToken: found,
     // deno-lint-ignore require-yield
     runRevoke: async function* () {
       await Promise.resolve();
@@ -178,7 +188,7 @@ Deno.test("serverTokenRevoke: errors when the stream ends without completing", a
 Deno.test("serverTokenRevoke: refuses a name with no token of its type and runs nothing", async () => {
   let ran = false;
   const deps: ServerTokenRevokeDeps = {
-    findTokenDefinition: () => Promise.resolve(null),
+    resolveToken: () => Promise.resolve({ kind: "missing" }),
     // deno-lint-ignore require-yield
     runRevoke: async function* () {
       ran = true;
@@ -204,9 +214,9 @@ Deno.test("serverTokenRevoke: runs revoke on the resolved definition", async () 
   const lookedUp: string[] = [];
   const ranWith: string[] = [];
   const deps: ServerTokenRevokeDeps = {
-    findTokenDefinition: (name) => {
+    resolveToken: (name) => {
       lookedUp.push(name);
-      return Promise.resolve({ id: DEFINITION_ID, name: "resolved-name" });
+      return found("resolved-name");
     },
     runRevoke: async function* (token) {
       ranWith.push(`${token.id}/${token.name}`);
@@ -219,4 +229,50 @@ Deno.test("serverTokenRevoke: runs revoke on the resolved definition", async () 
 
   assertEquals(lookedUp, ["ci"]);
   assertEquals(ranWith, [`${DEFINITION_ID}/resolved-name`]);
+});
+
+Deno.test("serverTokenRevoke: reports the token's own name and definition when given an id", async () => {
+  const deps: ServerTokenRevokeDeps = {
+    resolveToken: () =>
+      Promise.resolve({
+        kind: "found",
+        id: DEFINITION_ID,
+        name: "my-ui",
+        resolution: "shadowed",
+      }),
+    runRevoke: async function* () {
+      yield await Promise.resolve(completedEvent("my-ui", []));
+    },
+  };
+  const events = await collect<ServerTokenRevokeEvent>(
+    serverTokenRevoke(createLibSwampContext(), deps, { name: DEFINITION_ID }),
+  );
+  const completed = events[1] as Extract<
+    ServerTokenRevokeEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.name, "my-ui");
+  assertEquals(completed.data.definitionId, DEFINITION_ID);
+  assertEquals(completed.data.resolution, "shadowed");
+});
+
+Deno.test("serverTokenRevoke: refuses a definition other than the locked one and runs nothing", async () => {
+  let ran = false;
+  const deps: ServerTokenRevokeDeps = {
+    resolveToken: found,
+    // deno-lint-ignore require-yield
+    runRevoke: async function* () {
+      ran = true;
+      await Promise.resolve();
+    },
+  };
+  const events = await collect<ServerTokenRevokeEvent>(
+    serverTokenRevoke(createLibSwampContext(), deps, {
+      name: "my-ui",
+      lockedDefinitionId: crypto.randomUUID(),
+    }),
+  );
+  const error = events[1] as Extract<ServerTokenRevokeEvent, { kind: "error" }>;
+  assertEquals(error.error.code, "token_changed");
+  assertEquals(ran, false);
 });

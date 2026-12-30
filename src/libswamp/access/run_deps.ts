@@ -22,7 +22,10 @@ import { createDefinitionId } from "../../domain/definitions/definition.ts";
 import { join } from "@std/path";
 import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import type { ModelMethodRunDeps } from "../models/run.ts";
-import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
+import {
+  findDefinitionByIdOrName,
+  findTypedDefinitionById,
+} from "../../domain/models/model_lookup.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
 import { resolveModelType } from "../../domain/extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../../domain/extensions/auto_resolver_context.ts";
@@ -67,6 +70,15 @@ export async function createServerTokenRunDeps(
         idOrName,
       );
       return definition ? { definition, type } : null;
+    },
+    lookupDefinitionById: async (id, expectedName) => {
+      const type = options?.definitionType;
+      return type === undefined ? null : await findTypedDefinitionById(
+        repoContext.definitionRepo,
+        type,
+        id,
+        expectedName,
+      );
     },
     getModelDef: (type) => resolveModelType(type, getAutoResolver()),
     createEvaluationService: () => {

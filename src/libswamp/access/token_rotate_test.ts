@@ -72,7 +72,13 @@ function makeDeps(
 ): ServerTokenRotateDeps {
   return {
     listVaultNames: () => Promise.resolve(["main-vault", "backup-vault"]),
-    findTokenDefinition: (name) => Promise.resolve({ id: `def-${name}`, name }),
+    resolveToken: (name) =>
+      Promise.resolve({
+        kind: "found",
+        id: `def-${name}`,
+        name,
+        resolution: "current",
+      }),
     runRotate: async function* (input) {
       for (const event of rotateEvents(input.token.name)) {
         yield await Promise.resolve(event);
@@ -283,7 +289,7 @@ Deno.test("serverTokenRotate: errors when requested vault does not exist", async
 Deno.test("serverTokenRotate: refuses a name with no server token and runs nothing", async () => {
   let ran = false;
   const deps = makeDeps({
-    findTokenDefinition: () => Promise.resolve(null),
+    resolveToken: () => Promise.resolve({ kind: "missing" }),
     // deno-lint-ignore require-yield
     runRotate: async function* () {
       ran = true;
@@ -309,8 +315,13 @@ Deno.test("serverTokenRotate: runs rotate on the resolved definition", async () 
   const definitionId = "3f1c2a4e-8b9d-4c6e-9a7f-1b2c3d4e5f60";
   const ranWith: string[] = [];
   const deps = makeDeps({
-    findTokenDefinition: () =>
-      Promise.resolve({ id: definitionId, name: "resolved-name" }),
+    resolveToken: () =>
+      Promise.resolve({
+        kind: "found",
+        id: definitionId,
+        name: "resolved-name",
+        resolution: "current",
+      }),
     runRotate: async function* (input) {
       ranWith.push(`${input.token.id}/${input.token.name}`);
       for (const event of rotateEvents("adam-token")) {
@@ -357,4 +368,32 @@ Deno.test("serverTokenRotate: an unreadable vault file refuses a vault that did 
     assertEquals((await run(loaded)).at(-1)?.kind, "completed");
   }
   assertEquals(rotated, 2);
+});
+
+Deno.test("serverTokenRotate: refuses a token login does not reach and runs nothing", async () => {
+  let ran = false;
+  const deps = makeDeps({
+    resolveToken: () =>
+      Promise.resolve({
+        kind: "found",
+        id: "def-1",
+        name: "my-ui",
+        resolution: "shadowed",
+      }),
+    // deno-lint-ignore require-yield
+    runRotate: async function* () {
+      ran = true;
+      await Promise.resolve();
+    },
+  });
+  const events = await collect<ServerTokenRotateEvent>(
+    serverTokenRotate(createLibSwampContext(), deps, { name: "my-ui" }),
+  );
+  const error = events[1] as Extract<ServerTokenRotateEvent, { kind: "error" }>;
+  assertEquals(error.error.code, "token_shadowed");
+  assertStringIncludes(
+    error.error.message,
+    "swamp access token revoke def-1",
+  );
+  assertEquals(ran, false);
 });

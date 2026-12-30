@@ -72,6 +72,7 @@ function makeDeps(
 ): ServerTokenCreateDeps {
   return {
     listVaultNames: () => Promise.resolve(["main-vault"]),
+    hasShadowedLiveToken: () => Promise.resolve(false),
     runMint: async function* (input) {
       for (const event of mintEvents(input.name)) {
         yield await Promise.resolve(event);
@@ -325,3 +326,27 @@ for (const vaultName of [undefined, "broken"]) {
     assertEquals((await run("main-vault"))[1].kind, "completed");
   });
 }
+
+Deno.test("serverTokenCreate: refuses a name with a live token login does not reach and mints nothing", async () => {
+  let minted = false;
+  const deps = makeDeps({
+    hasShadowedLiveToken: () => Promise.resolve(true),
+    // deno-lint-ignore require-yield
+    runMint: async function* () {
+      minted = true;
+      await Promise.resolve();
+    },
+  });
+  const events = await collect<ServerTokenCreateEvent>(
+    serverTokenCreate(createLibSwampContext(), deps, {
+      name: "my-ui",
+      principalId: "user:adam",
+      principalEmail: "adam@example.com",
+      durationMs: 60_000,
+    }),
+  );
+  const error = events[1] as Extract<ServerTokenCreateEvent, { kind: "error" }>;
+  assertEquals(error.kind, "error");
+  assertStringIncludes(error.error.message, "'my-ui' already exists");
+  assertEquals(minted, false);
+});

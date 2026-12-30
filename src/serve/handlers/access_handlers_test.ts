@@ -1890,6 +1890,7 @@ function tokenListCtx(grants: Grant[]): ConnectionContext {
     ...ctx,
     repoContext: {
       dataQueryService: { query: () => Promise.resolve([]) },
+      unifiedDataRepo: { namespace: "" },
     } as unknown as ConnectionContext["repoContext"],
   };
 }

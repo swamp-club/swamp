@@ -26,7 +26,14 @@ import type { RepositoryContext } from "../../infrastructure/persistence/reposit
 import { VaultService } from "../../domain/vaults/vault_service.ts";
 import type { VaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import { createServerTokenRunDeps } from "./run_deps.ts";
-import { findDefinitionOfTypeByIdOrName } from "../../domain/models/model_lookup.ts";
+import {
+  createServerTokenHolderDeps,
+  resolveServerToken,
+  serverTokenChangedUnderLock,
+  serverTokenNotFound,
+  type ServerTokenTarget,
+  serverTokenTargetRefusal,
+} from "./token_holders.ts";
 import { SERVER_TOKEN_MODEL_TYPE } from "../../domain/models/access/server_token_model.ts";
 
 export interface ServerTokenRotateData {
@@ -42,7 +49,10 @@ export type ServerTokenRotateEvent =
   | { kind: "error"; error: SwampError };
 
 export interface ServerTokenRotateInput {
+  /** a token name or a definition id */
   name: string;
+  /** the definition whose lock the caller holds; another one is refused */
+  lockedDefinitionId?: string;
   durationMs?: number;
   vaultName?: string;
 }
@@ -50,10 +60,7 @@ export interface ServerTokenRotateInput {
 export interface ServerTokenRotateDeps {
   listVaultNames: () => Promise<string[]>;
   vaultRefusal?: (requested: string) => VaultUnavailableError | undefined;
-  /** by type as well as name or id, so another behavior with the name is never rotated */
-  findTokenDefinition: (
-    idOrName: string,
-  ) => Promise<{ id: string; name: string } | null>;
+  resolveToken: (idOrName: string) => Promise<ServerTokenTarget>;
   runRotate: (
     input: {
       token: { id: string; name: string };
@@ -76,26 +83,21 @@ export async function createServerTokenRotateDeps(
   const vaultService = await VaultService.fromRepository(repoDir, {
     vaultsDir: options?.vaultsDir,
   });
+  const holderDeps = createServerTokenHolderDeps(repoContext);
   return {
     listVaultNames: () => Promise.resolve(vaultService.getVaultNames()),
     vaultRefusal: (requested) => vaultService.unloadedVaultRefusal(requested),
-    findTokenDefinition: async (idOrName) => {
-      const definition = await findDefinitionOfTypeByIdOrName(
-        repoContext.definitionRepo,
-        SERVER_TOKEN_MODEL_TYPE,
-        idOrName,
-      );
-      return definition ? { id: definition.id, name: definition.name } : null;
-    },
-    // by name through the typed lookup, refused if it no longer resolves to
-    // the definition found above; a bare id would be matched as a name first
+    resolveToken: (idOrName) => resolveServerToken(holderDeps, idOrName),
+    // by id, since another definition may have the name
     runRotate: (input) => {
       const inputs: Record<string, unknown> = {};
       if (input.durationMs !== undefined) inputs.durationMs = input.durationMs;
       if (input.vaultName !== undefined) inputs.vaultName = input.vaultName;
       return modelMethodRun(ctx, runDeps, {
         unmasked: true,
-        modelIdOrName: input.token.name,
+        modelIdOrName: input.token.id,
+        byId: true,
+        expectedName: input.token.name,
         lockedDefinitionId: input.token.id,
         methodName: "rotate",
         inputs,
@@ -106,14 +108,6 @@ export async function createServerTokenRotateDeps(
 }
 
 const TOKEN_DATA_NAME = "token-main";
-
-function notFoundError(name: string): SwampError {
-  return {
-    code: "model_not_found",
-    message: `Server token '${name}' not found. ` +
-      "Use 'swamp access token list' to see existing tokens.",
-  };
-}
 
 export async function* serverTokenRotate(
   ctx: LibSwampContext,
@@ -155,9 +149,37 @@ export async function* serverTokenRotate(
 
         yield { kind: "rotating" as const, name: input.name };
 
-        const token = await deps.findTokenDefinition(input.name);
-        if (token === null) {
-          yield { kind: "error" as const, error: notFoundError(input.name) };
+        const token = await deps.resolveToken(input.name);
+        if (token.kind !== "found") {
+          yield {
+            kind: "error" as const,
+            error: serverTokenTargetRefusal(token, input.name),
+          };
+          return;
+        }
+        if (
+          input.lockedDefinitionId !== undefined &&
+          token.id !== input.lockedDefinitionId
+        ) {
+          yield {
+            kind: "error" as const,
+            error: serverTokenChangedUnderLock(input.name),
+          };
+          return;
+        }
+        // the secret is kept under the name, so rotating a token login cannot
+        // reach would replace the secret of the one it can
+        if (token.resolution === "shadowed") {
+          yield {
+            kind: "error" as const,
+            error: {
+              code: "token_shadowed",
+              message: `Server token '${token.name}' (${token.id}) cannot be ` +
+                `rotated: another definition has its name, so no one can log ` +
+                `in with it. Revoke it with 'swamp access token revoke ` +
+                `${token.id}', then mint '${token.name}' again.`,
+            },
+          };
           return;
         }
 
@@ -171,7 +193,7 @@ export async function* serverTokenRotate(
         ) {
           if (event.kind === "error") {
             const error = event.error.code === "model_not_found"
-              ? notFoundError(input.name)
+              ? serverTokenNotFound(input.name)
               : event.error;
             yield { kind: "error" as const, error };
             return;
@@ -203,7 +225,7 @@ export async function* serverTokenRotate(
         yield {
           kind: "completed" as const,
           data: {
-            name: input.name,
+            name: token.name,
             principalId: typeof tokenRecord.principalId === "string"
               ? tokenRecord.principalId
               : "",

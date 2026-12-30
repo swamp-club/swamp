@@ -20,10 +20,15 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { stripAnsiCode } from "@std/fmt/colors";
 import type { ServerTokenCreateData } from "../../libswamp/access/token_create.ts";
+import type {
+  ServerTokenListData,
+  ServerTokenListItem,
+} from "../../libswamp/access/token_list.ts";
 import type { ServerTokenRevealData } from "../../libswamp/access/token_reveal.ts";
 import type { ServerTokenRotateData } from "../../libswamp/access/token_rotate.ts";
 import {
   renderServerTokenCreate,
+  renderServerTokenList,
   renderServerTokenReveal,
   renderServerTokenRotate,
 } from "./access_token_output.ts";
@@ -117,4 +122,83 @@ Deno.test("renderServerTokenRotate: the reveal hint keeps the command's --repo-d
     output,
     `swamp access token reveal ${rotateData.name} --repo-dir /srv/team --yes`,
   );
+});
+
+function listData(
+  ...tokens: Partial<ServerTokenListItem>[]
+): ServerTokenListData {
+  return {
+    count: tokens.length,
+    tokens: tokens.map((token) => ({
+      name: "my-ui",
+      definitionId: "def-a",
+      resolution: "current",
+      state: "active",
+      effectiveState: "active",
+      principalId: "user:me",
+      principalEmail: "user:me",
+      createdAt: "2026-08-07T00:00:00Z",
+      expiresAt: "2027-08-07T00:00:00Z",
+      ...token,
+    })),
+  };
+}
+
+Deno.test("renderServerTokenList: shows no ids while every name has one token login reaches", () => {
+  const output = captureLogs(() =>
+    renderServerTokenList(listData({}, { name: "other" }), "log")
+  );
+  assertEquals(output.includes("def-a"), false);
+  assertEquals(output.includes("LOGIN"), false);
+});
+
+Deno.test("renderServerTokenList: a shadowed token shows its id and the command that revokes it", () => {
+  const output = captureLogs(() =>
+    renderServerTokenList(
+      listData({}, { definitionId: "def-b", resolution: "shadowed" }),
+      "log",
+      " --server ws://localhost:9090",
+    )
+  );
+  assertStringIncludes(output, "def-b");
+  assertStringIncludes(
+    output,
+    "swamp access token revoke <id> --server ws://localhost:9090",
+  );
+});
+
+Deno.test("renderServerTokenList: an orphaned token is explained without a revoke command", () => {
+  const output = captureLogs(() =>
+    renderServerTokenList(listData({ resolution: "orphaned" }), "log")
+  );
+  assertStringIncludes(output, "orphaned: the token has no definition");
+  assertEquals(output.includes("access token revoke"), false);
+});
+
+Deno.test("renderServerTokenList: a reply without ids or resolutions still renders", () => {
+  const output = captureLogs(() =>
+    renderServerTokenList(
+      listData(
+        { definitionId: undefined, resolution: undefined },
+        { definitionId: undefined, resolution: undefined },
+      ),
+      "log",
+    )
+  );
+  assertStringIncludes(output, "my-ui");
+});
+
+Deno.test("renderServerTokenList: a shadowed token that is already revoked gets no revoke command", () => {
+  const output = captureLogs(() =>
+    renderServerTokenList(
+      listData({
+        definitionId: "def-b",
+        resolution: "shadowed",
+        effectiveState: "revoked",
+      }),
+      "log",
+    )
+  );
+  assertStringIncludes(output, "shadowed");
+  assertEquals(output.includes("access token revoke"), false);
 });
