@@ -103,7 +103,7 @@ Deno.test("behavior search: behaviors made by running a type are found by state 
     await Deno.makeTempDir({ prefix: "swamp_auto_search_" }),
   );
   const type = ModelType.create(
-    `@test/auto-item-${crypto.randomUUID().slice(0, 8)}`,
+    `@test/auto-made-${crypto.randomUUID().slice(0, 8)}`,
   );
   const startedAt = "2026-12-29T00:00:00.000Z";
   registerItemType(type);
