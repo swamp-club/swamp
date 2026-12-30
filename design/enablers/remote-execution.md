@@ -1497,10 +1497,31 @@ must not inherit swamp's own auth tokens (`SWAMP_SERVER_TOKEN`,
 cloud SDK, kubectl) with these tokens in its `/proc/<pid>/environ` could leak
 them.
 
-Extension code is not covered. A `Deno.Command` it builds inherits the host
-process environment, `SWAMP_*` variables included, unless it passes
-`clearEnv: true`. An `env` option alone is merged over the inherited one,
-and `clearEnv` without `PATH` and `HOME` leaves most tools unable to run.
+Extension code is covered for the swamp-club credentials only:
+`SWAMP_API_KEY`, `SWAMP_API_KEY_FILE` and `SWAMP_SIGNIN_TOKEN`
+(`CLUB_CREDENTIAL_ENV_NAMES`, `src/domain/auth/credential_env.ts`). Talking to
+serve needs none of them. A child that method or check code starts with
+`Deno.Command` inherits the process environment without those three. Every other
+variable stays, `SWAMP_SERVER_TOKEN` included, because an extension may start a
+`swamp --server` command that signs in with it.
+
+- `runMethodCode` (`src/domain/models/method_scope.ts`) marks the asynchronous
+  context method and check code runs in. The `Deno.Command` subclass
+  `cli_main.ts` installs (`awaitedCommand`) asks it when a child starts, so
+  children swamp starts for itself outside a method keep the whole environment.
+- A name the author puts in `env` reaches the child. That is how an extension
+  hands a nested `swamp extension push` its key. Spreading
+  `Deno.env.toObject()` into `env` names them all, and cannot be told apart
+  from doing it on purpose.
+- With `clearEnv: true` the author's environment is left as written.
+- The method itself still reads the variables from `Deno.env` in a local run.
+- Not covered: children started through `node:child_process`, and those of
+  vault, datastore, report and audit-sink extensions, which run outside a
+  method.
+
+A nested `swamp` started this way passes the auth gate on the nested pass, with
+that pass's limits: none on Windows or musl, and none when the parent got in
+offline on its signin token alone.
 See [vaults § Secret Handoff Beyond the Method](../primitives/vaults.md#secret-handoff-beyond-the-method)
 for what such a child can and cannot reach.
 
@@ -1535,13 +1556,15 @@ credential.
 `SWAMP_*` variable stay stripped. `integration/nested_swamp_env_rules_test.ts`
 fails if a credential joins the list.
 
-The three boundaries form a defense-in-depth chain:
+The boundaries form a defense-in-depth chain:
 
 | Boundary                 | Mechanism                             | What is stripped                                                     |
 | ------------------------ | ------------------------------------- | -------------------------------------------------------------------- |
 | orchestrator → worker    | `captureEnvironmentSnapshot` denylist, optional `dispatch-env-allow` | `HOME`, `PATH`, `SWAMP_*`, `DENO_*`, `XDG_*`, …; with an allowlist, every unlisted name |
 | worker → dispatch runner | `stripWorkerCredentials`              | `SWAMP_WORKER_TOKEN`, `SWAMP_SERVER_TOKEN`, `SWAMP_ORCHESTRATOR_URL` |
+| dispatch runner → step code | `dropClubCredentials`              | `SWAMP_API_KEY`, `SWAMP_API_KEY_FILE`, `SWAMP_SIGNIN_TOKEN`          |
 | shell behavior → child process | `createSafeMethodEnv` + `clearEnv` | all `SWAMP_*` variables except `NESTED_SWAMP_ENV_VARS`               |
+| extension method or check → child process | `runMethodCode` + `awaitedCommand` | `SWAMP_API_KEY`, `SWAMP_API_KEY_FILE`, `SWAMP_SIGNIN_TOKEN` |
 
 A worker accepts up to `capacity` concurrent dispatches (`--concurrency N` on
 `worker connect`, default 1). When all slots are full, a further dispatch is
@@ -1558,6 +1581,11 @@ top at spawn time. `stripWorkerCredentials` removes the worker control-plane
 credentials (`SWAMP_WORKER_TOKEN`, `SWAMP_SERVER_TOKEN`,
 `SWAMP_ORCHESTRATOR_URL`) before the child starts. The runner does not need
 them: it gets its data-plane credential in `RunnerBootstrapParams` over stdio.
+The worker's swamp-club credentials do reach the runner, because it passes the
+auth gate like any command and may have no nested pass to pass on. It deletes
+them from its own environment once through the gate, before any step code loads
+(`dropClubCredentials`), so neither the step nor its children see them. A step
+that needs a swamp-club key takes it from a vault.
 
 The orchestrator holds a step's per-behavior lock while the worker runs it. A
 dispatch made under a lock carries an optional `lockHolder` in

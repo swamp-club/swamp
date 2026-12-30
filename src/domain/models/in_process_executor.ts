@@ -79,6 +79,7 @@ import {
 } from "../data/in_flight_data_writes.ts";
 import { withConsoleGuard } from "./console_guard.ts";
 import { carryLongTextStreaming } from "./long_text_source.ts";
+import { runMethodCode } from "./method_scope.ts";
 import { processTraceEnv } from "./process_trace_env.ts";
 import {
   RESOURCE_ATTRIBUTE_CAP_BYTES,
@@ -560,10 +561,12 @@ export class InProcessExecutor {
           withConsoleGuard(
             async () => {
               try {
-                return await this.executor.execute(
-                  this.definition,
-                  this.method,
-                  this.contextWithWriters!,
+                return await runMethodCode(() =>
+                  this.executor.execute(
+                    this.definition,
+                    this.method,
+                    this.contextWithWriters!,
+                  )
                 );
               } finally {
                 // a runModel call the method did not await still ends inside its caller

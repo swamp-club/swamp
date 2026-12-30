@@ -27,6 +27,14 @@ export const OAUTH_CLIENT_SECRET_ENV = "SWAMP_OAUTH_CLIENT_SECRET";
 // buildEnvContext hides it from expressions
 export const API_KEY_ENV = "SWAMP_API_KEY";
 
+export const API_KEY_FILE_ENV = "SWAMP_API_KEY_FILE";
+export const SIGNIN_TOKEN_ENV = "SWAMP_SIGNIN_TOKEN";
+export const SERVER_TOKEN_ENV = "SWAMP_SERVER_TOKEN";
+export const WORKER_TOKEN_ENV = "SWAMP_WORKER_TOKEN";
+/** header lines sent to serve, a tunnel's token among them */
+export const EXTRA_HEADERS_ENV = "SWAMP_SERVE_EXTRA_HEADERS";
+export const HUB_TOKEN_ENV = "SWAMP_DASHBOARD_HUB_TOKEN";
+
 /** retained so stored credentials carrying the old domain are migrated on load */
 export const LEGACY_SWAMP_CLUB_URL = "https://swamp.club";
 

@@ -25,6 +25,7 @@ import type {
   PublicKeyEntry,
 } from "../../domain/auth/verification_proof.ts";
 import type { ProofSource } from "../../domain/auth/auth_gate_policy.ts";
+import { SIGNIN_TOKEN_ENV } from "../../domain/auth/auth_credentials.ts";
 import { base64urlDecode } from "../../domain/auth/verification_proof.ts";
 
 const VERIFICATION_FILE = "auth_verified.json";
@@ -42,7 +43,7 @@ export interface AuthVerificationRepositoryOptions {
   getSigninToken?: () => string | undefined;
 }
 
-export const SIGNIN_TOKEN_ENV = "SWAMP_SIGNIN_TOKEN";
+export { SIGNIN_TOKEN_ENV };
 
 export class AuthVerificationRepository {
   private readonly configDirOverride: string | undefined;

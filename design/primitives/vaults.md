@@ -1442,9 +1442,11 @@ only if the method passes it in the child's arguments or environment. There
 is no vault handle, socket or variable for it to attach to. The
 `command/shell` behavior is the one built-in case: it passes each secret in
 its `run:` field as a `__SWAMP_VAULT_N` variable (see
-[Shell Quoting](#shell-quoting)). A `Deno.Command` that extension code builds
-inherits the swamp process environment, `SWAMP_*` variables included, unless
-it passes `clearEnv: true` (see
+[Shell Quoting](#shell-quoting)). A `Deno.Command` that method code builds
+inherits the swamp process environment without `SWAMP_API_KEY`,
+`SWAMP_API_KEY_FILE` and `SWAMP_SIGNIN_TOKEN`. Other credentials in it, cloud
+keys and `SWAMP_SERVER_TOKEN` included, are inherited unless it passes
+`clearEnv: true` (see
 [remote execution § Method-to-child env scrubbing](../enablers/remote-execution.md#method-to-child-env-scrubbing-third-boundary)).
 
 **A nested `swamp`.** A `swamp` command started from a method builds its own

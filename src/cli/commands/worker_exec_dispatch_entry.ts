@@ -25,6 +25,7 @@
 
 import { setColorEnabled } from "@std/fmt/colors";
 import "../../domain/models/models.ts";
+import { dropClubCredentials } from "../../domain/auth/credential_env.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { runDispatchRunner } from "../../worker/exec_dispatch.ts";
 import { runSourceRunner } from "../../worker/exec_source.ts";
@@ -45,6 +46,8 @@ await initializeLogging({
   noColor: true,
   stderrOnly: true,
 });
+
+dropClubCredentials();
 
 if (Deno.args.includes(EVENT_SOURCE_FLAG)) {
   await runSourceRunner(Deno.stdin.readable, Deno.stdout.writable, {

@@ -19,6 +19,6 @@
 
 /** kept apart so the hub never imports the child server's module graph */
 
-export const HUB_TOKEN_ENV = "SWAMP_DASHBOARD_HUB_TOKEN";
+export { HUB_TOKEN_ENV } from "../../domain/auth/auth_credentials.ts";
 
 export const HUB_TOKEN_HEADER = "x-swamp-hub-token";

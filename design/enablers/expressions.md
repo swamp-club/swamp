@@ -738,13 +738,17 @@ The CLI and workflow paths share one pass over a behavior definition
 (`evaluateDefinitionExpressions`, `src/domain/expressions/`). Vault, `env`,
 clock and deferred references are left for the runtime pass.
 
-`env` is the process environment minus `SWAMP_OAUTH_CLIENT_SECRET` and
-`SWAMP_API_KEY`, matched case-insensitively (`buildEnvContext`,
+`env` is the process environment minus every swamp credential, matched
+case-insensitively (`buildEnvContext`,
 `src/domain/expressions/model_resolver.ts`), because `env.*` values land in
-persisted model output. Method subprocesses never inherit either, since
-`createSafeMethodEnv` strips every `SWAMP_*` variable a nested swamp does not
-need; extension code runs in-process and can still read the process
-environment.
+persisted model output: `SWAMP_API_KEY`, `SWAMP_SIGNIN_TOKEN`,
+`SWAMP_OAUTH_CLIENT_SECRET`, `SWAMP_SERVER_TOKEN`, `SWAMP_WORKER_TOKEN`,
+`SWAMP_SERVE_EXTRA_HEADERS`, `SWAMP_DASHBOARD_HUB_TOKEN` and
+`SWAMP_NESTED_GATE_PASS` (`CREDENTIAL_ENV_NAMES`,
+`src/domain/auth/credential_env.ts`). `integration/credential_env_rules_test.ts`
+fails until a new secret-looking variable is classified. Paths to credential
+files stay readable. What child processes inherit is a separate rule
+([remote execution](remote-execution.md#method-to-child-env-scrubbing-third-boundary)).
 
 **Global arguments are evaluated first.** Everything else is then evaluated with
 `self.globalArguments` bound to the result, so a method argument that reads

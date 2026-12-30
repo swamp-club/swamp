@@ -26,11 +26,9 @@ import {
   toPosixPath,
 } from "./arch_fitness_helpers.ts";
 
-// auth_credentials.ts holds the name so buildEnvContext can hide it from
-// expressions without a domain-to-infrastructure import; it reads nothing
+// holds the names so the domain can hide them without an infrastructure import
 const PINNED_KEY_ENV_READERS = [
   "src/domain/auth/auth_credentials.ts",
-  "src/infrastructure/persistence/api_key_source.ts",
 ];
 
 const KEY_ENV_LITERAL = /(["'])SWAMP_API_KEY(?:_FILE)?\1/;

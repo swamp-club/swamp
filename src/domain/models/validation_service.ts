@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { runMethodCode } from "./method_scope.ts";
 import {
   type InputSchemaIssue,
   inputSchemaIssues,
@@ -918,7 +919,7 @@ export class DefaultModelValidationService implements ModelValidationService {
           },
         );
 
-        const checkResult = await check.execute(context);
+        const checkResult = await runMethodCode(() => check.execute(context));
         if (!checkResult || typeof checkResult.pass !== "boolean") {
           results.push(
             ValidationResult.fail(

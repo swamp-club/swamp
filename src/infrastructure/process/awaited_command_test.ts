@@ -128,3 +128,40 @@ Deno.test("awaitedCommand: its commands are still instances of the class it wrap
   assertInstanceOf(new Command("a"), Command);
   assertInstanceOf(new Command("a"), Native);
 });
+
+Deno.test("awaitedCommand: a withheld environment replaces the process's for every way to start a child", async () => {
+  const { starts, Native } = recorder();
+  const Command = awaitedCommand(
+    Native,
+    lent({ AWAITED: "n" }),
+    () => ({ PATH: "/bin" }),
+  );
+  await new Command("a").output();
+  new Command("b").outputSync();
+  new Command("c", { args: ["x"] }).spawn();
+
+  assertEquals(starts.map((s) => [s.via, s.options]), [
+    ["output", { env: { PATH: "/bin", AWAITED: "n" }, clearEnv: true }],
+    ["outputSync", { env: { PATH: "/bin", AWAITED: "n" }, clearEnv: true }],
+    ["spawn", { args: ["x"], env: { PATH: "/bin" }, clearEnv: true }],
+  ]);
+});
+
+Deno.test("awaitedCommand: env the caller names reaches the child over a withheld environment", () => {
+  const { starts, Native } = recorder();
+  new (awaitedCommand(Native, lent({}), () => ({ PATH: "/bin" })))("a", {
+    env: { SECRET: "on purpose", PATH: "/mine" },
+  }).spawn();
+  assertEquals(starts[0].options, {
+    env: { SECRET: "on purpose", PATH: "/mine" },
+    clearEnv: true,
+  });
+});
+
+Deno.test("awaitedCommand: a cleared environment is left alone when one is withheld", () => {
+  const { starts, Native } = recorder();
+  const options = { clearEnv: true, env: { PATH: "/bin" } };
+  new (awaitedCommand(Native, lent({}), () => ({ OTHER: "1" })))("a", options)
+    .spawn();
+  assertEquals(starts[0].options === options, true);
+});

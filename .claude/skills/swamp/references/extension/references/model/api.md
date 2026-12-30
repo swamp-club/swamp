@@ -1059,11 +1059,17 @@ written, raising `vault_value_stored_warning`. Leave settings such as a region
 or port unmarked, or the mask changes them in stored data.
 
 Deno merges `env` into the inherited environment, so the child also sees the
-swamp process env, `SWAMP_*` credentials included. To drop them, pass
-`clearEnv: true` and list what the tool needs, such as
-`PATH: Deno.env.get("PATH") ?? ""` and `HOME`; with `clearEnv` alone the child
-gets an empty environment. A nested `swamp` command opens its own vault and is
-not held to the run's vault scope.
+swamp process env, cloud keys and `SWAMP_SERVER_TOKEN` included. Swamp withholds
+only `SWAMP_API_KEY`, `SWAMP_API_KEY_FILE` and `SWAMP_SIGNIN_TOKEN` (older
+releases withhold nothing). To drop the rest, pass `clearEnv: true` and list
+what the tool needs, such as `PATH: Deno.env.get("PATH") ?? ""` and `HOME`; with
+`clearEnv` alone the child gets an empty environment.
+
+A nested `swamp` command opens its own vault and is not held to the run's vault
+scope. Most need no key; one that calls swamp-club (`extension push`, `issue`)
+must be given it: `env: { SWAMP_API_KEY: context.globalArgs.swampKey }`, fed by
+`vault.get()`. On a worker, `Deno.env` holds none of the three either. Never
+spread `Deno.env.toObject()` into `env`: it puts the withheld names back.
 
 ### Arguments Holding Another Service's Template Syntax
 

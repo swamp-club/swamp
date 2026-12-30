@@ -24,6 +24,7 @@
  */
 
 import { Command } from "@cliffy/command";
+import { dropClubCredentials } from "../../domain/auth/credential_env.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { setProcessGroupIsolation } from "../../infrastructure/process/process_group_policy.ts";
 import { runDispatchRunner } from "../../worker/exec_dispatch.ts";
@@ -56,6 +57,8 @@ export const workerExecDispatchCommand = new Command()
       noColor: true,
       stderrOnly: true,
     });
+
+    dropClubCredentials();
 
     const stdin = Deno.stdin.readable;
     const stdout = Deno.stdout.writable;
