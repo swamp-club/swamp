@@ -885,7 +885,7 @@ export async function handleWorkflowRun(
       }
     } finally {
       keyedStart?.claim.settled();
-      registry.deregister(runId);
+      registry.deregisterRetained(runId);
       try {
         if (ctx.controlPlaneStore && ctx.instanceId) {
           deleteActiveRun(ctx.controlPlaneStore, ctx.instanceId, runId);

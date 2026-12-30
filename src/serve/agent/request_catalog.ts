@@ -577,6 +577,9 @@ export const REQUEST_CATALOG: RequestCatalog = {
   "extension.outdated": NOT_OFFERED,
 
   "server.version": OPERATIONS,
+  "connection.ping": withheld(
+    "it only shows a client that its own connection is alive",
+  ),
   "serve.config": OPERATIONS,
   "serve.reload": OPERATIONS,
   "access.reload": OPERATIONS,

@@ -894,6 +894,12 @@ audit enabled, each closed session records an `auth.session.terminated` event
 whose `detail` is the cause: `revoked`, `rotated`, `expired`, `deleted` or
 `invalid` (filter with `swamp audit log --action auth.session.terminated`).
 
+A run followed with `--server` also reconnects when the server goes silent
+without closing the connection, as behind a VPN or NAT that dropped it. The CLI
+takes up to 45s to notice, then prints `Connection dropped, reconnecting`. The
+run keeps going meanwhile, and stays attachable for 120s after it ends; past
+that, look it up with `swamp run history`.
+
 A running serve deletes revoked tokens at its next token GC sweep. It deletes
 expired tokens once a grace period has passed. Deleted tokens drop out of
 `access token list`. The sweep runs every `--token-gc-interval` (default `1h`;

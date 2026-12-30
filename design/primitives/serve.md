@@ -1171,12 +1171,47 @@ A client resumes with `run.attach { runId, afterSeq }`; the buffer replays
 events with `seq > afterSeq`, then streams live ones
 (`src/serve/run_event_buffer.ts`). `run.attach` needs a `run` grant on the run's
 resource and, for a run the caller neither started nor resumed, `read` on the
-workflow or, for a method run, `admin`. The CLI retries it up to 5 times with
-linear backoff after a drop.
+workflow or, for a method run, `admin`.
+
+A run stays attachable for 120 s after it ends (`ENDED_RUN_RETENTION_MS`), so a
+client whose connection dropped near the end still gets the result.
+`ActiveRunRegistry` keeps these runs apart from the live ones: they are not
+counted, listed, cancelled or drained. Past 20,000 buffered events in all, the
+oldest leaves first. A parked run is not kept, as the next process continues it.
+
+The CLI retries an attach with backoff for up to 120 s after a drop. The budget
+starts again once a reattached connection brings an event or answers a ping, so
+a quiet run survives drops that are far apart. An attach answered `not_found`
+ends the command, which points at `swamp run history`.
+
+A path can also die without closing the socket, and a WebSocket's own pings are
+hidden from script, so serve's idle timeout tells its clients nothing. Every
+long-lived client therefore checks its own connection (`watchConnection`): after
+15 s without a frame it sends `connection.ping`, and if nothing arrives in time
+it treats the connection as closed. Any frame counts, so an older serve's
+refusal of the ping does too.
+
+| Client | Waits for an answer | Then |
+| --- | --- | --- |
+| A run through `--server` | 30 s | Reattaches; before it knows the run id, fails and says the run may have started |
+| `audit log --follow` | 30 s | Fails |
+| A checkout's commit feed | 30 s | Subscribes again |
+| Dashboard, and each app's socket | 60 s | Reconnects with backoff |
+| Dashboard's live audit feed | 60 s | Shows as disconnected |
+| `packages/client` | 60 s, `answerWithinMs` | Rejects what is pending with `connection_closed`; the next request reconnects |
+
+A frame counts only once all of it has arrived, and the answer waits behind a
+large reply, so the browser and package limits are longer. The dashboard's health
+stream sends no ping: it is retried after 45 s, or three intervals, without data.
+Serve answers a ping before it audits, counts or forwards anything, and a
+follower answers for itself. `packages/client` publishes on its own, so it holds
+a copy of the helper; `integration/connection_liveness_test.ts` runs the same
+cases against both.
+
 For a non-local run, serve checks `active-runs/*` in the control-plane store:
 
-- Live owner: `run.elsewhere { instanceId }`. The CLI retries up to 10 times,
-  1.5 s apart, without redirecting, so a load balancer must route it to the
+- Live owner: `run.elsewhere { instanceId }`. The CLI retries every 1.5 s within
+  the same 120 s, without redirecting, so a load balancer must route it to the
   right instance or the run must finish.
 - Stale owner: `run.interrupted { reason: "instance_dead" }`.
 
@@ -3187,7 +3222,8 @@ gone. After a crash, the reconciliation loop handles the dead instance once
    recognizes that exact configured browser origin and sets `Secure`.
    Direct TLS deployments do the same from their listener configuration.
 
-  After an unexpected close it reconnects with jittered exponential backoff
+  After an unexpected close, or once serve stops answering its pings, it
+  reconnects with jittered exponential backoff
   (0.5 s up to 30 s), and retries `/auth/info` the same way while serve is
   unreachable. It returns to login on close `4003`, when a failed reconnect's
   token probe of `/api/v1/health` answers 401 (a browser hides the upgrade's

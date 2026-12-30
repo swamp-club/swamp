@@ -6960,3 +6960,238 @@ Deno.test("requireDefinitionTags: refuses a serve that would create an untagged 
     }
   }
 });
+
+const QUICK_CHECK = { pingAfterMs: 10, answerWithinMs: 200 };
+
+/** serve on a path that stops carrying anything once `script` returns false */
+const unlessSilent = (
+  script: (
+    request: { type: string; id: string; payload: Record<string, unknown> },
+    reply: (frame: Record<string, unknown>) => void,
+  ) => void | false,
+) => {
+  const dead = new Set<WebSocket>();
+  return scriptedServer((request, reply, socket) => {
+    if (dead.has(socket)) return;
+    if (script(request, reply) === false) dead.add(socket);
+  });
+};
+
+const runStarted = (id: string, runId: string) => ({
+  type: "event",
+  id,
+  event: { kind: "started", runId, workflowName: "wf", seq: 3 },
+});
+
+Deno.test("remote run: a server that stops answering counts as a dropped connection, and the client reattaches after the last event it saw", async () => {
+  const server = unlessSilent((request, reply) => {
+    if (request.type === "workflow.run") {
+      reply(runStarted(request.id, "run-s"));
+      return false;
+    }
+    if (request.type === "run.attach") reply({ type: "done", id: request.id });
+  });
+  const clock = fakeRetryClock();
+  try {
+    const kinds = await drainRun(runWorkflowOverServer({
+      server: server.url,
+      headers: {},
+      payload: { workflowIdOrName: "wf" },
+      liveness: QUICK_CHECK,
+      ...clock.options,
+    }));
+    assertEquals(kinds, ["started"]);
+    const attach = server.received.find((r) =>
+      (r as { type: string }).type === "run.attach"
+    ) as { payload: { runId: string; afterSeq: number } };
+    assertEquals([attach.payload.runId, attach.payload.afterSeq], ["run-s", 3]);
+    assertEquals(clock.notices, [
+      "Connection dropped, reconnecting for up to 120s...",
+    ]);
+  } finally {
+    await server.shutdown();
+  }
+});
+
+Deno.test("remote run: a server that stops answering before it names the run is not asked to start it again", async () => {
+  const server = unlessSilent(() => false);
+  try {
+    await assertRejects(
+      () =>
+        drainRun(runWorkflowOverServer({
+          server: server.url,
+          headers: {},
+          payload: { workflowIdOrName: "wf" },
+          liveness: QUICK_CHECK,
+        })),
+      UserError,
+      "the run may have started. Check for it with: swamp run history --server",
+    );
+    assertEquals(
+      server.received.filter((r) =>
+        (r as { type: string }).type === "workflow.run"
+      ).length,
+      1,
+    );
+  } finally {
+    await server.shutdown();
+  }
+});
+
+Deno.test("remote run: an older server's refusal of the ping shows it is there, so a quiet run stays on one connection", async () => {
+  let pings = 0;
+  const server = scriptedServer((request, reply) => {
+    if (request.type === "workflow.run") {
+      reply(runStarted(request.id, "run-q"));
+      return;
+    }
+    pings++;
+    reply({
+      type: "error",
+      id: request.id,
+      error: { code: "invalid_request", message: "Invalid request: type" },
+    });
+    if (pings === 3) {
+      const start = server.received[0] as { id: string };
+      reply({ type: "done", id: start.id });
+    }
+  });
+  try {
+    const kinds = await drainRun(runWorkflowOverServer({
+      server: server.url,
+      headers: {},
+      payload: { workflowIdOrName: "wf" },
+      liveness: { pingAfterMs: 10, answerWithinMs: 30_000 },
+    }));
+    assertEquals(kinds, ["started"]);
+    assertEquals(server.upgradeUrls.length, 1);
+  } finally {
+    await server.shutdown();
+  }
+});
+
+Deno.test("remote run: a quiet run survives drops further apart than the reattach budget", async () => {
+  let attaches = 0;
+  const clock = fakeRetryClock();
+  let hours = 0;
+  const server = scriptedServer((request, reply, socket) => {
+    if (request.type === "workflow.run") {
+      reply(runStarted(request.id, "run-d"));
+      socket.close();
+      return;
+    }
+    if (request.type === "run.attach") {
+      if (++attaches === 3) reply({ type: "done", id: request.id });
+      return;
+    }
+    reply({ type: "connection.ping", id: request.id });
+    hours++;
+    socket.close();
+  });
+  try {
+    await drainRun(runWorkflowOverServer({
+      server: server.url,
+      headers: {},
+      payload: { workflowIdOrName: "wf" },
+      liveness: { pingAfterMs: 10, answerWithinMs: 30_000 },
+      ...clock.options,
+      now: () => clock.options.now() + hours * 3_600_000,
+    }));
+    assertEquals(attaches, 3);
+  } finally {
+    await server.shutdown();
+  }
+});
+
+Deno.test("remote run: a connection that attaches and drops at once still uses up the reattach budget", async () => {
+  const clock = fakeRetryClock();
+  const server = scriptedServer((request, reply, socket) => {
+    if (request.type === "workflow.run") {
+      reply(runStarted(request.id, "run-x"));
+    }
+    socket.close();
+  });
+  try {
+    await assertRejects(
+      () =>
+        drainRun(runWorkflowOverServer({
+          server: server.url,
+          headers: {},
+          payload: { workflowIdOrName: "wf" },
+          ...clock.options,
+        })),
+      UserError,
+      "could not reconnect within 120s",
+    );
+  } finally {
+    await server.shutdown();
+  }
+});
+
+Deno.test("remote run: a run the server no longer knows on reattach points at the run history", async () => {
+  const server = scriptedServer((request, reply, socket) => {
+    if (request.type === "workflow.run") {
+      reply(runStarted(request.id, "run-gone"));
+      socket.close();
+      return;
+    }
+    reply({
+      type: "error",
+      id: request.id,
+      error: {
+        code: "not_found",
+        message: "No active run with id 'run-gone'",
+      },
+    });
+  });
+  const clock = fakeRetryClock();
+  try {
+    const error = await assertRejects(
+      () =>
+        drainRun(runWorkflowOverServer({
+          server: server.url,
+          headers: {},
+          payload: { workflowIdOrName: "wf" },
+          ...clock.options,
+        })),
+      UserError,
+      "Run run-gone is no longer active on the server, so its result did not arrive. Check its final status with: swamp run history --server",
+    );
+    assertEquals(error.code, "not_found");
+  } finally {
+    await server.shutdown();
+  }
+});
+
+Deno.test("openServerSubscription: the events end with an error when serve stops answering", async () => {
+  const server = unlessSilent((request, reply) => {
+    reply({
+      type: "audit.subscribe",
+      id: request.id,
+      payload: { subscriptionId: "sub-1" },
+    });
+    reply({
+      type: "audit.event",
+      id: "sub-1",
+      payload: { event: { id: "a" } },
+    });
+    return false;
+  });
+  try {
+    const subscription = await openServerSubscription(
+      { server: server.url, token: undefined, liveness: QUICK_CHECK },
+      { type: "audit.subscribe" },
+    );
+    const ids: unknown[] = [];
+    await assertRejects(
+      async () => {
+        for await (const event of subscription.events) ids.push(event.id);
+      },
+      UserError,
+      "The server stopped answering",
+    );
+    assertEquals(ids, ["a"]);
+  } finally {
+    await server.shutdown();
+  }
+});

@@ -197,6 +197,7 @@ const CATEGORIES: Record<string, Category> = {
   "serve.config": "access",
   "serve.reload": "access",
   "server.version": "access",
+  "connection.ping": "access",
   "worker.list": "access",
   "file.read": "access",
   "file.list": "access",

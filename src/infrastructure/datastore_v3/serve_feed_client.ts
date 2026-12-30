@@ -24,6 +24,12 @@
  */
 
 import { maxOf } from "../../domain/array_extrema.ts";
+import {
+  type ConnectionLiveness,
+  type ConnectionLivenessOptions,
+  type LivenessTimers,
+  watchConnection,
+} from "../http/connection_liveness.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import type { ServeUpstreamTarget } from "../../domain/datastore_v3/serve_upstream.ts";
 
@@ -32,6 +38,16 @@ const logger = getSwampLogger(["datastore", "v3", "serve-feed"]);
 const MAX_BACKOFF_MS = 30_000;
 /** a catch-up still writing when the command ends is left to the next one */
 const STOP_WAIT_MS = 500;
+
+/** a watch never keeps its command alive */
+const unreferencedTimers: LivenessTimers = {
+  setTimer: (fn, ms) => {
+    const timer = Number(setTimeout(fn, ms));
+    Deno.unrefTimer(timer);
+    return timer;
+  },
+  clearTimer: (timer) => clearTimeout(timer),
+};
 
 export interface ServeFeedWatch {
   stop(): Promise<void>;
@@ -57,11 +73,16 @@ export interface ServeFeedWatchOptions {
   readonly ready?: (signal: AbortSignal) => Promise<void>;
   readonly openSocket?: (url: string, headers: Headers) => WebSocket;
   readonly stopWaitMs?: number;
+  readonly liveness?: Pick<
+    ConnectionLivenessOptions,
+    "pingAfterMs" | "answerWithinMs"
+  >;
 }
 
 export function watchServeFeed(options: ServeFeedWatchOptions): ServeFeedWatch {
   let stopped = false;
   let socket: WebSocket | undefined;
+  let liveness: ConnectionLiveness | undefined;
   let backoff = 1_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<unknown> | undefined;
@@ -140,8 +161,29 @@ export function watchServeFeed(options: ServeFeedWatchOptions): ServeFeedWatch {
     current.onopen = () => {
       if (stopped) return;
       current.send(JSON.stringify({ type: "commits.head", id: "head" }));
+      liveness = watchConnection({
+        ...options.liveness,
+        timers: unreferencedTimers,
+        ping: () =>
+          current.send(JSON.stringify({ type: "connection.ping", id: "ping" })),
+        onSilent: () => {
+          logger.debug`Serve's commit feed went silent, subscribing again`;
+          // a dead path never answers the close, so its event is not waited for
+          current.onmessage = null;
+          current.onclose = null;
+          current.close();
+          closed();
+        },
+      });
+    };
+    const closed = () => {
+      liveness?.stop();
+      liveness = undefined;
+      if (socket === current) socket = undefined;
+      retry();
     };
     current.onmessage = (event) => {
+      liveness?.received();
       if (stopped || typeof event.data !== "string") return;
       let frame: {
         type?: unknown;
@@ -198,10 +240,7 @@ export function watchServeFeed(options: ServeFeedWatchOptions): ServeFeedWatch {
       );
     };
     current.onerror = () => {};
-    current.onclose = () => {
-      if (socket === current) socket = undefined;
-      retry();
-    };
+    current.onclose = closed;
   };
 
   const retry = () => {
@@ -216,6 +255,7 @@ export function watchServeFeed(options: ServeFeedWatchOptions): ServeFeedWatch {
     async stop() {
       stopped = true;
       stopping.abort();
+      liveness?.stop();
       if (timer !== undefined) clearTimeout(timer);
       if (socket !== undefined) {
         socket.onopen = null;

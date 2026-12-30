@@ -41,6 +41,7 @@ class Socket {
   readonly sent: string[] = [];
   closed = false;
   constructor(readonly handlers: SocketHandlers) {}
+  send() {}
   close() {
     this.closed = true;
   }

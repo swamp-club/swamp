@@ -18,8 +18,13 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { HEALTH_RETRY_MS } from "./health_state.ts";
-import { type HealthSnapshot, readHealthStream } from "./useHealthStream.ts";
+import {
+  healthSilentAfterMs,
+  type HealthSnapshot,
+  readHealthStream,
+} from "./useHealthStream.ts";
 
 function frame(instanceId: string): string {
   return `event: health\ndata: ${JSON.stringify({ instanceId })}\n\n`;
@@ -154,4 +159,78 @@ Deno.test("readHealthStream: a failed fetch retries after the default delay", as
     (() => Promise.reject(new TypeError("offline"))) as typeof fetch;
   const end = await reader(failing, new AbortController().signal, []);
   assertEquals(end, { kind: "retry", retryMs: HEALTH_RETRY_MS });
+});
+
+Deno.test("readHealthStream: a stream that goes silent ends its pass and is retried", async () => {
+  const stream = streamingFetch();
+  const snapshots: string[] = [];
+  const done = readHealthStream({
+    url: "http://serve/api/v1/health/stream?interval=5000",
+    headers: {},
+    signal: new AbortController().signal,
+    onOpen: () => {},
+    onSnapshot: (s: HealthSnapshot) => snapshots.push(s.instanceId),
+    silentAfterMs: 20,
+    fetchFn: stream.fetchFn,
+  });
+  stream.push(frame("a"));
+  assertEquals(await done, { kind: "retry", retryMs: HEALTH_RETRY_MS });
+  assertEquals(snapshots, ["a"]);
+});
+
+Deno.test("readHealthStream: a request serve never answers ends its pass too", async () => {
+  const neverAnswers = (_url: unknown, init?: RequestInit) =>
+    new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(new DOMException("aborted", "AbortError")),
+      );
+    });
+  const end = await readHealthStream({
+    url: "http://serve/api/v1/health/stream?interval=5000",
+    headers: {},
+    signal: new AbortController().signal,
+    onOpen: () => {},
+    onSnapshot: () => {},
+    silentAfterMs: 20,
+    fetchFn: neverAnswers as typeof fetch,
+  });
+  assertEquals(end, { kind: "retry", retryMs: HEALTH_RETRY_MS });
+});
+
+Deno.test("healthSilentAfterMs: allows for a slow interval", () => {
+  assertEquals(healthSilentAfterMs(5_000), 45_000);
+  assertEquals(healthSilentAfterMs(60_000), 180_000);
+});
+
+Deno.test("readHealthStream: each arrival starts the silence limit again, and the end clears it", async () => {
+  const pending = new Set<number>();
+  let set = 0;
+  const stream = streamingFetch();
+  const snapshots: string[] = [];
+  const done = readHealthStream({
+    url: "http://serve/api/v1/health/stream?interval=5000",
+    headers: {},
+    signal: new AbortController().signal,
+    onOpen: () => {},
+    onSnapshot: (s: HealthSnapshot) => snapshots.push(s.instanceId),
+    timers: {
+      setTimer: () => {
+        pending.add(++set);
+        return set;
+      },
+      clearTimer: (id) => pending.delete(id),
+    },
+    fetchFn: stream.fetchFn,
+  });
+  for (const name of ["a", "b", "c"]) {
+    const before = set;
+    stream.push(frame(name));
+    await waitFor(() => set > before, `the limit to restart after ${name}`);
+    assertEquals([...pending], [set]);
+  }
+  stream.close();
+  await done;
+  assertEquals(snapshots, ["a", "b", "c"]);
+  assertEquals(pending.size, 0);
 });

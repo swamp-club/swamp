@@ -508,6 +508,11 @@ const ServeReloadRequestSchema = z.object({
   id: z.string().min(1).max(256),
 });
 
+const ConnectionPingRequestSchema = z.object({
+  type: z.literal("connection.ping"),
+  id: z.string().min(1).max(256),
+});
+
 const CancelRequestSchema = z.object({
   type: z.literal("cancel"),
   id: z.string().min(1).max(256),
@@ -2125,6 +2130,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   RunDoctorRequestSchema,
   RunAttachRequestSchema,
   CancelRequestSchema,
+  ConnectionPingRequestSchema,
   AccessTokenListRequestSchema,
   AccessIntegrationListRequestSchema,
   AccessDelegationListRequestSchema,
@@ -2491,6 +2497,13 @@ export function handleMessage(
       "forbidden",
       "A team peer's connection reads only the commit feed",
     );
+    return;
+  }
+
+  // sent for as long as a client is connected and names nothing, so it is
+  // neither audited nor counted, and a follower answers for its own socket
+  if (request.type === "connection.ping") {
+    send(socket, { type: "connection.ping", id: request.id });
     return;
   }
 

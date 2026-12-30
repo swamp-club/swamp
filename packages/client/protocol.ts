@@ -983,7 +983,9 @@ export type ServerRequest =
   | { type: "serve.config"; id: string }
   | { type: "server.version"; id: string; payload?: { leader?: boolean } }
   // Control
-  | { type: "cancel"; id: string };
+  | { type: "cancel"; id: string }
+  /** asks for a sign of life; an older serve answers with an error, which is one too */
+  | { type: "connection.ping"; id: string };
 
 // ── Outbound (server → client) ───────────────────────────────────────────
 
@@ -1143,6 +1145,7 @@ export type ServerMessage =
   | { type: "event"; id: string; event: SerializedEvent }
   | { type: "error"; id: string; error: SerializedError }
   | { type: "done"; id: string }
+  | { type: "connection.ping"; id: string }
   // Data responses
   | { type: "data.get"; id: string; payload: DataResponse }
   | { type: "data.query"; id: string; payload: DataResponse }

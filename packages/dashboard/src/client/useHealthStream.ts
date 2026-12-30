@@ -19,6 +19,8 @@
 
 import { serverPath, withLocalToken } from "./workspace_path.ts";
 import { useEffect, useState } from "react";
+import type { Timers } from "./connection.ts";
+import { browserTimers } from "./serve_socket.ts";
 import { useSwamp } from "./SwampProvider.tsx";
 import { noteThemeVersion } from "../theme/custom_theme.ts";
 import {
@@ -135,26 +137,50 @@ export type HealthStreamEnd =
   | { kind: "denied" }
   | { kind: "retry"; retryMs: number };
 
+/** A stream this quiet is dead: serve sends a snapshot every interval. */
+const SILENT_AFTER_MS = 45_000;
+
+export const healthSilentAfterMs = (intervalMs: number): number =>
+  Math.max(SILENT_AFTER_MS, 3 * intervalMs);
+
 /**
- * Opens the health stream once and reads it until it ends or `signal`
- * aborts, handing each snapshot to `onSnapshot`. Says whether serve refused
+ * Opens the health stream once and reads it until it ends, brings nothing for
+ * `silentAfterMs`, or `signal` aborts, handing each snapshot to `onSnapshot`. Says whether serve refused
  * the token or how long to wait before the next pass. Nothing reaches
  * `onSnapshot` once `signal` has aborted.
  */
 export async function readHealthStream(
-  { url, headers, signal, onOpen, onSnapshot, fetchFn = fetch }: {
+  {
+    url,
+    headers,
+    signal,
+    onOpen,
+    onSnapshot,
+    silentAfterMs = SILENT_AFTER_MS,
+    timers = browserTimers,
+    fetchFn = fetch,
+  }: {
     url: string;
     headers: Record<string, string>;
     signal: AbortSignal;
     /** Serve accepted the stream. */
     onOpen: () => void;
     onSnapshot: (snapshot: HealthSnapshot) => void;
+    silentAfterMs?: number;
+    timers?: Timers;
     fetchFn?: typeof fetch;
   },
 ): Promise<HealthStreamEnd> {
   let retryMs = HEALTH_RETRY_MS;
+  // Closes the connection itself, since a dead path never ends the read.
+  const silent = new AbortController();
+  const giveUp = () => silent.abort();
+  let silence = timers.setTimer(giveUp, silentAfterMs);
   try {
-    const resp = await fetchFn(url, { headers, signal });
+    const resp = await fetchFn(url, {
+      headers,
+      signal: AbortSignal.any([signal, silent.signal]),
+    });
 
     const outcome = healthStreamOutcome(resp.status);
     if (outcome === "denied") {
@@ -170,6 +196,8 @@ export async function readHealthStream(
       let event = "message";
 
       while (!signal.aborted) {
+        timers.clearTimer(silence);
+        silence = timers.setTimer(giveUp, silentAfterMs);
         const { done, value } = await reader.read();
         if (done) break;
 
@@ -201,6 +229,8 @@ export async function readHealthStream(
     }
   } catch {
     // reconnect after delay
+  } finally {
+    timers.clearTimer(silence);
   }
   return { kind: "retry", retryMs };
 }
@@ -246,6 +276,7 @@ export function useHealthStream(
         url: serverPath(`/api/v1/health/stream?interval=${intervalMs}`),
         headers: withLocalToken(headers),
         signal: abort.signal,
+        silentAfterMs: healthSilentAfterMs(intervalMs),
         onOpen: () => setDenied(false),
         onSnapshot: (snapshot) => {
           setHealth(snapshot);

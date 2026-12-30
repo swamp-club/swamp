@@ -54,6 +54,8 @@ const ACTIVE_RUN = "11111111-1111-4111-8111-222222222222";
 const NO_CEILING_DECISION: Readonly<Record<string, string>> = {
   "server.version":
     "the version handshake, which a client needs before it can do anything",
+  "connection.ping":
+    "echoes the caller's own request id to show the connection is alive, and reads nothing",
   "audit.unsubscribe":
     "drops the caller's own subscription, which a ceiling refused opening",
   "cancel":

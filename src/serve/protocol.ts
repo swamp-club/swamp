@@ -1612,6 +1612,8 @@ export type ServerRequest =
   }
   | { type: "run.attach"; id: string; payload: RunAttachPayload }
   | { type: "cancel"; id: string }
+  /** asks for a sign of life; an older serve answers with an error, which is one too */
+  | { type: "connection.ping"; id: string }
   | {
     type: "access.integration.list";
     id: string;
@@ -3109,6 +3111,7 @@ export type ServerMessage =
    * that predate it ignore unknown frame types.
    */
   | { type: "done"; id: string }
+  | { type: "connection.ping"; id: string }
   | {
     type: "server.version";
     id: string;
