@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { runCli } from "./src/cli/mod.ts";
+import { withheldChildEnvironment } from "./src/domain/models/method_scope.ts";
 import { awaitedCommand } from "./src/infrastructure/process/awaited_command.ts";
 import { processLockHolderMarker } from "./src/domain/datastore/lock_holder_marker.ts";
 import { initializeLogging } from "./src/infrastructure/logging/logger.ts";
@@ -50,7 +51,11 @@ export async function runCliMain(): Promise<never> {
   // The dispatch runner's stdout is an RPC frame stream; nothing, including
   // a console span exporter, may print there.
   if (isDispatchRunnerInvocation(Deno.args)) redirectConsoleToStderr();
-  Deno.Command = awaitedCommand(Deno.Command, processLockHolderMarker);
+  Deno.Command = awaitedCommand(
+    Deno.Command,
+    processLockHolderMarker,
+    withheldChildEnvironment,
+  );
   const parentCtx = await initTracing();
   await initExecutionMetrics();
   // Set on the error path; the exit waits until telemetry has drained, so a

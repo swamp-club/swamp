@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { CREDENTIAL_ENV_NAMES } from "../auth/credential_env.ts";
 import { RunSensitiveValues, SecretRedactor } from "../secrets/mod.ts";
 import {
   assert,
@@ -3938,5 +3939,24 @@ Deno.test("buildEnvContext: hides the nested gate pass, in any case", () => {
     assertEquals(env.SWAMP_NESTED_GATE_PASS, undefined);
     assertEquals(env.swamp_nested_gate_pass, undefined);
     assertEquals(env.SWAMP_LOCK_HOLDER_PID, "4242");
+  });
+});
+
+Deno.test("buildEnvContext: hides every swamp credential, in any case, and keeps other SWAMP_* names", () => {
+  const secrets = Object.fromEntries(
+    [...CREDENTIAL_ENV_NAMES].flatMap((name) => [
+      [name, "secret"],
+      [name.toLowerCase(), "secret"],
+    ]),
+  );
+  withMockedEnv({
+    ...secrets,
+    SWAMP_SERVER_TOKEN_FILE: "/run/token",
+    SWAMP_S3_BUCKET: "bucket",
+  }, () => {
+    const env = buildEnvContext();
+    assertEquals(Object.keys(secrets).filter((name) => name in env), []);
+    assertEquals(env.SWAMP_SERVER_TOKEN_FILE, "/run/token");
+    assertEquals(env.SWAMP_S3_BUCKET, "bucket");
   });
 });

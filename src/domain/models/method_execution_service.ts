@@ -19,6 +19,7 @@
 
 import type { MethodExecutionEvent } from "./method_events.ts";
 import { carryApproval } from "./definition_approval.ts";
+import { runMethodCode } from "./method_scope.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   type RemoteRunModel,
@@ -2468,18 +2469,20 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
 
           for (const [checkName, check] of applicableChecks) {
             try {
-              const checkResult = await check.execute({
-                ...context,
-                methodName,
-                globalArgs: currentDefinition.globalArguments,
-                definition: {
-                  id: currentDefinition.id,
-                  name: currentDefinition.name,
-                  version: currentDefinition.version,
-                  tags: currentDefinition.tags,
-                },
-                unresolvedMethodArgs: checkUnresolvedMethodArgs,
-              });
+              const checkResult = await runMethodCode(() =>
+                check.execute({
+                  ...context,
+                  methodName,
+                  globalArgs: currentDefinition.globalArguments,
+                  definition: {
+                    id: currentDefinition.id,
+                    name: currentDefinition.name,
+                    version: currentDefinition.version,
+                    tags: currentDefinition.tags,
+                  },
+                  unresolvedMethodArgs: checkUnresolvedMethodArgs,
+                })
+              );
               if (!checkResult || typeof checkResult.pass !== "boolean") {
                 failures.push({
                   checkName,

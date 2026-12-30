@@ -63,34 +63,22 @@ import {
   VaultService,
 } from "../vaults/vault_service.ts";
 import {
-  API_KEY_ENV,
-  OAUTH_CLIENT_SECRET_ENV,
-} from "../auth/auth_credentials.ts";
-import { NESTED_GATE_PASS_ENV } from "../auth/nested_gate_pass.ts";
+  CREDENTIAL_ENV_NAMES,
+  withoutEnvNames,
+} from "../auth/credential_env.ts";
 import { createVaultRefreshOptions } from "../../infrastructure/vaults/vault_refresh.ts";
 import type { RunSensitiveValues, SecretRedactor } from "../secrets/mod.ts";
 import { attachSensitiveValues } from "./sensitive_context.ts";
 import type { ProbeRedactor } from "../vaults/secret_reference_check.ts";
 import { SecretLoader } from "../vaults/secret_loader.ts";
 
-const HIDDEN_ENV_NAMES: ReadonlySet<string> = new Set([
-  OAUTH_CLIENT_SECRET_ENV,
-  API_KEY_ENV,
-  NESTED_GATE_PASS_ENV,
-]);
-
 /**
- * returns the process environment minus serve's OAuth client secret, the
- * swamp-club API key and the nested gate pass; env.* values land in persisted model output, so prefer
- * vault.get for secrets, which is never written to output
+ * the process environment minus swamp's own credentials; env.* values land in
+ * persisted model output, so prefer vault.get for secrets, which is never
+ * written to output
  */
 export function buildEnvContext(): Record<string, string> {
-  const env = { ...Deno.env.toObject() };
-  // Names compare case-insensitively because Windows env names do.
-  for (const name of Object.keys(env)) {
-    if (HIDDEN_ENV_NAMES.has(name.toUpperCase())) delete env[name];
-  }
-  return env;
+  return withoutEnvNames(Deno.env.toObject(), CREDENTIAL_ENV_NAMES);
 }
 
 // Re-export DataRecord and FileDataRecord from their canonical

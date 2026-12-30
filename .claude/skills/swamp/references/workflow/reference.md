@@ -724,7 +724,9 @@ apiKey: ${{ vault.get(inputs.vaultName, inputs.secretKey) }}
 - Workflow inputs have no `sensitive` flag. A `sensitive: true` key in the input
   schema is accepted and ignored.
 - `${{ env.X }}` holding the secret is not a secret channel either: env values
-  are substituted as plain text and are not redacted in step data. Env may
+  are substituted as plain text and are not redacted in step data. Swamp's own
+  credentials (`SWAMP_API_KEY`, `SWAMP_SERVER_TOKEN`, ...) are hidden from
+  `env.*`, and reading one fails with `environment binding is missing`. Env may
   supply a vault or key name:
   `${{ vault.get(prod-secrets, env.API_KEY_NAME) }}`.
 - A secret minted at a `manual_approval` gate: while the run is suspended,
