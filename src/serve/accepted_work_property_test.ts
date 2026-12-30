@@ -49,6 +49,7 @@ import {
   type WorkflowSignalEvent,
 } from "../libswamp/workflows/signal.ts";
 import { replayPendingRuns } from "./boot_reconciliation.ts";
+import { ContinuationSweepService } from "./continuation_sweep_service.ts";
 import type { ConnectionContext } from "./handlers/shared.ts";
 import { entryRunRecorded, PendingRunEntries } from "./pending_run_entries.ts";
 import { createSignalRunStarter, sweepSignalStarts } from "./signal_start.ts";
@@ -449,6 +450,17 @@ class ScheduleServe extends QueueServe {
 class SignalServe extends Serve {
   readonly #ctx: ConnectionContext;
   readonly #waits: SignalWaitStore;
+  /** serve's own, as only it keeps two passes of one serve apart */
+  readonly #sweeps = new ContinuationSweepService({
+    intervalMs: 0,
+    sweep: async () => {
+      await sweepSignalStarts(this.#ctx, new Date(), {
+        startRun: this.#starter(),
+        ownerAlive: this.ownerAlive,
+      });
+      return { examined: 0, launched: 0 };
+    },
+  });
 
   constructor(world: World, n: number) {
     super(world, n);
@@ -526,10 +538,7 @@ class SignalServe extends Serve {
   }
 
   protected pass(): Promise<unknown> {
-    return sweepSignalStarts(this.#ctx, new Date(), {
-      startRun: this.#starter(),
-      ownerAlive: this.ownerAlive,
-    });
+    return this.#sweeps.runOnce();
   }
 
   protected async accept(n: number): Promise<void> {
@@ -624,6 +633,22 @@ const arbDelays = fc.array(
   { minLength: 1, maxLength: 23 },
 );
 
+type Ops = typeof arbOps extends fc.Arbitrary<infer T> ? T : never;
+
+/** a sweep falls due while the boot pass is starting the lost run again */
+const SWEEP_DURING_BOOT_PASS: [Ops, number[]] = [
+  [
+    [{ kind: "deliver" }, undefined],
+    [{ kind: "takeover", sameMachine: false, stalls: false }, 0],
+    [{ kind: "sweep" }, undefined],
+    [{ kind: "advance", pick: 0, how: "go" }, undefined],
+    [{ kind: "advance", pick: 0, how: "go" }, undefined],
+    [{ kind: "advance", pick: 0, how: "failed" }, undefined],
+    [{ kind: "advance", pick: 0, how: "go" }, undefined],
+  ],
+  [0],
+];
+
 function acceptedOnce<S extends Serve>(
   what: string,
   build: (world: World, n: number, sameMachine?: S) => S,
@@ -707,7 +732,7 @@ function acceptedOnce<S extends Serve>(
           assertEquals(world.kept(), []);
           await serve.stop();
         }),
-        { numRuns: 300 },
+        { numRuns: 300, examples: [SWEEP_DURING_BOOT_PASS] },
       );
     },
   });

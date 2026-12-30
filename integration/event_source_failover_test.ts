@@ -87,6 +87,7 @@ async function withPendingEmit(
       assertEquals(rig.upstream.queue.acknowledged(), 0);
     } finally {
       records.release();
+      placed.starts.held = false;
     }
     await acknowledgedAll(rig.upstream, 1);
     assertEquals((await runs()).map((run) => run.inputs), [{
@@ -157,7 +158,8 @@ Deno.test("event source failover: a draining worker ends its source, which start
 
 Deno.test("event source failover: a killed child process with an emit pending loses nothing, and the worker's other work goes on", async () => {
   await withPendingEmit(async (placed, pid) => {
-    const { rig } = placed;
+    const { rig, starts } = placed;
+    starts.held = true;
     Deno.kill(pid, "SIGKILL");
     const result = await rig.orchestrator.dispatchService.executeRemote(
       remoteStepRequest(),
@@ -169,8 +171,9 @@ Deno.test("event source failover: a killed child process with an emit pending lo
 
 for (const cause of ["revoked", "expired"] as const) {
   Deno.test(`event source failover: a token that is ${cause} ends the source at once, and another worker runs it without a wait for the hold`, async () => {
-    await withPendingEmit(async ({ rig }) => {
+    await withPendingEmit(async ({ rig, starts }) => {
       await rig.startWorker("w-2");
+      starts.held = true;
       await rig.orchestrator.gateway.revokeToken("it-worker", cause);
       await listsSources(rig, { "it-worker": [], "w-2": [] });
     });
