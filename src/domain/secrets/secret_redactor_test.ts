@@ -353,3 +353,50 @@ Deno.test("SecretRedactor.maskShown: a value with its own JSON form is masked in
     },
   );
 });
+
+const AWKWARD = ['Kq"Kq', "Kq\nKq", "Kq\\Kq", 'Kq"\\\nKq'];
+const twice = (value: string) =>
+  JSON.stringify({ b: JSON.stringify({ s: value }) });
+
+Deno.test("SecretRedactor: a secret escaped more than once is masked in every kind of text", () => {
+  for (const secret of AWKWARD) {
+    const text = twice(secret);
+    const stored = new SecretRedactor();
+    stored.addSecret(secret);
+    assertEquals(stored.redact(text), twice("***"));
+    assertEquals(stored.redactStored(text), twice("***"));
+    assertEquals(stored.redactStoredField(text), twice("***"));
+    assertEquals(
+      stored.redactLog(Deno.inspect({ text })).includes("Kq"),
+      false,
+    );
+    assertEquals(stored.maskShown({ [text]: text }), {
+      [twice("***")]: twice("***"),
+    });
+
+    const shown = new SecretRedactor();
+    shown.addShownSecret(secret);
+    assertEquals(shown.redact(text), twice("***"));
+    assertEquals(shown.redactStored(text), text);
+    assertEquals(shown.leavesShownSecretIn(text), true);
+    assertEquals(shown.shownSecretsIn(text), [secret]);
+  }
+});
+
+Deno.test("SecretRedactor: a key kept on one line is masked once a method decodes it", () => {
+  const redactor = new SecretRedactor();
+  redactor.addSecret("BEGIN\\nKq\\nEND");
+  assertEquals(redactor.redact("BEGIN\nKq\nEND"), "***");
+  assertEquals(redactor.redactStored(twice("BEGIN\nKq\nEND")), twice("***"));
+});
+
+Deno.test("SecretRedactor: a field whose JSON the mask would break is hidden whole", () => {
+  const redactor = new SecretRedactor();
+  redactor.addSecret("Kq\\");
+  const text = twice('Kq\\"x');
+  assertEquals(redactor.redactStoredField(text), "***");
+  assertEquals(redactor.maskShown({ text, other: "kept" }), {
+    text: "***",
+    other: "kept",
+  });
+});

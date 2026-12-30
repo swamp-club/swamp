@@ -3459,6 +3459,70 @@ Deno.test("createResourceWriter: a secret containing a JSON-escaped character is
   assertEquals(persisted.note, "before *** after");
 });
 
+Deno.test("createResourceWriter: a secret in JSON text, however deep, is masked in values and names", async () => {
+  const spec: ResourceOutputSpec = {
+    schema: z.object({}).passthrough(),
+    lifetime: "infinite",
+    garbageCollection: 5,
+  };
+  for (const secret of ['Kq"Kq', "Kq\nKq", "Kq\\Kq", 'Kq"\\\nKq']) {
+    const once = (value: string) => JSON.stringify({ s: value });
+    const data = (value: string) => ({
+      once: once(value),
+      twice: once(once(value)),
+      thrice: once(once(once(value))),
+      named: { [once(once(value))]: 1 },
+    });
+    const { persisted } = await writeRedacted(spec, "main", data(secret), [
+      secret,
+    ]);
+    assertEquals(persisted, data("***"));
+  }
+});
+
+Deno.test("createResourceWriter: names that hold JSON text stay apart when a mask breaks it, so no value is lost", async () => {
+  const spec: ResourceOutputSpec = {
+    schema: z.object({}).passthrough(),
+    lifetime: "infinite",
+    garbageCollection: 5,
+  };
+  const inner = (rest: string) => JSON.stringify({ s: `Kq9\\"${rest}` });
+  for (
+    const [secret, names] of [
+      ["5432", ['{"port":5432}', '{"port":5432,"x":1}']],
+      ["Kq9\\", [inner("x"), inner("y")]],
+    ] as const
+  ) {
+    const { persisted, repo } = await writeRedacted(spec, "main", {
+      [names[0]]: "a",
+      [names[1]]: "b",
+      text: names[0],
+    }, [secret]);
+    assertEquals(Object.values(persisted), ["a", "b", "***"]);
+    assertEquals(repo.persisted().includes(secret), false);
+  }
+});
+
+Deno.test("createResourceWriter: a secret in a resource with a vaulted field refuses names that would be stored as one", async () => {
+  const spec: ResourceOutputSpec = {
+    schema: z.object({ token: z.string().meta({ sensitive: true }) })
+      .passthrough(),
+    lifetime: "infinite",
+    garbageCollection: 5,
+  };
+  const name = (value: string) => JSON.stringify({ s: value });
+  await assertRejects(
+    () =>
+      writeRedacted(spec, "main", {
+        token: "t",
+        [name('Kq"1')]: 1,
+        [name('Kq"2')]: 2,
+      }, ['Kq"1', 'Kq"2']),
+    Error,
+    "redaction would merge object property names",
+  );
+});
+
 Deno.test("createResourceWriter: without registered secrets the content is plain JSON.stringify", async () => {
   const spec: ResourceOutputSpec = {
     schema: z.object({ note: z.string() }),
