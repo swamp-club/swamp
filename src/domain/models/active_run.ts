@@ -44,6 +44,8 @@ export interface ProcessHost {
   readonly hostname: string;
   /** processHostIdentity(): the hostname and, on Linux, the pid namespace */
   readonly hostIdentity: string;
+  /** whether the process with this pid and start time is, or was, seen here */
+  ranHere?(pid: number, startTime: string): boolean;
 }
 
 /** the hostname part is left out: a machine can be renamed under a process */
@@ -151,10 +153,16 @@ export class ActiveRun {
 
   /**
    * containers can share a hostname but not pids; a row that names no pid
-   * namespace (an older swamp, or not Linux) is placed by hostname alone
+   * namespace (an older swamp, or not Linux) is placed by hostname alone, unless
+   * its process is seen here: a machine can be renamed while it runs
    */
   placementFrom(from: ProcessHost): OwnerPlacement {
-    if (this.hostname !== from.hostname) return "other_host";
+    if (this.hostname !== from.hostname) {
+      return this.ownerStartTime !== null &&
+          from.ranHere?.(this.pid, this.ownerStartTime) === true
+        ? "here"
+        : "other_host";
+    }
     const namespace = pidNamespaceOf(this.hostIdentity);
     return namespace === undefined ||
         namespace === pidNamespaceOf(from.hostIdentity)
@@ -170,12 +178,8 @@ export class ActiveRun {
 
   /** one process owns both rows: a pid alone repeats across pid namespaces */
   sharesOwnerWith(other: ActiveRun): boolean {
-    if (this.pid !== other.pid || this.hostname !== other.hostname) {
-      return false;
-    }
-    const ours = pidNamespaceOf(this.hostIdentity);
-    const theirs = pidNamespaceOf(other.hostIdentity);
-    return ours === undefined || theirs === undefined || ours === theirs;
+    return this.pid === other.pid && this.hostname === other.hostname &&
+      pidNamespaceOf(this.hostIdentity) === pidNamespaceOf(other.hostIdentity);
   }
 
   static createModelMethodRun(opts: {

@@ -89,6 +89,28 @@ function probeOwner(pid: number): OwnerProbe {
   return { present: !isProcessGone(pid), zombie: false };
 }
 
+/**
+ * a wall-clock start in microseconds names one process on any machine; ticks
+ * after boot, which Linux records, repeat across machines and prove nothing. A
+ * process once seen stays seen, so a cancel that stops it still settles it here
+ */
+export function seenHere(
+  probe: (pid: number) => OwnerProbe,
+): NonNullable<ProcessHost["ranHere"]> {
+  const seen = new Set<string>();
+  return (pid, startTime) => {
+    if (!startTime.startsWith("darwin-us:")) return false;
+    const process = `${pid} ${startTime}`;
+    if (seen.has(process)) return true;
+    const { present, zombie, startTime: found } = probe(pid);
+    if (!present || zombie || found !== startTime) return false;
+    seen.add(process);
+    return true;
+  };
+}
+
+const ranHere = seenHere(probeOwner);
+
 let cachedTrackerProcess: TrackerProcess | undefined;
 
 export function localTrackerProcess(): TrackerProcess {
@@ -124,6 +146,7 @@ export function localOwnerLiveness(ownInstanceId?: string): OwnerLiveness {
   return {
     hostname: hostname(),
     hostIdentity: processHostIdentity(),
+    ranHere,
     isDead: isProcessGone,
     ownerGone: (row) => trackerOwnerGone(row, ownInstanceId),
   };
@@ -262,6 +285,7 @@ export class RunTrackerStore implements RunTrackerRepository {
     return {
       hostname: hostname(),
       hostIdentity: this.process.hostIdentity ?? processHostIdentity(),
+      ranHere,
     };
   }
 

@@ -55,17 +55,14 @@ import type {
   ActiveRunStatus,
   ProcessHost,
 } from "../../domain/models/active_run.ts";
-import {
-  judgeTrackedOwner,
-  secondsUntilOwnerExpires,
-} from "../../domain/models/tracked_owner.ts";
+import { judgeOwnerForCancel } from "../../domain/models/tracked_owner.ts";
 import { maxOf } from "../../domain/array_extrema.ts";
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
 import type { LockInfo } from "../../domain/datastore/distributed_lock.ts";
 import {
+  elsewhereAdvice,
   openCancelWriter,
-  otherContainerAdvice,
   OWNER_STOP_GRACE_MS,
   ownerHoldsWriterOf,
 } from "./workflow_cancel.ts";
@@ -77,7 +74,6 @@ import {
 import { OWNER_STOPPED_STEP_ERROR } from "../../domain/workflows/workflow_run.ts";
 import {
   cancelOrphanedMethodRuns,
-  judgeOwner,
   type MethodRunOutputs,
   type OwnerLiveness,
   type TryBehaviorLock,
@@ -146,7 +142,7 @@ function placedHere(
 }
 
 function notCancelledError(
-  { run, reason }: OtherContainerMethodRun,
+  { run, reason }: MethodRunElsewhere,
 ): UserError {
   return new UserError(`Method run ${run.id} was not cancelled: ${reason}`);
 }
@@ -205,7 +201,7 @@ export async function stopMethodRunOwners(
   const runningRows = tracker.findAllRunning().filter((row) =>
     placedHere(row, liveness)
   );
-  const { elsewhere } = splitOtherContainerRuns(runs, liveness);
+  const { elsewhere } = splitRunsElsewhere(runs, liveness);
   const unstopped = new Set<string>(elsewhere.map(({ run }) => run.id));
   const errors: unknown[] = elsewhere.map(notCancelledError);
   const pids = new Set<number>();
@@ -251,7 +247,7 @@ export function abandonedMethodRuns(
     placedHere(run, liveness)
       ? run.pid !== Deno.pid && !run.isOtherInstanceThan(liveness.instanceId) &&
         liveness.isDead(run.pid)
-      : judgeOwner(run, liveness) === "gone";
+      : judgeOwnerForCancel(run, liveness) === "gone_elsewhere";
   return stopped.filter((run) =>
     ownerDied(run) && tracker.findById(run.id)?.status === "running"
   );
@@ -272,7 +268,8 @@ export async function settleStoppedMethodRuns(
 ): Promise<MethodRunCancelOutcome[]> {
   const abandoned = abandonedMethodRuns(stopped, { tracker, liveness });
   // nothing is left in a dead process to settle its other method runs, its
-  // nested runs among them
+  // nested runs among them; one still reporting is a later process's, which was
+  // given the same pid
   const leftBehind = sameProcessRuns(
     abandoned,
     tracker.findAllRunning(),
@@ -280,6 +277,7 @@ export async function settleStoppedMethodRuns(
   )
     .filter((row) =>
       row.runKind === "model_method" &&
+      judgeOwnerForCancel(row, liveness) !== "live_elsewhere" &&
       !stopped.some((run) => run.id === row.id)
     );
   // A record that cannot be read or saved does not stop the cancel: its row
@@ -336,7 +334,7 @@ function warnDeferred(
 
 function warnNotCancelled(
   logger: ReturnType<typeof createContext>["logger"],
-  runs: readonly OtherContainerMethodRun[],
+  runs: readonly MethodRunElsewhere[],
 ): void {
   if (runs.length === 0) return;
   logger.warn`${runs.length} method run(s) were not cancelled`;
@@ -369,23 +367,23 @@ function owningServeInstance(
   )?.instanceId;
 }
 
-/** true unless shown gone: an owner on another host cannot be judged from here */
+function isOtherHostServeRun(run: ActiveRun, here: ProcessHost): boolean {
+  return run.isServeOwned && run.placementFrom(here) === "other_host";
+}
+
+/** by its process here, and by its heartbeat anywhere else */
 function ownerMayLive(
   run: ActiveRun,
   isAlive: (pid: number) => boolean = isProcessAlive,
   here: ProcessHost = localOwnerLiveness(),
 ): boolean {
-  return judgeTrackedOwner(run, {
-    hostname: here.hostname,
-    hostIdentity: here.hostIdentity,
-    ownerGone: (row) => !isAlive(row.pid),
-  }) !== "gone";
+  if (placedHere(run, here)) return isAlive(run.pid);
+  return judgeOwnerForCancel(run, here) === "live_elsewhere";
 }
 
 /**
  * a serve-owned run's pid is the serve process, so stopping it would shut down
- * the server; a dead owner on this host only has its row completed; another
- * host's pid says nothing, so it counts as live
+ * the server; a dead owner on this host only has its row completed
  */
 export function splitServeOwnedRuns(
   runs: readonly ActiveRun[],
@@ -407,27 +405,26 @@ export function splitServeOwnedRuns(
   return { cancellable, serveOwned };
 }
 
-export interface OtherContainerMethodRun {
+/** a stale run cancel settles itself, output included, which a reap would hide */
+export function settledByCancel(run: ActiveRun, here: ProcessHost): boolean {
+  return !placedHere(run, here) && !isOtherHostServeRun(run, here);
+}
+
+export interface MethodRunElsewhere {
   run: ActiveRun;
   reason: string;
 }
 
-/** a run live in another container can only be cancelled there */
-export function splitOtherContainerRuns(
+/** a run live in another container or on another host can only be cancelled there */
+export function splitRunsElsewhere(
   runs: readonly ActiveRun[],
   liveness: OwnerLiveness = localOwnerLiveness(),
-): { cancellable: ActiveRun[]; elsewhere: OtherContainerMethodRun[] } {
+): { cancellable: ActiveRun[]; elsewhere: MethodRunElsewhere[] } {
   const cancellable: ActiveRun[] = [];
-  const elsewhere: OtherContainerMethodRun[] = [];
+  const elsewhere: MethodRunElsewhere[] = [];
   for (const run of runs) {
-    if (
-      run.placementFrom(liveness) === "other_namespace" &&
-      judgeOwner(run, liveness) === "live"
-    ) {
-      elsewhere.push({
-        run,
-        reason: otherContainerAdvice(secondsUntilOwnerExpires(run)),
-      });
+    if (judgeOwnerForCancel(run, liveness) === "live_elsewhere") {
+      elsewhere.push({ run, reason: elsewhereAdvice(run, liveness) });
     } else {
       cancellable.push(run);
     }
@@ -585,12 +582,14 @@ function sharedRunFields(run: ActiveRun) {
     : { kind: "method", ...methodRunFields(run) };
 }
 
-/** runs a live owner's stop also ends; a dead owner's are settled, not stopped */
+/** runs a live owner's stop also ends: only a process here is ever stopped */
 function liveSameProcessRuns(
   runs: readonly ActiveRun[],
   runningRows: readonly ActiveRun[],
 ): ActiveRun[] {
-  return sameProcessRuns(runs, runningRows).filter((row) => ownerMayLive(row));
+  return sameProcessRuns(runs, runningRows).filter((row) =>
+    placedHere(row) && isProcessAlive(row.pid)
+  );
 }
 
 function warnSameProcess(
@@ -671,6 +670,15 @@ function reportAlongside(
   for (const { run, because } of left) {
     if (because === "workflow_run") {
       const name = run.workflowName ?? "unknown";
+      if (run.placementFrom(localOwnerLiveness()) === "other_host") {
+        logger
+          .warn`  workflow ${name} (${run.id}): run doctor leaves a run of another host alone`;
+        // a plain message, so the command is not quoted as interpolated values
+        logger.warn(
+          `    To settle it: swamp workflow cancel --run ${run.id}`,
+        );
+        continue;
+      }
       logger
         .warn`  workflow ${name} (${run.id}): a method run cancel does not settle a workflow run`;
       continue;
@@ -859,12 +867,11 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
       };
 
       try {
-        // left running: this cancel settles its output, which a reap would hide
         const here = localOwnerLiveness();
         runTracker.reapStaleRuns(
           DEFAULT_STALE_TTL_MS,
           undefined,
-          (run) => run.placementFrom(here) === "other_namespace",
+          (run) => settledByCancel(run, here),
         );
 
         if (options.all) {
@@ -873,7 +880,7 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
             runningRows.filter((r) => r.runKind === "model_method"),
             runningRows,
           );
-          const { cancellable, elsewhere } = splitOtherContainerRuns(localRuns);
+          const { cancellable, elsewhere } = splitRunsElsewhere(localRuns);
           const skipped = serveOwned.map(skippedFields);
           const notCancelled = elsewhere.map(({ run, reason }) => ({
             ...methodRunFields(run),
@@ -1030,7 +1037,7 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
           );
         }
 
-        const [refused] = splitOtherContainerRuns([latest]).elsewhere;
+        const [refused] = splitRunsElsewhere([latest]).elsewhere;
         if (refused !== undefined) throw notCancelledError(refused);
 
         const alsoStopped = liveSameProcessRuns([latest], runningRows);

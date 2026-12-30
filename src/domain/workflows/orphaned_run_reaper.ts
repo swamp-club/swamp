@@ -205,6 +205,8 @@ export interface OwnerLiveness {
   /** processHostIdentity(), which tells containers sharing a hostname apart */
   readonly hostIdentity: string;
   readonly instanceId?: string;
+  /** see ProcessHost */
+  ranHere?(pid: number, startTime: string): boolean;
   isDead(pid: number): boolean;
   /** judges a row by its owner's start time too; absent, the pid alone decides */
   ownerGone?(row: TrackedOwnerRow): boolean;
@@ -226,6 +228,7 @@ export function judgeOwner(
   return judgeTrackedOwner(tracked, {
     hostname: liveness.hostname,
     hostIdentity: liveness.hostIdentity,
+    ...(liveness.ranHere ? { ranHere: liveness.ranHere } : {}),
     ...(liveness.instanceId !== undefined
       ? { instanceId: liveness.instanceId }
       : {}),
