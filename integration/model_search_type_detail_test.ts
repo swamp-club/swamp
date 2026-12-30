@@ -335,3 +335,35 @@ Deno.test("Integration: the behavior search picker preview still shows the selec
     });
   });
 });
+
+Deno.test("Integration: the picker preview of an auto-created behavior shows that one, not a models/ behavior of its name", async () => {
+  await withRegisteredTypes(["hand", "auto"], async ([hand, auto]) => {
+    await withRepo(async (dir) => {
+      const autoDir = join(dir, ".swamp", "auto-definitions");
+      const repo = new YamlDefinitionRepository(
+        dir,
+        undefined,
+        undefined,
+        autoDir,
+      );
+      const byHand = Definition.create({ name: "shared" });
+      await repo.save(hand, byHand);
+      const byRun = Definition.create({ name: "shared" });
+      await new YamlDefinitionRepository(dir, undefined, autoDir, false)
+        .save(auto, byRun);
+      const { preview } = await createModelSearchFetchers(repo, "behavior");
+
+      const [found] = await repo.findAutoDefinitions();
+      const item = {
+        id: found.definition.id,
+        name: found.definition.name,
+        type: found.type.normalized,
+      };
+      assertEquals(
+        (await preview({ ...item, autoCreated: true })).id,
+        byRun.id,
+      );
+      assertEquals((await preview(item)).id, byHand.id);
+    });
+  });
+});

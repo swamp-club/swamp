@@ -174,8 +174,8 @@ auto-definitions, the ones running a method by type creates
 A definition under `models/` shadows an auto-definition with its id, or one an
 older swamp left under its name (swamp-club#6580), as every lookup does, and of auto-definitions sharing an id the one `findById`
 reads is listed, so the index and the firing see the same definition. The
-trigger service watches the same set. `behavior search` still lists only
-`models/` (swamp-club#6152).
+trigger service watches the same set. `behavior search --state` searches it too,
+and plain `behavior search` with `--auto` (swamp-club#6152).
 
 A transition can arrive without the timer service seeing it: a person's run
 through serve, or a CLI run in another checkout of the same datastore. The next

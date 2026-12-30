@@ -244,6 +244,8 @@ export interface ModelDeletePayload {
 export interface ModelSearchPayload {
   query?: string;
   includeInternal?: boolean;
+  /** also behaviors created by running a type; a search by state always does */
+  includeAuto?: boolean;
   /** only behaviors in one of these lifecycle states; experimental */
   state?: string[];
   /** with state, runs adopt where the caller may run the behavior */
@@ -1999,7 +2001,10 @@ export interface ModelSearchItem {
   description?: string;
   tags?: Record<string, string>;
   /** the serve's repo's registered workspace name; never its folder */
-  workspace?: string; /** present only on a search filtered by state */
+  workspace?: string;
+  /** made by running its type by name, so it has no file under models/ */
+  autoCreated?: true;
+  /** present only on a search filtered by state */
   lifecycle?: {
     /** null when the state cannot be determined; reason says why */
     state: string | null;
@@ -2011,6 +2016,11 @@ export interface ModelSearchItem {
       | "lifecycle_not_selected"
       | "lifecycle_type_unloaded"
       | "adopt_not_permitted";
+    /**
+     * with lifecycle_transition_lost, the move that has no record: its run may
+     * still be in progress
+     */
+    pending?: { method: string; from: string; to: string; startedAt: string };
   };
 }
 
@@ -2019,6 +2029,16 @@ type SearchScopeWarning =
   | {
     readonly code: "undeclared_lifecycle_state";
     readonly state: string;
+  }
+  | {
+    /** behaviors created by running a type, which adopt never runs for */
+    readonly code: "adopt_left_out_auto";
+    readonly count: number;
+  }
+  | {
+    /** types of such behaviors whose states cannot be read here */
+    readonly code: "types_not_installed";
+    readonly types: readonly string[];
   }
   | {
     readonly code: "contradictory_workspace_filters";
@@ -2055,6 +2075,8 @@ export interface ModelSearchData {
   warnings?: SearchScopeWarning[];
   /** the --state filter applied, so an empty result can say so */
   state?: string[];
+  /** auto-definitions were searched too; absent from an older serve's reply */
+  includesAuto?: true;
 }
 
 export interface ModelSearchReply {

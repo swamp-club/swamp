@@ -51,6 +51,8 @@ export interface ModelSearchItem {
   tags?: Record<string, string>;
   /** the current repo's registered name; never its folder */
   workspace?: string;
+  /** made by running its type by name, so it has no file under models/ */
+  autoCreated?: true;
   /** present only on a search filtered by state */
   lifecycle?: BehaviorLifecycleState;
 }
@@ -64,6 +66,8 @@ export interface ModelSearchData {
   warnings?: SearchScopeWarning[];
   /** the --state filter applied, so an empty result can say so */
   state?: string[];
+  /** auto-definitions were searched too; absent from an older serve's reply */
+  includesAuto?: true;
 }
 
 export type ModelSearchEvent =
@@ -71,18 +75,27 @@ export type ModelSearchEvent =
   | { kind: "completed"; data: ModelSearchData }
   | { kind: "error"; error: SwampError };
 
+export interface ModelSearchDefinition {
+  definition: {
+    id: string;
+    name: string;
+    description?: string;
+    tags?: Record<string, string>;
+  };
+  type: { normalized: string };
+}
+
 export interface ModelSearchDeps {
-  findAllGlobal(): Promise<
-    Array<{
-      definition: {
-        id: string;
-        name: string;
-        description?: string;
-        tags?: Record<string, string>;
-      };
-      type: { normalized: string };
-    }>
-  >;
+  findAllGlobal(): Promise<ModelSearchDefinition[]>;
+  /**
+   * called only with state or includeAuto; "lifecycle" is those of types that
+   * may carry a lifecycle, since no other can be in a state
+   */
+  findAutoDefinitions?: (
+    scope: "all" | "lifecycle",
+  ) => Promise<ModelSearchDefinition[]>;
+  /** called only for a search filtered by state, which cannot read theirs */
+  autoTypesNotInstalled?: () => Promise<readonly string[]>;
   isInternalType?: (type: string) => boolean;
   currentWorkspace?: () => Promise<BehaviorWorkspace | undefined>;
   /** left out over serve, so a remote caller never learns the host's other workspaces */
@@ -99,6 +112,8 @@ export interface ModelSearchInput {
   /** what warnings read, when the picker filters the typed text itself; defaults to query */
   scopeQuery?: string;
   includeInternal?: boolean;
+  /** also searches auto-definitions; a search by state always does */
+  includeAuto?: boolean;
   /** keeps only behaviors in one of these states; unknown selects undeterminable ones */
   state?: readonly string[];
   /** runs adopt for behaviors with no record; only with state */
@@ -140,7 +155,9 @@ async function withStates(
   every: readonly ModelSearchStateItem[],
   state: readonly string[],
   adopt: boolean | undefined,
-): Promise<{ items: ModelSearchStateItem[]; undeclared: string[] }> {
+): Promise<
+  { items: ModelSearchStateItem[]; undeclared: string[]; adoptLeftOut: number }
+> {
   if (deps.lifecycleStates === undefined) {
     throw new Error("a search filtered by state needs lifecycleStates");
   }
@@ -149,8 +166,9 @@ async function withStates(
     name: item.name,
     type: item.type,
     tags: item.tags ?? {},
+    ...(item.autoCreated ? { autoCreated: true as const } : {}),
   }));
-  const { states, undeclared } = await deps.lifecycleStates(
+  const { states, undeclared, adoptLeftOut = 0 } = await deps.lifecycleStates(
     definitions,
     {
       states: state,
@@ -170,6 +188,7 @@ async function withStates(
       return lifecycle === undefined ? [] : [{ ...item, lifecycle }];
     }),
     undeclared,
+    adoptLeftOut,
   };
 }
 
@@ -184,17 +203,30 @@ export async function* modelSearch(
     (async function* () {
       yield { kind: "resolving" };
 
-      const [allResults, workspace, registered] = await Promise.all([
-        deps.findAllGlobal(),
-        lookUpCurrentWorkspace(ctx, deps.currentWorkspace),
-        lookUpRegisteredWorkspaceNames(ctx, deps.registeredWorkspaceNames),
-      ]);
+      const includesAuto = (input.includeAuto || input.state !== undefined) &&
+        deps.findAutoDefinitions !== undefined;
+      const [primary, auto, notInstalled, workspace, registered] = await Promise
+        .all([
+          deps.findAllGlobal(),
+          includesAuto
+            ? deps.findAutoDefinitions!(
+              input.state === undefined ? "all" : "lifecycle",
+            )
+            : [],
+          input.state === undefined ? [] : deps.autoTypesNotInstalled?.() ?? [],
+          lookUpCurrentWorkspace(ctx, deps.currentWorkspace),
+          lookUpRegisteredWorkspaceNames(ctx, deps.registeredWorkspaceNames),
+        ]);
+      const allResults: Array<ModelSearchDefinition & { auto?: true }> = [
+        ...primary,
+        ...auto.map((found) => ({ ...found, auto: true as const })),
+      ];
       const scope = parseBehaviorQuery(input.scopeQuery ?? input.query ?? "");
       const visible = input.includeInternal || !deps.isInternalType
         ? allResults
         : allResults.filter((r) => !deps.isInternalType!(r.type.normalized));
       const items: ModelSearchStateItem[] = visible.map(
-        ({ definition, type }) => ({
+        ({ definition, type, auto }) => ({
           id: definition.id,
           name: definition.name,
           type: type.normalized,
@@ -203,6 +235,7 @@ export async function* modelSearch(
             : {}),
           tags: { ...(definition.tags ?? {}) },
           ...(workspace !== undefined ? { workspace: workspace.name } : {}),
+          ...(auto ? { autoCreated: true as const } : {}),
         }),
       );
       const matched = filterModelSearchItems(items, input.query);
@@ -227,6 +260,18 @@ export async function* modelSearch(
               code: "undeclared_lifecycle_state" as const,
               state,
             })),
+            ...(filtered !== undefined && filtered.adoptLeftOut > 0
+              ? [{
+                code: "adopt_left_out_auto" as const,
+                count: filtered.adoptLeftOut,
+              }]
+              : []),
+            ...(notInstalled.length > 0
+              ? [{
+                code: "types_not_installed" as const,
+                types: [...notInstalled],
+              }]
+              : []),
             ...searchScopeWarnings({
               workspaceFilters: scope.workspaces,
               terms: scope.terms,
@@ -241,6 +286,7 @@ export async function* modelSearch(
             }),
           ],
           ...(input.state === undefined ? {} : { state: [...input.state] }),
+          ...(includesAuto ? { includesAuto: true as const } : {}),
         },
       };
     })(),

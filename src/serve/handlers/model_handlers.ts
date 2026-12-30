@@ -129,6 +129,7 @@ import {
 } from "../../libswamp/models/search.ts";
 import {
   createLifecycleStatesDeps,
+  lifecycleTypes,
   lookUpLifecycleStates,
 } from "../../libswamp/models/lifecycle_states.ts";
 import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
@@ -1832,25 +1833,41 @@ export async function handleModelSearch(
     const canonical = canonicalResources(ctx);
     const resourcesOf = (id: string, name: string, type: string) =>
       canonical.model(id, name, type);
+    const { definitionRepo } = ctx.repoContext;
+    const readable = (
+      found: readonly { definition: Definition; type: ModelType }[],
+    ) =>
+      filterByResources(
+        [...found],
+        (r) =>
+          resourcesOf(r.definition.id, r.definition.name, r.type.normalized),
+        socket,
+        principal,
+        "read",
+        ctx,
+      );
     const deps: ModelSearchDeps = {
       // with a state filter, the lookup, adopt and the undeclared-state
       // warning must see only what this principal may read
       findAllGlobal: state === undefined
-        ? () => ctx.repoContext.definitionRepo.findAllGlobal()
-        : async () =>
-          await filterByResources(
-            await ctx.repoContext.definitionRepo.findAllGlobal(),
-            (r) =>
-              resourcesOf(
-                r.definition.id,
-                r.definition.name,
-                r.type.normalized,
-              ),
-            socket,
-            principal,
-            "read",
-            ctx,
+        ? () => definitionRepo.findAllGlobal()
+        : async () => await readable(await definitionRepo.findAllGlobal()),
+      findAutoDefinitions: async (scope) =>
+        await readable(
+          await definitionRepo.findAutoDefinitions(
+            scope === "all" ? undefined : lifecycleTypes(),
           ),
+        ),
+      // read from definitions, as a folder name alone would tell this
+      // principal of a type they may not read
+      autoTypesNotInstalled: async () => {
+        const missing = (await definitionRepo.findAutoDefinitionTypes())
+          .filter((type) => !modelRegistry.has(type));
+        const found = await readable(
+          await definitionRepo.findAutoDefinitions(missing),
+        );
+        return [...new Set(found.map((r) => r.type.normalized))];
+      },
       isInternalType: (type: string) => modelRegistry.isInternal(type),
       currentWorkspace: createCurrentWorkspaceLookup(ctx.repoDir),
       ...(state === undefined ? {} : {
@@ -1910,6 +1927,7 @@ export async function handleModelSearch(
       modelSearch(libCtx, deps, {
         query: payload?.query,
         includeInternal: payload?.includeInternal,
+        includeAuto: payload?.includeAuto,
         ...(state === undefined ? {} : { state }),
         ...(payload?.adopt === undefined ? {} : { adopt: payload.adopt }),
       }),

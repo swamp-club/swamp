@@ -38,6 +38,16 @@ export function searchScopeWarningText(
       return `No lifecycle in ${
         place === "server" ? "the server's repo" : "this repo"
       } declares the state "${warning.state}", so no behavior can be in it`;
+    case "adopt_left_out_auto":
+      return `--adopt was not run for ${warning.count} ${
+        warning.count === 1 ? "behavior" : "behaviors"
+      } created by running a type, so a state shown with no record is the initial one`;
+    case "types_not_installed":
+      return `${
+        place === "server" ? "The server's repo" : "This repo"
+      } has behaviors created by running types that are not installed, so their states cannot be read and they are not listed: ${
+        warning.types.join(", ")
+      }`;
     case "contradictory_workspace_filters":
       return `${
         warning.workspaces.map((w) => `workspace:${w}`).join(" and ")

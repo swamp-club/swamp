@@ -31,6 +31,9 @@ Two flags on `behavior search`, and so on its `model search` alias:
   workspaces to the search.
 
 Without either flag the command searches the current repo, as it does today.
+There, `--auto` adds the auto-definitions and `--state` always includes them
+([finding behaviors by lifecycle state](./lifecycle-state-search.md#auto-definitions)).
+Both are refused with either flag.
 
 With either flag the command needs no current repo. It searches only registered
 workspaces, and none of them counts as current. CLI startup leaves the current
@@ -165,7 +168,10 @@ index adapter then changes no rows, since the scan saw only part of the folder.
 Two adapters implement it.
 
 **`DefinitionScanSource`** walks the workspace's definitions live. It reads
-`models/` and leaves out auto-definitions, as today's search does. It can't use
+`models/` and leaves out auto-definitions, as a plain search does. Those are in
+the workspace's datastore, which may be a shared folder or a bucket, and the scan
+never resolves another workspace's datastore. They would also count toward its
+limit on files, over which a workspace is skipped whole. It can't use
 `findAllGlobal` as it stands, which walks every folder with no limit and logs
 one warning per broken file (`collectAllDefinitions`, `readDefinitionEntry`).
 So the scan does its own walk with the same file rules: `.yaml` files and file

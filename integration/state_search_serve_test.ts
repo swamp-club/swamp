@@ -21,6 +21,8 @@ import { join } from "@std/path";
 import { z } from "zod";
 import { modelSearchAction } from "../src/cli/commands/model_search.ts";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
+import { captureLog } from "../src/presentation/renderers/search_list_test_helpers.ts";
+import { ModelSearchReplySchema } from "../src/serve/reply_schemas.ts";
 import { UserError } from "../src/domain/errors.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { GrantBasedAccessDecisionService } from "../src/domain/access/grant_based_access_decision_service.ts";
@@ -41,9 +43,10 @@ import {
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import { validateServerRequest } from "../src/serve/connection.ts";
 import { handleModelSearch } from "../src/serve/handlers/model_handlers.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
-import { initializeTestRepo } from "./test_helpers.ts";
+import { initializeTestRepo, withTerminalStdin } from "./test_helpers.ts";
 import "../src/domain/models/models.ts";
 
 await initializeLogging({});
@@ -142,7 +145,12 @@ interface World {
   adopted: string[];
   search(
     grants: Grant[] | "none",
-    payload: { state?: string[]; adopt?: boolean },
+    payload: {
+      state?: string[];
+      adopt?: boolean;
+      includeAuto?: boolean;
+      query?: string;
+    },
     restricted?: boolean,
   ): Promise<{ type: string; payload: Record<string, unknown> }>;
 }
@@ -402,6 +410,11 @@ for (const sameType of [false, true]) {
 
 async function searchThroughServe(
   data: Record<string, unknown>,
+  options: Record<string, unknown> = {
+    state: "review",
+    adopt: true,
+    json: true,
+  },
 ): Promise<Array<{ type: string; payload?: Record<string, unknown> }>> {
   const requests: Array<{ type: string; payload?: Record<string, unknown> }> =
     [];
@@ -427,10 +440,8 @@ async function searchThroughServe(
       SWAMP_SERVER_URL: undefined,
     }, () =>
       modelSearchAction({
-        state: "review",
-        adopt: true,
+        ...options,
         token: "test-token",
-        json: true,
       }));
   } finally {
     await server.shutdown();
@@ -459,4 +470,186 @@ Deno.test("modelSearchAction: --state through a serve whose reply carries no sta
     UserError,
   );
   assertStringIncludes(error.message, "does not support --state");
+});
+
+/** open-auto and hidden-auto made by a run, and one of a type not installed */
+async function withAutoWorld(fn: (w: World) => Promise<void>): Promise<void> {
+  await withWorld(async (w) => {
+    const { autoDefinitionRepo, definitionRepo } = w.opened.repoContext;
+    const hidden = (await definitionRepo.findByNameGlobal("hidden-plain"))!;
+    for (
+      const [type, name] of [
+        [w.open, "open-auto"],
+        [hidden.type, "hidden-auto"],
+        [ModelType.create("@test/gone-readable"), "open-gone"],
+        [ModelType.create("@test/gone-hidden"), "hidden-gone"],
+      ] as const
+    ) {
+      await autoDefinitionRepo.save(
+        type,
+        Definition.create({ name, globalArguments: {} }),
+      );
+    }
+    await fn(w);
+  });
+}
+
+function dataOf(reply: { payload: Record<string, unknown> }) {
+  return reply.payload.data as {
+    results: Array<{ name: string; autoCreated?: true }>;
+    warnings?: Array<Record<string, unknown>>;
+    includesAuto?: true;
+  };
+}
+
+Deno.test("serve state search: an auto-definition the principal may read is listed and marked, and one they may not is in no row or warning", async () => {
+  await withAutoWorld(async (w) => {
+    const reply = await w.search(READ_OPEN, { state: ["draft", "secret"] });
+    ModelSearchReplySchema.parse(reply.payload);
+    assertEquals(names(reply), ["open-adopt", "open-auto", "open-draft"]);
+    const data = dataOf(reply);
+    assertEquals(
+      data.results.filter((r) => r.autoCreated).map((r) => r.name),
+      ["open-auto"],
+    );
+    assertEquals(data.warnings, [
+      { code: "undeclared_lifecycle_state", state: "secret" },
+      { code: "types_not_installed", types: ["@test/gone-readable"] },
+    ]);
+    const everything = dataOf(
+      await w.search("none", { state: ["draft", "secret"] }),
+    );
+    assertEquals(
+      everything.warnings?.map((warning) => warning.types),
+      [["@test/gone-hidden", "@test/gone-readable"]],
+    );
+  });
+});
+
+Deno.test("serve state search: --adopt never runs for an auto-definition and counts only the readable ones", async () => {
+  await withAutoWorld(async (w) => {
+    const grants = [...READ_OPEN, grant(["run"], "open-*")];
+    const data = dataOf(
+      await w.search(grants, { state: ["draft"], adopt: true }),
+    );
+    assertEquals(w.adopted.includes("open-auto"), false);
+    assertEquals(w.adopted.includes("open-draft"), true);
+    assertEquals(
+      data.warnings?.filter((warning) =>
+        String(warning.code).includes("adopt")
+      ),
+      [{ code: "adopt_left_out_auto", count: 1 }],
+    );
+  });
+});
+
+Deno.test("serve search: includeAuto lists the readable auto-definitions, and without it none is listed", async () => {
+  await withAutoWorld(async (w) => {
+    const found = await w.search(READ_OPEN, { includeAuto: true });
+    assertEquals(dataOf(found).includesAuto, true);
+    assertEquals(names(found).filter((name) => /auto|gone/.test(name)), [
+      "open-auto",
+      "open-gone",
+    ]);
+    const plain = await w.search(READ_OPEN, {});
+    assertEquals("includesAuto" in dataOf(plain), false);
+    assertEquals(names(plain).some((name) => /auto|gone/.test(name)), false);
+  });
+});
+
+Deno.test("modelSearchAction: --auto goes to a serve connection, and a reply that did not search auto-definitions is refused", async () => {
+  const requests = await searchThroughServe(
+    { query: "", results: [], includesAuto: true },
+    { auto: true, json: true },
+  );
+  assertEquals(
+    requests.find((r) => r.type === "model.search")?.payload?.includeAuto,
+    true,
+  );
+  const error = await assertRejects(
+    () =>
+      searchThroughServe({ query: "", results: [] }, {
+        auto: true,
+        json: true,
+      }),
+    UserError,
+  );
+  assertStringIncludes(error.message, "does not support --auto");
+});
+
+Deno.test("modelSearchAction: --state through a serve that leaves auto-definitions out shows the rows and says so", async () => {
+  const reply = {
+    query: "",
+    results: [{
+      id: "id-1",
+      name: "web",
+      type: "command/shell",
+      lifecycle: { state: "review" },
+    }],
+    state: ["review"],
+  };
+  const searchInTerminal = (...args: Parameters<typeof searchThroughServe>) =>
+    withTerminalStdin(() => searchThroughServe(...args));
+  const older = await captureLog(async () => {
+    await searchInTerminal(reply, { state: "review" });
+  });
+  assertEquals(older[0], "web (command/shell) state: review");
+  assertStringIncludes(older[older.length - 1], "upgrade its swamp");
+  const current = await captureLog(async () => {
+    await searchInTerminal({ ...reply, includesAuto: true }, {
+      state: "review",
+    });
+  });
+  assertEquals(current[current.length - 1], "models: 1");
+});
+
+Deno.test("modelSearchAction: a serve's rows keep their auto mark and the lost move's method and start time", async () => {
+  const lines = await captureLog(async () => {
+    await withTerminalStdin(() =>
+      searchThroughServe({
+        query: "",
+        results: [{
+          id: "id-1",
+          name: "web",
+          type: "command/shell",
+          autoCreated: true,
+          lifecycle: {
+            state: null,
+            reason: "lifecycle_transition_lost",
+            pending: {
+              method: "ship",
+              from: "review",
+              to: "done",
+              startedAt: "2026-12-14T00:00:00.000Z",
+            },
+          },
+        }],
+        state: ["unknown"],
+        includesAuto: true,
+      }, { state: "unknown" })
+    );
+  });
+  assertEquals(
+    lines[0],
+    "web (command/shell) (auto) state: unknown (lifecycle_transition_lost) ship started 2026-12-14T00:00:00.000Z; a run may still be in progress",
+  );
+});
+
+Deno.test("serve request: a model.search over the socket keeps includeAuto", () => {
+  const request = {
+    type: "model.search",
+    id: "req-1",
+    payload: { includeAuto: true },
+  };
+  assertEquals(validateServerRequest(request), request as never);
+});
+
+Deno.test("serve reply: a row whose auto mark or pending move is malformed is refused, not printed", () => {
+  const accepts = (row: Record<string, unknown>) =>
+    ModelSearchReplySchema.safeParse({
+      data: { query: "", results: [{ id: "i", name: "n", type: "t", ...row }] },
+    }).success;
+  assertEquals(accepts({ autoCreated: true }), true);
+  assertEquals(accepts({ autoCreated: "yes" }), false);
+  assertEquals(accepts({ lifecycle: { state: null, pending: {} } }), false);
 });

@@ -1266,3 +1266,95 @@ Deno.test("createModelSearchRenderer: non-interactive log without a --state filt
   );
   assertEquals(lines, ["No matching behaviors found"]);
 });
+
+Deno.test("createModelSearchRenderer: log marks an auto-created row and ends with what the search left out", async () => {
+  const renderer = createModelSearchRenderer("log", {}, "behavior", {
+    interactive: false,
+    leftOutNote: "not searched",
+  });
+  for (
+    const [results, expected] of [
+      [
+        [{
+          id: "id-1",
+          name: "web",
+          type: "command/shell",
+          autoCreated: true as const,
+        }],
+        ["web (command/shell) (auto)", "", "behaviors: 1", "not searched"],
+      ],
+      [[], ["No matching behaviors found", "not searched"]],
+    ] as const
+  ) {
+    const lines = await captureLog(() =>
+      renderer.handlers().completed({
+        kind: "completed",
+        data: { query: "", results: [...results] },
+      })
+    );
+    assertEquals(lines, [...expected]);
+  }
+});
+
+Deno.test("createModelSearchRenderer: json carries autoCreated and includesAuto, never the note", async () => {
+  const renderer = createModelSearchRenderer("json", {}, "behavior", {
+    leftOutNote: "not searched",
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        query: "",
+        results: [{
+          id: "id-1",
+          name: "web",
+          type: "command/shell",
+          autoCreated: true,
+        }],
+        includesAuto: true,
+      },
+    })
+  );
+  const printed = lines.join("\n");
+  assertEquals(printed.includes("not searched"), false);
+  const data = JSON.parse(printed);
+  assertEquals(data.includesAuto, true);
+  assertEquals(data.results[0].autoCreated, true);
+});
+
+Deno.test("renderModelResultLine: a picker row marks an auto-created behavior", () => {
+  const row = render(
+    renderModelResultLine({
+      id: "id-1",
+      name: "web",
+      type: "command/shell",
+      autoCreated: true,
+    }),
+  );
+  assertEquals(
+    stripAnsiCode(row.lastFrame() ?? ""),
+    "web (command/shell) (auto)",
+  );
+  row.unmount();
+});
+
+Deno.test("modelSearchStateText: a lost move names its method and start time and says a run may still be in progress", () => {
+  assertEquals(
+    modelSearchStateText({
+      id: "id-1",
+      name: "web",
+      type: "command/shell",
+      lifecycle: {
+        state: null,
+        reason: "lifecycle_transition_lost",
+        pending: {
+          method: "finish",
+          from: "review",
+          to: "done",
+          startedAt: "2026-12-14T00:00:00.000Z",
+        },
+      },
+    }),
+    "state: unknown (lifecycle_transition_lost) finish started 2026-12-14T00:00:00.000Z; a run may still be in progress",
+  );
+});

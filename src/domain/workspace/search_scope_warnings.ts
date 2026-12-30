@@ -32,6 +32,16 @@ export type SearchScopeWarning =
     readonly state: string;
   }
   | {
+    /** behaviors created by running a type, which adopt never runs for */
+    readonly code: "adopt_left_out_auto";
+    readonly count: number;
+  }
+  | {
+    /** types of such behaviors whose states cannot be read here */
+    readonly code: "types_not_installed";
+    readonly types: readonly string[];
+  }
+  | {
     readonly code: "contradictory_workspace_filters";
     readonly workspaces: readonly string[];
   }
@@ -188,6 +198,14 @@ const SearchScopeWarningSchema = z.discriminatedUnion("code", [
   z.object({
     code: z.literal("undeclared_lifecycle_state"),
     state: z.string(),
+  }),
+  z.object({
+    code: z.literal("adopt_left_out_auto"),
+    count: z.number().int().positive(),
+  }),
+  z.object({
+    code: z.literal("types_not_installed"),
+    types: z.array(z.string()).min(1),
   }),
   z.object({
     code: z.literal("contradictory_workspace_filters"),

@@ -28,6 +28,7 @@ import {
 import { ensureDir } from "@std/fs";
 import { basename, dirname, join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
+import fc from "fast-check";
 import { z } from "zod";
 import { createAutoDefinitionLock } from "./auto_definition_lock.ts";
 import { YamlDefinitionRepository } from "./yaml_definition_repository.ts";
@@ -5313,4 +5314,160 @@ Deno.test({
       ]);
     });
   },
+});
+
+const otherAutoType = ModelType.create("test/other");
+
+async function withReadsOf(
+  fn: (paths: string[]) => Promise<void>,
+  onRead: (path: string) => void = () => {},
+): Promise<void> {
+  const original = Deno.readTextFile;
+  const paths: string[] = [];
+  Deno.readTextFile = (path, options) => {
+    paths.push(basename(String(path)));
+    onRead(String(path));
+    return original(path, options);
+  };
+  try {
+    await fn(paths);
+  } finally {
+    Deno.readTextFile = original;
+  }
+}
+
+Deno.test("YamlDefinitionRepository.findAutoDefinitions: lists for every type exactly the auto-definitions findAllIncludingAuto lists", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(
+        fc.record({
+          name: fc.constantFrom("a", "b", "c"),
+          other: fc.boolean(),
+          auto: fc.boolean(),
+          sharedId: fc.boolean(),
+        }),
+        { maxLength: 8 },
+      ),
+      async (files) => {
+        await withTempDir(async (dir) => {
+          const { repo, autoRepo } = autoListingRepos(dir);
+          const shared = createTestDefinition("a");
+          for (const file of files) {
+            const made = createTestDefinition(file.name);
+            await (file.auto ? autoRepo : repo).save(
+              file.other ? otherAutoType : testType,
+              file.sharedId
+                ? Definition.fromData({ ...shared.toData(), name: file.name })
+                : made,
+            );
+          }
+          const listed = await repo.findAutoDefinitions();
+          for (const type of [testType, otherAutoType]) {
+            const primary = (await repo.findAll(type)).length;
+            const expected = (await repo.findAllIncludingAuto(type))
+              .slice(primary).map((d) => [d.name, d.id]);
+            const ofType = listed
+              .filter((found) => found.type.normalized === type.normalized)
+              .map((found) => [found.definition.name, found.definition.id]);
+            assertEquals(ofType, expected);
+          }
+        });
+      },
+    ),
+    { numRuns: 60 },
+  );
+});
+
+Deno.test("YamlDefinitionRepository.findAutoDefinitions: opens only the files of the types asked for", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, autoRepo } = autoListingRepos(dir);
+    await repo.save(otherAutoType, createTestDefinition("primary-other"));
+    await autoRepo.save(testType, createTestDefinition("wanted"));
+    await autoRepo.save(otherAutoType, createTestDefinition("not-wanted"));
+    await withReadsOf(async (paths) => {
+      const found = await repo.findAutoDefinitions([testType]);
+      assertEquals(found.map((f) => [f.definition.name, f.auto]), [
+        ["wanted", true],
+      ]);
+      assertEquals(paths, ["wanted.yaml"]);
+    });
+  });
+});
+
+Deno.test({
+  name:
+    "YamlDefinitionRepository.findAutoDefinitionTypes: names the types with a regular file of their own, opening none",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const { repo, autoRepo, secondaryDir } = autoListingRepos(dir);
+      await autoRepo.save(testType, createTestDefinition("made-by-a-run"));
+      const linkedDir = join(secondaryDir, "test", "linked");
+      await ensureDir(linkedDir);
+      await ensureDir(join(secondaryDir, "test", "empty"));
+      await Deno.symlink(
+        join(secondaryDir, testType.toDirectoryPath(), "made-by-a-run.yaml"),
+        join(linkedDir, "linked.yaml"),
+        { type: "file" },
+      );
+      await withReadsOf(async (paths) => {
+        const types = await repo.findAutoDefinitionTypes();
+        assertEquals(types.map((t) => t.normalized), [testType.normalized]);
+        assertEquals(paths, []);
+      });
+    });
+  },
+});
+
+Deno.test("YamlDefinitionRepository: an auto-definition deleted while it is being listed is left out without a broken-file warning", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, autoRepo } = autoListingRepos(dir);
+    const walks = {
+      findAutoDefinitions: () => repo.findAutoDefinitions(),
+      findAllIncludingAutoGlobal: () => repo.findAllIncludingAutoGlobal(),
+    };
+    for (const [name, walk] of Object.entries(walks)) {
+      await autoRepo.save(testType, createTestDefinition("gone"));
+      await autoRepo.save(testType, createTestDefinition("kept"));
+      let names: string[] = [];
+      const warnings = await captureUnreadableWarnings(
+        () =>
+          withReadsOf(
+            async () => {
+              names = (await walk()).map((found) => found.definition.name);
+            },
+            (path) => {
+              if (basename(path) === "gone.yaml") Deno.removeSync(path);
+            },
+          ),
+        [],
+      );
+      assertEquals([name, names, warnings], [name, ["kept"], []]);
+    }
+  });
+});
+
+Deno.test("YamlDefinitionRepository.findAutoDefinitions: warns about a broken auto-definition, not again about a broken file in models/", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, autoRepo, secondaryDir } = autoListingRepos(dir);
+    await autoRepo.save(testType, createTestDefinition("good"));
+    await ensureDir(join(dir, "models", testType.toDirectoryPath()));
+    for (
+      const [root, name] of [[join(dir, "models"), "primary"], [
+        secondaryDir,
+        "auto",
+      ]]
+    ) {
+      await Deno.writeTextFile(
+        join(root, testType.toDirectoryPath(), `broken-${name}.yaml`),
+        "id: [",
+      );
+    }
+    const warnings = await captureUnreadableWarnings(async () => {
+      const found = await repo.findAutoDefinitions();
+      assertEquals(found.map((f) => f.definition.name), ["good"]);
+    }, []);
+    assertEquals(warnings.length, 1);
+    assertStringIncludes(warnings[0], "broken-auto.yaml");
+  });
 });

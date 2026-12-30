@@ -38,7 +38,11 @@ They exist for data ownership boundaries — giving behavior data a home without
 requiring a hand-authored definition file.
 
 - Not git-tracked (local runtime state)
-- Not visible in `swamp behavior search` or `swamp behavior list` (by design)
+- Left out of plain `swamp behavior search` and `list`, which would otherwise
+  fill up with them; `--auto` includes them, and `--state` always does. Such a
+  result has `autoCreated: true`
+- A name runs the behavior under `models/` when an older swamp left both under
+  it; `swamp doctor datastores` lists such pairs
 - Findable by name for `behavior get`, `behavior run`, workflows
 - `swamp behavior get` shows `Auto-created: yes` for these definitions
 - Synced via datastores when configured (shared across team)

@@ -695,3 +695,100 @@ Deno.test("modelSearch: with state, copies of one type sharing an id each show t
     modelRegistry.invalidateType(type);
   }
 });
+
+const AUTO_RESULTS = [
+  {
+    definition: { id: "auto-1", name: "made-by-a-run" },
+    type: { normalized: "aws/ec2-instance" },
+  },
+  {
+    definition: { id: "auto-2", name: "token-made-by-a-run" },
+    type: { normalized: "swamp/server-token" },
+  },
+];
+
+async function searchWithAuto(
+  input: Parameters<typeof modelSearch>[2],
+  overrides: Partial<ModelSearchDeps> = {},
+) {
+  const scopes: string[] = [];
+  const events = await collect<ModelSearchEvent>(
+    modelSearch(
+      createLibSwampContext(),
+      makeDeps({
+        findAutoDefinitions: (scope) => {
+          scopes.push(scope);
+          return Promise.resolve(AUTO_RESULTS);
+        },
+        autoTypesNotInstalled: () => {
+          scopes.push("not-installed");
+          return Promise.resolve(["test/gone"]);
+        },
+        isInternalType: (type) => INTERNAL_TYPES.has(type),
+        ...overrides,
+      }),
+      input,
+    ),
+  );
+  const done = events.find((e) => e.kind === "completed");
+  if (done?.kind !== "completed") throw new Error("no completed event");
+  return { data: done.data, scopes };
+}
+
+Deno.test("modelSearch: without state or includeAuto, no auto-definition is listed or looked for", async () => {
+  const { data, scopes } = await searchWithAuto({});
+  assertEquals(scopes, []);
+  assertEquals(data.results.map((r) => r.id), ["def-1", "def-2"]);
+  assertEquals("includesAuto" in data, false);
+  assertEquals(data.results.some((r) => "autoCreated" in r), false);
+});
+
+Deno.test("modelSearch: includeAuto lists the auto-definitions of every type, marked, and the query filters them", async () => {
+  const { data, scopes } = await searchWithAuto({
+    includeAuto: true,
+    query: "made-by",
+  });
+  assertEquals(scopes, ["all"]);
+  assertEquals(data.includesAuto, true);
+  assertEquals(data.results.map((r) => [r.id, r.autoCreated]), [
+    ["auto-1", true],
+  ]);
+});
+
+Deno.test("modelSearch: includeAuto lists an auto-definition of an internal type only with includeInternal", async () => {
+  const { data } = await searchWithAuto({
+    includeAuto: true,
+    includeInternal: true,
+    query: "made-by",
+  });
+  assertEquals(data.results.map((r) => r.id), ["auto-1", "auto-2"]);
+});
+
+Deno.test("modelSearch: with state, auto-definitions of types that may carry a lifecycle are looked up, and types not installed are named", async () => {
+  const { data, scopes } = await searchWithAuto({ state: ["draft"] }, {
+    lifecycleStates: (definitions, input) => {
+      assertEquals(
+        definitions.map((d) => [d.id, d.autoCreated]),
+        [["def-1", undefined], ["def-2", undefined], ["auto-1", true]],
+      );
+      assertEquals(input.allDefinitions?.some((d) => d.id === "auto-1"), true);
+      return Promise.resolve({
+        states: new Map([[definitions[2], {
+          state: "draft",
+          noRecord: true as const,
+        }]]),
+        undeclared: [],
+        adoptLeftOut: 1,
+      });
+    },
+  });
+  assertEquals(scopes.toSorted(), ["lifecycle", "not-installed"]);
+  assertEquals(data.includesAuto, true);
+  assertEquals(data.results.map((r) => [r.id, r.autoCreated]), [
+    ["auto-1", true],
+  ]);
+  assertEquals(data.warnings, [
+    { code: "adopt_left_out_auto", count: 1 },
+    { code: "types_not_installed", types: ["test/gone"] },
+  ]);
+});

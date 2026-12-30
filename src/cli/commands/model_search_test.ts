@@ -258,3 +258,14 @@ Deno.test("modelSearchCommand: --state and --adopt are shown in help", async () 
     assertEquals(option?.hidden ?? false, false, name);
   }
 });
+
+Deno.test("modelSearchAction: --auto is refused with --all-workspaces and with --workspace", async () => {
+  const { modelSearchAction } = await import("./model_search.ts");
+  for (const scope of [{ allWorkspaces: true }, { workspace: ["infra"] }]) {
+    const error = await assertRejects(
+      () => modelSearchAction({ auto: true, ...scope }),
+      UserError,
+    );
+    assertStringIncludes(error.message, "--auto cannot be combined");
+  }
+});

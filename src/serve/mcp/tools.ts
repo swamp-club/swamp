@@ -719,6 +719,9 @@ export const MCP_TOOLS: readonly McpTool[] = [
       adopt: z.boolean().optional().describe(
         "With state, a behavior with no record takes the state its lifecycle's adopt reports, where your token may run it.",
       ),
+      includeAuto: z.boolean().optional().describe(
+        "Also search behaviors created by running a type; a search by state always does.",
+      ),
       workspace: workspaceArg,
     }),
     annotations: READ,
@@ -728,6 +731,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
           ...(typeof args.query === "string" && { query: args.query }),
           ...(Array.isArray(args.state) && { state: args.state }),
           ...(typeof args.adopt === "boolean" && { adopt: args.adopt }),
+          ...(typeof args.includeAuto === "boolean" &&
+            { includeAuto: args.includeAuto }),
         });
         if (!reply.ok) return refusedBehaviorList(reply);
         const results = listOf(reply.payload, "results");
@@ -1202,6 +1207,14 @@ function mcpScopeWarningText(
   switch (warning.code) {
     case "undeclared_lifecycle_state":
       return `No lifecycle this endpoint answers for declares the state "${warning.state}", so no behavior can be in it`;
+    case "adopt_left_out_auto":
+      return `adopt was not run for ${warning.count} ${
+        warning.count === 1 ? "behavior" : "behaviors"
+      } created by running a type, so a state shown with no record is the initial one`;
+    case "types_not_installed":
+      return `Behaviors of these types are left out, because the types are not installed and their states cannot be read: ${
+        warning.types.join(", ")
+      }`;
     case "contradictory_workspace_filters":
       return `${
         warning.workspaces.map((w) => `workspace:${w}`).join(" and ")

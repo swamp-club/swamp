@@ -23,9 +23,9 @@ task:
   YAML with both.
 - `behaviorType` requires `behaviorName` to name the auto-created definition.
 - Auto-created definitions are stored in `.swamp/auto-definitions/` and exist
-  for data ownership boundaries. They are not visible in `swamp behavior search`
-  or `swamp behavior list` (by design). Use `swamp behavior get <name>` to
-  inspect them.
+  for data ownership boundaries. Plain `swamp behavior search` and `list` leave
+  them out; add `--auto` to include them. Use `swamp behavior get <name>` to
+  inspect one.
 - Inputs are routed between global args and method args using the type's schemas
   (method args take precedence on ambiguous keys).
 - A step that gives any global argument must give all it needs: ones it leaves

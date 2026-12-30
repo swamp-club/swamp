@@ -56,6 +56,14 @@ const LIFECYCLE: LifecycleDefinition = {
   },
 };
 
+/** the move withWorld's lost intents name */
+const PENDING = {
+  method: "finish",
+  from: "review",
+  to: "done",
+  startedAt: "2026-12-14T00:00:00.000Z",
+};
+
 function newType(label: string): ModelType {
   return ModelType.create(
     `@test/state-${label}-${crypto.randomUUID().slice(0, 8)}`,
@@ -85,6 +93,10 @@ interface World {
     mayAdopt?: (name: string) => boolean,
   ): Promise<Record<string, BehaviorLifecycleState>>;
   adopted: string[];
+  /** the d-* behaviors' states with adopt, every definition auto-created */
+  adoptForAuto(
+    states: string[],
+  ): Promise<{ adopting: unknown[]; leftOut?: number }>;
 }
 
 /** every state class in one repo; ids are mapped back to names */
@@ -196,6 +208,19 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
           [...found.states].map(([d, state]) => [d.name, state]),
         );
       },
+      adoptForAuto: async (states) => {
+        const found = await lookUpLifecycleStates(
+          deps,
+          definitions.map((d) => ({ ...d, autoCreated: true as const })),
+          { states, adopt: true, mayAdopt: () => true },
+        );
+        return {
+          adopting: [...found.states]
+            .filter(([d]) => d.name.startsWith("d-"))
+            .map(([d, state]) => [d.name, state]),
+          leftOut: found.adoptLeftOut,
+        };
+      },
     });
   } finally {
     for (const type of [own, plain, attached, refused, adopting]) {
@@ -235,8 +260,16 @@ Deno.test("lookUpLifecycleStates: unknown carries each reason, and a lifecycle-l
     assertEquals(await w.states(["unknown"]), {
       "a-owner": { state: null, reason: "lifecycle_changed" },
       "a-gone": { state: null, reason: "lifecycle_changed" },
-      "a-lost": { state: null, reason: "lifecycle_transition_lost" },
-      "a-firstlost": { state: null, reason: "lifecycle_transition_lost" },
+      "a-lost": {
+        state: null,
+        reason: "lifecycle_transition_lost",
+        pending: PENDING,
+      },
+      "a-firstlost": {
+        state: null,
+        reason: "lifecycle_transition_lost",
+        pending: PENDING,
+      },
       "other-1": { state: null, reason: "lifecycle_not_selected" },
       "c-refused": { state: null, reason: "lifecycle_invalid" },
     });
@@ -251,8 +284,16 @@ Deno.test("lookUpLifecycleStates: with adopt, adopt gives a behavior with no rec
       "a-norecord": { state: "draft", noRecord: true },
       "a-owner": { state: null, reason: "lifecycle_changed" },
       "a-gone": { state: null, reason: "lifecycle_changed" },
-      "a-lost": { state: null, reason: "lifecycle_transition_lost" },
-      "a-firstlost": { state: null, reason: "lifecycle_transition_lost" },
+      "a-lost": {
+        state: null,
+        reason: "lifecycle_transition_lost",
+        pending: PENDING,
+      },
+      "a-firstlost": {
+        state: null,
+        reason: "lifecycle_transition_lost",
+        pending: PENDING,
+      },
       "sel-1": { state: "draft", noRecord: true },
       "other-1": { state: null, reason: "lifecycle_not_selected" },
       "c-refused": { state: null, reason: "lifecycle_invalid" },
@@ -435,4 +476,17 @@ Deno.test("lookUpLifecycleStates: undeclared states speak for every behavior giv
   });
   assertEquals(narrowed.undeclared, []);
   assertEquals(narrowed.states.size, 0);
+});
+
+Deno.test("lookUpLifecycleStates: with adopt, an auto-created behavior keeps its initial state, its adopt never runs, and it is counted", async () => {
+  await withWorld(async (w) => {
+    assertEquals(await w.adoptForAuto(["review", "draft", "unknown"]), {
+      adopting: ["d-adopted", "d-broken", "d-none"].map((name) => [
+        name,
+        { state: "draft", noRecord: true },
+      ]),
+      leftOut: 3,
+    });
+    assertEquals(w.adopted, []);
+  });
 });
