@@ -440,7 +440,7 @@ them all.
   (`cmd`). Paths are quoted because an imported workspace's folder is chosen by
   the user, not only by Swamp.
 - The page URL, with the token, is passed to the OS browser opener (`open`,
-  `xdg-open`, `start`), so on a shared machine it is briefly visible in the
+  `xdg-open`, `rundll32`), so on a shared machine it is briefly visible in the
   process list. The token only reaches a loopback server owned by the same
   process.
 - Trust confirmations are recorded in `workspaces.json` (the config dir) as
