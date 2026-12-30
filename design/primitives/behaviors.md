@@ -478,7 +478,11 @@ to change them for good.
 - When a given value and a stored one break a rule of the type together, the
   error names which came from the run and which from the definition.
 - Values of a definition written for an older type version are upgraded before
-  the given ones are laid over them, unless one holds an expression.
+  the given ones are laid over them. When a stored one holds an expression, that
+  upgrade happens during the run and could replace a given value, so the run is
+  refused until one without them has upgraded the definition.
+- A direct run with `--last-evaluated` leaves given ones unused: it lays nothing
+  over the definition and asks no permission for them.
 - A step on a remote worker is decided where the run is, before dispatch; the
   worker receives the merged arguments.
 

@@ -396,9 +396,10 @@ function unvouchedGlobalArgsMessage(
   unvouched: string[],
   runOnly = false,
 ): string {
-  return `Refusing to ${
-    runOnly ? "run" : "persist"
-  } definition '${definitionName}': the following global arguments hold expression text that was not written as an expression in the workflow or definition source (it came from data or from literal()), and it cannot be stored:\n${
+  const [refusing, why] = runOnly
+    ? ["run", "a global argument cannot hold it"]
+    : ["persist", "it cannot be stored"];
+  return `Refusing to ${refusing} definition '${definitionName}': the following global arguments hold expression text that was not written as an expression in the workflow or definition source (it came from data or from literal()), and ${why}:\n${
     unvouched.join("\n")
   }\nA global argument stores another system's expression text as text, and refuses swamp's own expressions and any expression text in a sensitive field. Write the expression into the definition itself, or pass the value as a method argument instead of a global argument.`;
 }
@@ -429,18 +430,25 @@ export function droppedGlobalArgs(
 }
 
 /**
- * the stored definition in the installed type's terms, so an upgrade cannot
- * replace a value the run gave. Expression text is left to the run's own
- * upgrade, which sees its value
+ * the stored definition in the installed type's terms, so the run's own upgrade
+ * cannot replace a value the run gave. Undefined when that upgrade must wait
+ * for the run to evaluate the expressions it holds
  */
 function upgradedForRun(
   definition: Definition,
   modelDef: ModelDefinition,
-): Definition {
+): Definition | undefined {
   const copy = Definition.fromData(definition.toData());
-  return extractExpressions(copy.globalArguments).length > 0
-    ? copy
-    : new DefinitionUpgradeService().upgrade(copy, modelDef).definition;
+  const upgrades = new DefinitionUpgradeService();
+  if (
+    upgrades.isPending(copy, modelDef) &&
+    extractExpressions(copy.globalArguments).length > 0
+  ) return undefined;
+  return upgrades.upgrade(copy, modelDef).definition;
+}
+
+function upgradePendingMessage(name: string): string {
+  return `Cannot use other global arguments for one run of '${name}' yet: it was written for an older version of its type, and the upgrade could replace the values given. Run it once without them, which upgrades it, or change them for good with swamp behavior edit ${name}`;
 }
 
 /** global argument names an input cannot reach, since the method has its own */
@@ -564,6 +572,7 @@ async function adoptDefinition(
   persistedGlobal: Record<string, unknown> = routed.globalArguments,
   dataRangeCheck: () => ExpressionLocation[] = () => [],
   creation?: CreationTags,
+  replays = false,
 ): Promise<DirectExecutionResult> {
   if (existing.type.normalized !== resolvedType.normalized) {
     return {
@@ -614,7 +623,9 @@ async function adoptDefinition(
     auto,
   );
   const saves = auto && (valuesDiffer || dropped.length > 0);
-  const runOnly = valuesDiffer && !auto;
+  const overrides = valuesDiffer && !auto;
+  // a replay runs the last run's values, not the ones given now
+  const runOnly = overrides && !replays;
 
   // never existing.definition itself, which a lookup may hand to others
   let definition = existing.definition;
@@ -628,9 +639,16 @@ async function adoptDefinition(
         ),
       };
     }
-    definition = runOnly
+    const copy = runOnly
       ? upgradedForRun(existing.definition, modelDef)
       : Definition.fromData(existing.definition.toData());
+    if (copy === undefined) {
+      return {
+        ok: false,
+        error: validationFailed(upgradePendingMessage(definitionName)),
+      };
+    }
+    definition = copy;
     const before = definition.globalArguments as Record<string, unknown>;
     for (const key of dropped) definition.removeGlobalArgument(key);
     for (const [key, value] of Object.entries(routedGlobal)) {
@@ -640,6 +658,9 @@ async function adoptDefinition(
       definition.setGlobalArgument(key, value);
     }
   }
+  // as stored, so an approval of its content still holds
+  const asStored = overrides && runOnlyArguments.length === 0;
+  if (asStored) definition = existing.definition;
   // checked even when the globals did not change, since a hand-edited
   // definition skips the save-time refusal; checks the persisted form after its
   // upgrade chain, never real values, which may hold plaintext
@@ -668,17 +689,19 @@ async function adoptDefinition(
 
   return {
     ok: true,
-    definition: withRealGlobals(definition, routed.globalArguments),
+    definition: asStored
+      ? definition
+      : withRealGlobals(definition, routed.globalArguments),
     persistedDefinition: definition,
     modelType: existing.type,
     modelDef,
     created: false,
-    ...(saves || runOnly
+    ...(saves || runOnlyArguments.length > 0
       ? {
         definitionPath: deps.getDefinitionPath(
           existing.type,
           existing.definition.id,
-          runOnly,
+          !saves,
         ),
       }
       : {}),
@@ -693,7 +716,8 @@ async function adoptDefinition(
 /**
  * authoredExpressions is the provenance of the inputs: unrestricted when an
  * operator typed them, else the workflow source's set; expressions outside it
- * are refused, not persisted
+ * are refused, not persisted. `replays` runs the last evaluated definition, so
+ * arguments given over a models/ definition go unused
  */
 export async function resolveOrCreateDefinition(
   deps: DirectExecutionDeps,
@@ -709,6 +733,7 @@ export async function resolveOrCreateDefinition(
   sensitiveValues?: RunSensitiveValues,
   provenance?: DirectInputsProvenance,
   creation?: CreationTags,
+  replays = false,
 ): Promise<DirectExecutionResult> {
   const tagsRefusal = creationTagsRefusal(
     creation?.tags,
@@ -762,12 +787,17 @@ export async function resolveOrCreateDefinition(
     isDeferredExpression(e.celExpression)
   );
   if (scoped.length > 0) {
+    const found = await deps.lookupDefinition(definitionName);
+    const refusing = found &&
+        !await deps.isAutoDefinition(found.definition, found.type)
+      ? "run"
+      : "persist";
     return {
       ok: false,
       error: validationFailed(
-        `Refusing to persist definition '${definitionName}': global argument(s) ${
+        `Refusing to ${refusing} definition '${definitionName}': global argument(s) ${
           scoped.map((e) => e.path).join(", ")
-        } hold a runtime expression scoped to the calling workflow run (it reads the parent's inputs, self, run or steps), which cannot be stored in a definition. Pass a literal value, or an expression that does not read parent scope.`,
+        } hold a runtime expression scoped to the calling workflow run (it reads the parent's inputs, self, run or steps), which a definition cannot hold. Pass a literal value, or an expression that does not read parent scope.`,
       ),
     };
   }
@@ -826,6 +856,7 @@ export async function resolveOrCreateDefinition(
       persistedGlobal,
       dataRangeCheck,
       creation,
+      replays,
     );
   }
 
@@ -1037,6 +1068,7 @@ export async function resolveOrCreateDefinition(
         persistedGlobal,
         dataRangeCheck,
         creation,
+        replays,
       );
     }
     return null;

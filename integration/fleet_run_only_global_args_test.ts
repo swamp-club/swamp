@@ -17,16 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * Affinity pinning baseline (swamp-club#4271), through the fleet harness:
- * the worker that runs an affinity group's first step keeps the group, a
- * pinned worker that drains or drops fails the group's next step, and
- * releasing the key frees it. Fleet fan-out binds each lane's affinity key
- * at plan time; these rows must not change for workflows that do not fan
- * out. Placement for each status is pinned in
- * src/domain/remote/scheduler_test.ts ("placement table").
- */
-
 import { assertEquals } from "@std/assert";
 import { z } from "zod";
 import { Definition } from "../src/domain/definitions/definition.ts";

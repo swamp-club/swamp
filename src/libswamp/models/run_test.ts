@@ -3867,6 +3867,10 @@ Deno.test("modelMethodRun: a replay does not claim the arguments given with it",
   });
   const { deps } = guardedSaveFixture(existing);
   deps.definitionRepo.isAutoDefinition = () => Promise.resolve(false);
+  let asked = 0;
+  deps.authorizeRunOnlyArgs = () => {
+    asked++;
+  };
   for (const lastEvaluated of [false, true]) {
     const events = await collect(
       modelMethodRun(createLibSwampContext(), deps, {
@@ -3883,6 +3887,7 @@ Deno.test("modelMethodRun: a replay does not claim the arguments given with it",
       !lastEvaluated,
     );
   }
+  assertEquals(asked, 1);
 });
 
 Deno.test("modelMethodRun: the recorded hash is of the stored form of an argument given for one run", async () => {

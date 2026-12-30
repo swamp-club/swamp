@@ -144,7 +144,8 @@ export function refuseSaveInRun(
 /** a run's own settings are nobody's approved content, even when an admin runs */
 export const ALTERED_BY_RUN = {
   reason: "this run changes its settings",
-  remedy: "Leave out the arguments that are its settings.",
+  remedy:
+    "Leave out the arguments that are its settings, or have an admin edit them.",
 } as const;
 
 export type RunOnlyArgsCheck = (

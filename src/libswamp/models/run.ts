@@ -796,6 +796,7 @@ export async function* modelMethodRun(
                     ? undefined
                     : { inputs: callerDataMap, globalArgs: callerDataMap },
                   input.definitionTags && { tags: input.definitionTags },
+                  input.lastEvaluated,
                 );
               } catch (error) {
                 if (!(error instanceof DefinitionSaveRefused)) throw error;
@@ -873,8 +874,7 @@ export async function* modelMethodRun(
                 };
               }
 
-              // a replay runs the last run's values, not the ones given now
-              if (result.runOnlyArguments && !input.lastEvaluated) {
+              if (result.runOnlyArguments) {
                 runOnlyArguments = result.runOnlyArguments;
                 yield {
                   kind: "global_args_run_only",

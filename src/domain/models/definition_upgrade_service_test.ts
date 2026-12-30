@@ -342,3 +342,35 @@ Deno.test("DefinitionUpgradeService: vault expression strings pass through uncha
   assertEquals(result.definition.globalArguments.apiKey, vaultExpr);
   assertEquals(result.definition.globalArguments.region, "us-east-1");
 });
+
+Deno.test("DefinitionUpgradeService: isPending agrees with whether upgrade runs the chain", () => {
+  const upgrades = [{
+    toVersion: "2026.02.01.1",
+    description: "renames",
+    upgradeAttributes: (args: Record<string, unknown>) => args,
+  }];
+  const service = new DefinitionUpgradeService();
+  for (
+    const typeVersion of [
+      undefined,
+      "2026.01.01.1",
+      "2026.02.01.1",
+      "2026.02.01.2",
+      "2026.03.01.1",
+    ]
+  ) {
+    for (const chain of [undefined, [], upgrades]) {
+      const modelDef = {
+        type: ModelType.create("test/pending"),
+        version: "2026.03.01.1",
+        methods: {},
+        upgrades: chain,
+      } as ModelDefinition;
+      const definition = Definition.create({ name: "d", typeVersion });
+      assertEquals(
+        service.isPending(definition, modelDef),
+        service.upgrade(definition, modelDef).upgraded,
+      );
+    }
+  }
+});

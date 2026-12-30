@@ -2865,6 +2865,7 @@ async function runAuthored(options: {
   authored?: ReadonlySet<string>;
   refuse?: Error;
   typeVersion?: string;
+  replays?: boolean;
 }) {
   const modelDef = {
     ...createTestModelDef(
@@ -2910,9 +2911,13 @@ async function runAuthored(options: {
     options.globalArgs,
     undefined,
     options.authored ?? "unrestricted",
+    undefined,
+    undefined,
+    undefined,
+    options.replays,
   );
   assertEquals(JSON.stringify(definition.toData()), before);
-  return { result, saved, asked };
+  return { result, saved, asked, definition };
 }
 
 Deno.test("resolveOrCreateDefinition: a models/ definition's other argument is used for this run only, over the stored ones", async () => {
@@ -2997,6 +3002,25 @@ Deno.test("resolveOrCreateDefinition: expression text nobody vouched for is refu
   });
   assert(!result.ok);
   assertStringIncludes(result.error.message, "Refusing to run");
+  assertStringIncludes(
+    result.error.message,
+    "a global argument cannot hold it",
+  );
+});
+
+Deno.test("resolveOrCreateDefinition: a parent-scoped expression is refused as run or persist, as the definition's tier has it", async () => {
+  for (const [auto, verb] of [[false, "run"], [true, "persist"]] as const) {
+    const { result } = await runAuthored({
+      stored: { v: "a" },
+      globalArgs: { v: deferredExpressionReference(crypto.randomUUID()) },
+      auto,
+    });
+    assert(!result.ok);
+    assertStringIncludes(
+      result.error.message,
+      `Refusing to ${verb} definition 'job'`,
+    );
+  }
 });
 
 Deno.test("resolveOrCreateDefinition: a stored expression the run leaves out stays the author's", async () => {
@@ -3024,18 +3048,20 @@ Deno.test("resolveOrCreateDefinition: a rule a given value breaks together with 
   assertStringIncludes(result.error.message, "supplied w.");
 });
 
+const RENAMES_V_TO_W = {
+  version: "2026.02.01.1",
+  upgrades: [{
+    toVersion: "2026.02.01.1",
+    description: "v is now w",
+    upgradeAttributes: ({ v, ...rest }: Record<string, unknown>) => ({
+      ...rest,
+      w: v,
+    }),
+  }],
+};
+
 Deno.test("resolveOrCreateDefinition: a type upgrade cannot replace the value a run gave with the stored one", async () => {
-  const renames = {
-    version: "2026.02.01.1",
-    upgrades: [{
-      toVersion: "2026.02.01.1",
-      description: "v is now w",
-      upgradeAttributes: ({ v, ...rest }: Record<string, unknown>) => ({
-        ...rest,
-        w: v,
-      }),
-    }],
-  };
+  const renames = RENAMES_V_TO_W;
   const given = await runAuthored({
     stored: { v: "stored" },
     given: { w: "given" },
@@ -3052,4 +3078,51 @@ Deno.test("resolveOrCreateDefinition: a type upgrade cannot replace the value a 
   });
   assert(same.result.ok);
   assertEquals(same.result.runOnlyArguments, undefined);
+  // the content an approval was given for, not the upgraded copy
+  assertEquals(same.result.definition, same.definition);
+  assertEquals(same.result.persistedDefinition, same.definition);
+  assertEquals(same.result.definitionPath, undefined);
+});
+
+Deno.test("resolveOrCreateDefinition: a run-only argument waits for a pending upgrade of a definition that holds an expression", async () => {
+  const stored = { v: "${{ vault.get('v', 'k') }}" };
+  const refused = await runAuthored({
+    stored,
+    given: { w: "given" },
+    modelDef: RENAMES_V_TO_W,
+  });
+  assert(!refused.result.ok);
+  assertStringIncludes(
+    refused.result.error.message,
+    "Run it once without them",
+  );
+  assertEquals(refused.asked, []);
+
+  for (
+    const options of [
+      { stored, modelDef: RENAMES_V_TO_W },
+      {
+        stored,
+        given: { w: "given" },
+        modelDef: RENAMES_V_TO_W,
+        typeVersion: RENAMES_V_TO_W.version,
+      },
+    ]
+  ) {
+    assert((await runAuthored(options)).result.ok);
+  }
+});
+
+Deno.test("resolveOrCreateDefinition: a replay leaves a models/ definition as stored and asks nothing", async () => {
+  const { result, saved, asked, definition } = await runAuthored({
+    stored: { v: "authored", w: "kept" },
+    given: { v: "given" },
+    refuse: new Error("not yours to change"),
+    replays: true,
+  });
+  assert(result.ok);
+  assertEquals(result.definition, definition);
+  assertEquals(result.persistedDefinition, definition);
+  assertEquals(result.runOnlyArguments, undefined);
+  assertEquals([saved, asked], [[], []]);
 });

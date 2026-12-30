@@ -17,12 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * control-plane records are owned by the access kind and unreadable from
- * expressions, both keyed on CONTROL_PLANE_MODEL_TYPES; a swamp/* type left out
- * would store records a data:* grant reaches
- */
-
 import { assert, assertEquals } from "@std/assert";
 import fc from "fast-check";
 import { z } from "zod";
