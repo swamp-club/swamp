@@ -5253,8 +5253,10 @@ gone (`ownerGoneDecider` in `src/serve/suspended_run_cancel.ts`,
 swamp-club#2518):
 
 - A run this instance drives is in a registry and never reaches the fallback.
-- A run with a run-tracker row from this host is judged on that row alone, by
-  host and pid (`runHasDeadOwner` with `localOwnerLiveness`). Serve's own
+- A run with a run-tracker row from this host is judged on that row alone
+  (`runHasDeadOwner` with `localOwnerLiveness`): by pid when the row was written
+  in serve's own pid namespace, and by the age of its heartbeat when it was
+  written in another container that shares the hostname (swamp-club#6628). Serve's own
   instance id is not used: the row a previous serve process left carries that process's
   instance id, so it would never count as local and the run would stay
   uncancellable until its heartbeat aged out.
@@ -5280,14 +5282,18 @@ says what still holds the run and what to do, without naming a pid, host or
 instance id:
 
 - The process on the serve host is still alive: stop it, then cancel again.
+- The process is in another container on the serve host and reported within the
+  last 90 seconds: cancel the run there or, if that container has stopped,
+  cancel it here again after the number of seconds given.
 - The process is serve itself, which holds the run under another id (a nested
   run) or has not recorded its start yet: cancel the run that started it, or
   cancel again once it has started (swamp-club#3740). This reply is given only
   for a row this instance wrote (its instance id, or none). A row a previous
   serve process left under the same pid, as when serve runs as PID 1 and its
   container restarts, still gets the reply above, which then names serve
-  itself. Telling such a row apart from a live process of another instance
-  sharing the host and `.swamp` directory is swamp-club#3739.
+  itself. A live process of another container sharing the host and `.swamp`
+  directory is told apart by its pid namespace, and gets the reply before this
+  one.
 - The serve instance that runs it still reports a heartbeat: cancel through
   that instance, or again here once its heartbeat has expired.
 - Nothing can judge it: there is no tracker row from this host and no

@@ -22,7 +22,7 @@ import { assertEquals, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { hostname } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { ActiveRun } from "../../domain/models/active_run.ts";
+import { ActiveRun, STALE_TTL_MS } from "../../domain/models/active_run.ts";
 import { processHostIdentity } from "../runtime/process.ts";
 import {
   namespacedHostIdentity,
@@ -2295,6 +2295,171 @@ Deno.test("RunTrackerStore.register: no other process can register a run between
     );
     store.complete("same-run", "completed");
     assertEquals(store.findById("same-run")?.status, "completed");
+  } finally {
+    store.close();
+  }
+});
+
+const ABSENT_PID = 2147483647;
+
+function localRow(id: string, pid: number): ActiveRun {
+  return ActiveRun.createWorkflowRun({
+    id,
+    workflowName: "wf",
+    pid,
+    hostname: hostname(),
+  });
+}
+
+/** The tracker as a process in another container of this host writes it. */
+function otherContainer(dbPath: string): RunTrackerStore {
+  return new RunTrackerStore(dbPath, {
+    process: {
+      ...trackerProcess("t-other"),
+      hostIdentity: `${hostname()}#pid:[other]`,
+    },
+  });
+}
+
+function age(dbPath: string, id: string, ms: number): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare("UPDATE active_runs SET heartbeat_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - ms).toISOString(), id);
+  } finally {
+    db.close();
+  }
+}
+
+Deno.test("RunTrackerStore: a live run of another container sharing this hostname is not reaped, whatever its pid says here", () => {
+  using db = makeTempDb();
+  const dbPath = db.path;
+  const store = new RunTrackerStore(dbPath);
+  const other = otherContainer(dbPath);
+  try {
+    const run = serveRun("other-serve");
+    const cliRun = localRow("cli-run", ABSENT_PID);
+    other.register(run);
+    other.register(cliRun);
+
+    for (const instanceId of [undefined, "this-serve"]) {
+      assertEquals(store.findDeadProcessRuns(instanceId), []);
+      assertEquals(store.reapDeadProcessRuns(instanceId), []);
+      assertEquals(store.reapStaleRuns(STALE_TTL_MS, instanceId), []);
+    }
+    assertEquals(store.findById(run.id)?.status, "running");
+    assertEquals(store.findById(cliRun.id)?.status, "running");
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: a run of another container is reaped once its heartbeat ages out, though its pid is live here", () => {
+  using db = makeTempDb();
+  const dbPath = db.path;
+  const store = new RunTrackerStore(dbPath);
+  const other = otherContainer(dbPath);
+  try {
+    const run = localRow("aged", Deno.ppid);
+    other.register(run);
+    age(dbPath, run.id, STALE_TTL_MS + 1_000);
+
+    assertEquals(
+      store.reapStaleRuns(STALE_TTL_MS).map((r) => r.id),
+      [run.id],
+    );
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore.register: a run id live in another container still conflicts, and is replaced once it ages out", () => {
+  using db = makeTempDb();
+  const dbPath = db.path;
+  const store = new RunTrackerStore(dbPath);
+  const other = otherContainer(dbPath);
+  try {
+    other.register(localRow("same-id", ABSENT_PID));
+    const again = localRow("same-id", Deno.pid);
+
+    assertThrows(() => store.register(again), RunTrackedElsewhereError);
+    age(dbPath, "same-id", STALE_TTL_MS + 1_000);
+    store.register(again);
+    assertEquals(store.findById("same-id")?.pid, Deno.pid);
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: heartbeat reaches a row reaped under its live owner until it is settled", () => {
+  using db = makeTempDb();
+  const dbPath = db.path;
+  const store = new RunTrackerStore(dbPath);
+  try {
+    store.register(localRow("beating", Deno.pid));
+    store.complete("beating", "interrupted");
+    age(dbPath, "beating", STALE_TTL_MS * 2);
+
+    store.heartbeat("beating");
+    const beaten = store.findById("beating")!;
+    assertEquals(beaten.heartbeatExpired(STALE_TTL_MS), false);
+    assertEquals(beaten.status, "interrupted");
+
+    store.markSettled("beating", "server_crash");
+    age(dbPath, "beating", STALE_TTL_MS * 2);
+    store.heartbeat("beating");
+    assertEquals(
+      store.findById("beating")!.heartbeatExpired(STALE_TTL_MS),
+      true,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: interruptUnmoved takes all of an owner's rows or none", () => {
+  using db = makeTempDb();
+  const dbPath = db.path;
+  const store = new RunTrackerStore(dbPath);
+  try {
+    store.register(localRow("a", Deno.pid));
+    store.register(localRow("b", Deno.pid));
+    age(dbPath, "a", 1_000);
+    age(dbPath, "b", 1_000);
+    const seen = store.findUnsettled();
+
+    store.heartbeat("b");
+    assertEquals(store.interruptUnmoved(seen), false);
+    assertEquals(store.findById("a")?.status, "running");
+    assertEquals(store.findById("b")?.status, "running");
+
+    assertEquals(store.interruptUnmoved(store.findUnsettled()), true);
+    assertEquals(store.findById("a")?.status, "interrupted");
+    assertEquals(store.findUnsettled().length, 2);
+
+    store.markSettled("a", "server_crash");
+    assertEquals(store.findUnsettled().map((r) => r.id), ["b"]);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: interruptUnmoved keeps when a reaped row ended, so retention still purges it", () => {
+  using db = makeTempDb();
+  const store = new RunTrackerStore(db.path);
+  try {
+    store.register(localRow("retried", Deno.pid));
+    store.complete("retried", "interrupted");
+    const ended = "2026-01-01T00:00:00.000Z";
+    const raw = new DatabaseSync(db.path);
+    raw.prepare("UPDATE active_runs SET completed_at = ?").run(ended);
+    raw.close();
+
+    assertEquals(store.interruptUnmoved(store.findUnsettled()), true);
+    assertEquals(completedAtOf(db.path, "retried"), ended);
   } finally {
     store.close();
   }

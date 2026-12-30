@@ -31,7 +31,6 @@ import {
   surfaceNounCapitalized,
 } from "../../presentation/command_surface.ts";
 import type { Logger } from "@logtape/logtape";
-import { hostname } from "node:os";
 import {
   createContext,
   type GlobalOptions,
@@ -54,13 +53,19 @@ import { KILL_GRACE_MS } from "../../infrastructure/process/process_executor.ts"
 import type {
   ActiveRun,
   ActiveRunStatus,
+  ProcessHost,
 } from "../../domain/models/active_run.ts";
+import {
+  judgeTrackedOwner,
+  secondsUntilOwnerExpires,
+} from "../../domain/models/tracked_owner.ts";
 import { maxOf } from "../../domain/array_extrema.ts";
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
 import type { LockInfo } from "../../domain/datastore/distributed_lock.ts";
 import {
   openCancelWriter,
+  otherContainerAdvice,
   OWNER_STOP_GRACE_MS,
   ownerHoldsWriterOf,
 } from "./workflow_cancel.ts";
@@ -72,6 +77,7 @@ import {
 import { OWNER_STOPPED_STEP_ERROR } from "../../domain/workflows/workflow_run.ts";
 import {
   cancelOrphanedMethodRuns,
+  judgeOwner,
   type MethodRunOutputs,
   type OwnerLiveness,
   type TryBehaviorLock,
@@ -132,15 +138,30 @@ export interface MethodRunCancelOutcome {
   alongside?: boolean;
 }
 
+function placedHere(
+  run: ActiveRun,
+  here: ProcessHost = localOwnerLiveness(),
+): boolean {
+  return run.placementFrom(here) === "here";
+}
+
+function notCancelledError(
+  { run, reason }: OtherContainerMethodRun,
+): UserError {
+  return new UserError(`Method run ${run.id} was not cancelled: ${reason}`);
+}
+
 /** the other running rows a stop takes down, as the stopped runs' process runs them too */
 export function sameProcessRuns(
   runs: readonly ActiveRun[],
   runningRows: readonly ActiveRun[],
+  here: ProcessHost = localOwnerLiveness(),
 ): ActiveRun[] {
   const selected = new Set(runs.map((run) => run.id));
   return runningRows.filter((row) =>
-    !selected.has(row.id) && row.pid !== Deno.pid &&
-    runs.some((run) => run.pid === row.pid && run.hostname === row.hostname)
+    !selected.has(row.id) &&
+    (row.pid !== Deno.pid || !placedHere(row, here)) &&
+    runs.some((run) => run.sharesOwnerWith(row))
   );
 }
 
@@ -175,15 +196,21 @@ export async function stopMethodRunOwners(
     tracker,
     killProcess = killProcessTree,
     onStopping,
+    liveness = localOwnerLiveness(),
   }: Pick<
     CancelModelMethodRunsDeps,
-    "tracker" | "killProcess" | "onStopping"
+    "tracker" | "killProcess" | "onStopping" | "liveness"
   >,
 ): Promise<StoppedMethodRuns> {
-  const runningRows = tracker.findAllRunning();
+  const runningRows = tracker.findAllRunning().filter((row) =>
+    placedHere(row, liveness)
+  );
+  const { elsewhere } = splitOtherContainerRuns(runs, liveness);
+  const unstopped = new Set<string>(elsewhere.map(({ run }) => run.id));
+  const errors: unknown[] = elsewhere.map(notCancelledError);
   const pids = new Set<number>();
   for (const run of runs) {
-    if (run.pid !== Deno.pid) pids.add(run.pid);
+    if (placedHere(run, liveness) && run.pid !== Deno.pid) pids.add(run.pid);
   }
   const stops = [...pids].map((pid) => ({
     pid,
@@ -194,17 +221,19 @@ export async function stopMethodRunOwners(
   const settled = await Promise.allSettled(
     stops.map(({ pid, maxWaitMs }) => killProcess(pid, { maxWaitMs })),
   );
-  const unstopped = new Set<number>();
-  const errors: unknown[] = [];
   settled.forEach((result, i) => {
     if (result.status === "rejected") {
-      unstopped.add(stops[i].pid);
+      for (const run of runs) {
+        if (run.pid === stops[i].pid && placedHere(run, liveness)) {
+          unstopped.add(run.id);
+        }
+      }
       errors.push(result.reason);
     }
   });
 
   // A run whose owner could not be stopped is left running.
-  return { stopped: runs.filter((run) => !unstopped.has(run.pid)), errors };
+  return { stopped: runs.filter((run) => !unstopped.has(run.id)), errors };
 }
 
 /**
@@ -218,11 +247,13 @@ export function abandonedMethodRuns(
     liveness = localOwnerLiveness(),
   }: Pick<CancelModelMethodRunsDeps, "tracker" | "liveness">,
 ): ActiveRun[] {
+  const ownerDied = (run: ActiveRun): boolean =>
+    placedHere(run, liveness)
+      ? run.pid !== Deno.pid && !run.isOtherInstanceThan(liveness.instanceId) &&
+        liveness.isDead(run.pid)
+      : judgeOwner(run, liveness) === "gone";
   return stopped.filter((run) =>
-    run.pid !== Deno.pid &&
-    run.isLocalTo(liveness.hostname, liveness.instanceId) &&
-    liveness.isDead(run.pid) &&
-    tracker.findById(run.id)?.status === "running"
+    ownerDied(run) && tracker.findById(run.id)?.status === "running"
   );
 }
 
@@ -242,7 +273,11 @@ export async function settleStoppedMethodRuns(
   const abandoned = abandonedMethodRuns(stopped, { tracker, liveness });
   // nothing is left in a dead process to settle its other method runs, its
   // nested runs among them
-  const leftBehind = sameProcessRuns(abandoned, tracker.findAllRunning())
+  const leftBehind = sameProcessRuns(
+    abandoned,
+    tracker.findAllRunning(),
+    liveness,
+  )
     .filter((row) =>
       row.runKind === "model_method" &&
       !stopped.some((run) => run.id === row.id)
@@ -299,6 +334,22 @@ function warnDeferred(
     .warn`Stopped ${count} method run(s), but another process holds their behavior's lock, so their output was left for it; cancel again once it finishes`;
 }
 
+function warnNotCancelled(
+  logger: ReturnType<typeof createContext>["logger"],
+  runs: readonly OtherContainerMethodRun[],
+): void {
+  if (runs.length === 0) return;
+  logger.warn`${runs.length} method run(s) were not cancelled`;
+  for (const { run, reason } of runs) {
+    logger
+      .warn`  ${run.modelType ?? "unknown"}/${
+      run.methodName ?? "unknown"
+    } (${run.id})`;
+    // a plain message, so the reason is not quoted as an interpolated value
+    logger.warn(`    ${reason}`);
+  }
+}
+
 export interface ServeOwnedMethodRun {
   run: ActiveRun;
   instanceId: string;
@@ -314,9 +365,21 @@ function owningServeInstance(
 ): string | undefined {
   if (run.isServeOwned) return run.instanceId;
   return runningRows.find((r) =>
-    r.runKind === "workflow" && r.isServeOwned && r.pid === run.pid &&
-    r.hostname === run.hostname
+    r.runKind === "workflow" && r.isServeOwned && r.sharesOwnerWith(run)
   )?.instanceId;
+}
+
+/** true unless shown gone: an owner on another host cannot be judged from here */
+function ownerMayLive(
+  run: ActiveRun,
+  isAlive: (pid: number) => boolean = isProcessAlive,
+  here: ProcessHost = localOwnerLiveness(),
+): boolean {
+  return judgeTrackedOwner(run, {
+    hostname: here.hostname,
+    hostIdentity: here.hostIdentity,
+    ownerGone: (row) => !isAlive(row.pid),
+  }) !== "gone";
 }
 
 /**
@@ -328,13 +391,13 @@ export function splitServeOwnedRuns(
   runs: readonly ActiveRun[],
   runningRows: readonly ActiveRun[],
   isAlive: (pid: number) => boolean = isProcessAlive,
-  localHostname: string = hostname(),
+  here: ProcessHost = localOwnerLiveness(),
 ): { cancellable: ActiveRun[]; serveOwned: ServeOwnedMethodRun[] } {
   const cancellable: ActiveRun[] = [];
   const serveOwned: ServeOwnedMethodRun[] = [];
   for (const run of runs) {
     const instanceId = owningServeInstance(run, runningRows);
-    const ownerLive = run.hostname !== localHostname || isAlive(run.pid);
+    const ownerLive = ownerMayLive(run, isAlive, here);
     if (instanceId !== undefined && ownerLive) {
       serveOwned.push({ run, instanceId });
     } else {
@@ -342,6 +405,34 @@ export function splitServeOwnedRuns(
     }
   }
   return { cancellable, serveOwned };
+}
+
+export interface OtherContainerMethodRun {
+  run: ActiveRun;
+  reason: string;
+}
+
+/** a run live in another container can only be cancelled there */
+export function splitOtherContainerRuns(
+  runs: readonly ActiveRun[],
+  liveness: OwnerLiveness = localOwnerLiveness(),
+): { cancellable: ActiveRun[]; elsewhere: OtherContainerMethodRun[] } {
+  const cancellable: ActiveRun[] = [];
+  const elsewhere: OtherContainerMethodRun[] = [];
+  for (const run of runs) {
+    if (
+      run.placementFrom(liveness) === "other_namespace" &&
+      judgeOwner(run, liveness) === "live"
+    ) {
+      elsewhere.push({
+        run,
+        reason: otherContainerAdvice(secondsUntilOwnerExpires(run)),
+      });
+    } else {
+      cancellable.push(run);
+    }
+  }
+  return { cancellable, elsewhere };
 }
 
 export interface MethodRunSelection {
@@ -353,7 +444,7 @@ export function selectMethodRunToCancel(
   runs: readonly ActiveRun[],
   runningRows: readonly ActiveRun[],
   isAlive: (pid: number) => boolean = isProcessAlive,
-  localHostname: string = hostname(),
+  here: ProcessHost = localOwnerLiveness(),
 ): MethodRunSelection {
   const newestFirst = [...runs].sort((a, b) =>
     b.startedAt.getTime() - a.startedAt.getTime()
@@ -362,7 +453,7 @@ export function selectMethodRunToCancel(
     newestFirst,
     runningRows,
     isAlive,
-    localHostname,
+    here,
   );
   return { run: cancellable[0], skipped: serveOwned };
 }
@@ -499,9 +590,7 @@ function liveSameProcessRuns(
   runs: readonly ActiveRun[],
   runningRows: readonly ActiveRun[],
 ): ActiveRun[] {
-  return sameProcessRuns(runs, runningRows).filter((row) =>
-    row.hostname !== hostname() || isProcessAlive(row.pid)
-  );
+  return sameProcessRuns(runs, runningRows).filter((row) => ownerMayLive(row));
 }
 
 function warnSameProcess(
@@ -529,8 +618,7 @@ function deadSameProcessWorkflows(
   runningRows: readonly ActiveRun[],
 ): ActiveRun[] {
   return sameProcessRuns(runs, runningRows).filter((row) =>
-    row.runKind === "workflow" && row.hostname === hostname() &&
-    !isProcessAlive(row.pid)
+    row.runKind === "workflow" && !ownerMayLive(row)
   );
 }
 
@@ -771,15 +859,27 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
       };
 
       try {
-        runTracker.reapStaleRuns(DEFAULT_STALE_TTL_MS);
+        // left running: this cancel settles its output, which a reap would hide
+        const here = localOwnerLiveness();
+        runTracker.reapStaleRuns(
+          DEFAULT_STALE_TTL_MS,
+          undefined,
+          (run) => run.placementFrom(here) === "other_namespace",
+        );
 
         if (options.all) {
           const runningRows = runTracker.findAllRunning();
-          const { cancellable, serveOwned } = splitServeOwnedRuns(
+          const { cancellable: localRuns, serveOwned } = splitServeOwnedRuns(
             runningRows.filter((r) => r.runKind === "model_method"),
             runningRows,
           );
+          const { cancellable, elsewhere } = splitOtherContainerRuns(localRuns);
           const skipped = serveOwned.map(skippedFields);
+          const notCancelled = elsewhere.map(({ run, reason }) => ({
+            ...methodRunFields(run),
+            status: run.status,
+            reason,
+          }));
 
           if (cancellable.length === 0) {
             if (cliCtx.outputMode === "json") {
@@ -788,15 +888,17 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
                   cancelled: [],
                   finished: [],
                   skipped,
+                  notCancelled,
                   alsoStopped: [],
                   alsoCancelled: [],
                   alsoLeft: [],
                 }),
               );
-            } else if (serveOwned.length === 0) {
+            } else if (serveOwned.length + elsewhere.length === 0) {
               cliCtx.logger.info(`No running ${methodNoun} runs to cancel.`);
             } else {
               warnServeOwnedSkipped(cliCtx.logger, serveOwned);
+              warnNotCancelled(cliCtx.logger, elsewhere);
             }
             return;
           }
@@ -837,6 +939,7 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
               cancelled,
               finished,
               skipped,
+              notCancelled,
               deferred,
               alsoStopped: alsoStopped.map(sharedRunFields),
               alsoCancelled,
@@ -869,6 +972,7 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
               }
             }
             warnServeOwnedSkipped(cliCtx.logger, serveOwned);
+            warnNotCancelled(cliCtx.logger, elsewhere);
           }
           return;
         }
@@ -925,6 +1029,9 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
               `To cancel it: ${SERVE_CANCEL_GUIDANCE}.`,
           );
         }
+
+        const [refused] = splitOtherContainerRuns([latest]).elsewhere;
+        if (refused !== undefined) throw notCancelledError(refused);
 
         const alsoStopped = liveSameProcessRuns([latest], runningRows);
         const deadWorkflows = deadSameProcessWorkflows([latest], runningRows);

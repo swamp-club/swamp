@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { processHostIdentity } from "../src/infrastructure/runtime/process.ts";
 import "../src/domain/models/models.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
@@ -830,6 +831,7 @@ Deno.test("runModel lineage: a dead process's cleanup settles a nested run throu
 
       await settleDeadOwnerMethodRuns(fx.repo.outputRepo, tracker, {
         hostname: "lineage-host",
+        hostIdentity: processHostIdentity(),
         isDead: (pid) => pid === deadPid,
       });
 

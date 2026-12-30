@@ -16,6 +16,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+import { processHostIdentity } from "../../infrastructure/runtime/process.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import {
   cancelOrphanedMethodRuns,
@@ -40,7 +41,11 @@ import { WorkflowRun } from "./workflow_run.ts";
 import type { WorkflowRunRepository } from "./repositories.ts";
 import type { Workflow } from "./workflow.ts";
 import type { RunTrackerRepository } from "../models/run_tracker_repository.ts";
-import { ActiveRun, type ActiveRunStatus } from "../models/active_run.ts";
+import {
+  ActiveRun,
+  type ActiveRunStatus,
+  STALE_TTL_MS,
+} from "../models/active_run.ts";
 import type { WorkflowId, WorkflowRunId } from "./workflow_id.ts";
 import { ModelOutput } from "../models/model_output.ts";
 import type { ModelType } from "../models/model_type.ts";
@@ -532,7 +537,11 @@ Deno.test("reapOrphanedWorkflowRuns: reaps run with foreign instanceId when trac
 const HOST = "this-host";
 
 function liveness(deadPids: number[] = []): OwnerLiveness {
-  return { hostname: HOST, isDead: (pid) => deadPids.includes(pid) };
+  return {
+    hostname: HOST,
+    hostIdentity: processHostIdentity(),
+    isDead: (pid) => deadPids.includes(pid),
+  };
 }
 
 function trackerRow(
@@ -1789,4 +1798,49 @@ Deno.test("reapOrphanedWorkflowRuns: a suspended run it is given is interrupted 
   assertEquals(run.status, "interrupted");
   assertEquals(run.unknownSteps(), ["step1"]);
   assertEquals(run.continuableSince !== undefined, true);
+});
+
+function inOtherContainer(row: ActiveRun, ageMs = 0): ActiveRun {
+  return ActiveRun.fromData({
+    ...row.toData(),
+    heartbeatAt: new Date(Date.now() - ageMs).toISOString(),
+    hostIdentity: `${HOST}#pid:[other]`,
+  });
+}
+
+Deno.test("trackerShowsDeadOwner: an owner in another container is dead only once its heartbeat ages out", () => {
+  const row = trackerRow(crypto.randomUUID(), { pid: 4242 });
+  const pidDead = liveness([4242]);
+
+  assertEquals(trackerShowsDeadOwner(row, pidDead), true);
+  assertEquals(trackerShowsDeadOwner(inOtherContainer(row), pidDead), false);
+  assertEquals(
+    trackerShowsDeadOwner(
+      inOtherContainer(row, STALE_TTL_MS + 1_000),
+      liveness([]),
+    ),
+    true,
+  );
+});
+
+Deno.test("suspendedRunOwnerStillRuns: a suspending owner in another container holds off a resume until it ages out", () => {
+  const run = makeRun({ pid: 4242, status: "suspended" });
+  const row = trackerRow(run.id, { pid: 4242 });
+  const holds = (tracked: ActiveRun) =>
+    suspendedRunOwnerStillRuns(
+      run,
+      stubs([], [tracked]).runTracker,
+      liveness([4242]),
+    );
+
+  assertEquals(holds(inOtherContainer(row)), true);
+  assertEquals(holds(inOtherContainer(row, STALE_TTL_MS + 1_000)), false);
+});
+
+Deno.test("goneInstanceIds: a serve in another container is judged on age though its pid is dead here", () => {
+  const check = goneCheck({ deadPids: [4242] });
+  assertEquals(
+    goneInstanceIds([inOtherContainer(rowAged(0), 0)], check).size,
+    0,
+  );
 });

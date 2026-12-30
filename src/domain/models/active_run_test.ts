@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertThrows } from "@std/assert";
-import { ActiveRun } from "./active_run.ts";
+import { ActiveRun, type ActiveRunData } from "./active_run.ts";
 
 Deno.test("ActiveRun.createModelMethodRun: creates with running status", () => {
   const run = ActiveRun.createModelMethodRun({
@@ -349,23 +349,78 @@ Deno.test("ActiveRun.createWorkflowRun: carries no definitionId", () => {
   assertEquals(run.toData().definitionId, null);
 });
 
-Deno.test("ActiveRun.sharesProcessHost: matches only a recorded equal host identity", () => {
-  const data = {
-    id: "run-1",
-    runKind: "workflow" as const,
-    modelType: null,
-    methodName: null,
-    workflowName: "wf",
-    pid: 1,
-    hostname: "host-a",
-    startedAt: new Date().toISOString(),
-    heartbeatAt: new Date().toISOString(),
-    status: "running" as const,
-  };
-  const stamped = ActiveRun.fromData({ ...data, hostIdentity: "host-a#ns:1" });
+const PLACED_ROW = {
+  id: "run-1",
+  runKind: "workflow" as const,
+  modelType: null,
+  methodName: null,
+  workflowName: "wf",
+  pid: 1,
+  hostname: "host-a",
+  startedAt: new Date().toISOString(),
+  heartbeatAt: new Date().toISOString(),
+  status: "running" as const,
+};
 
-  assertEquals(stamped.sharesProcessHost("host-a#ns:1"), true);
-  assertEquals(stamped.sharesProcessHost("host-a#ns:2"), false);
-  assertEquals(ActiveRun.fromData(data).sharesProcessHost("host-a"), false);
+Deno.test("ActiveRun.placementFrom: a pid is only checkable from the row's own pid namespace", () => {
+  const stamped = ActiveRun.fromData({
+    ...PLACED_ROW,
+    hostIdentity: "host-a#ns:1",
+  });
+  const from = (hostname: string, hostIdentity: string) =>
+    stamped.placementFrom({ hostname, hostIdentity });
+
+  assertEquals(from("host-a", "host-a#ns:1"), "here");
+  assertEquals(from("host-a", "host-a#ns:2"), "other_namespace");
+  assertEquals(from("host-b", "host-b#ns:1"), "other_host");
+  // this process could not read its own namespace
+  assertEquals(from("host-a", "host-a"), "other_namespace");
   assertEquals(stamped.toData().hostIdentity, undefined);
+});
+
+Deno.test("ActiveRun.placementFrom: a machine renamed under a running process keeps its rows", () => {
+  const linux = ActiveRun.fromData({
+    ...PLACED_ROW,
+    hostIdentity: "old-name#ns:1",
+  });
+  const mac = ActiveRun.fromData({ ...PLACED_ROW, hostIdentity: "old-name" });
+
+  assertEquals(
+    linux.placementFrom({ hostname: "host-a", hostIdentity: "host-a#ns:1" }),
+    "here",
+  );
+  assertEquals(
+    mac.placementFrom({ hostname: "host-a", hostIdentity: "host-a" }),
+    "here",
+  );
+});
+
+Deno.test("ActiveRun.placementFrom: a row without a pid namespace is placed by hostname", () => {
+  const legacy = ActiveRun.fromData(PLACED_ROW);
+
+  assertEquals(
+    legacy.placementFrom({ hostname: "host-a", hostIdentity: "host-a#ns:2" }),
+    "here",
+  );
+  assertEquals(
+    legacy.placementFrom({ hostname: "host-b", hostIdentity: "host-b" }),
+    "other_host",
+  );
+});
+
+Deno.test("ActiveRun.sharesOwnerWith: the same pid in another namespace is another owner", () => {
+  const row = ActiveRun.fromData({
+    ...PLACED_ROW,
+    hostIdentity: "host-a#ns:1",
+  });
+  const twin = (over: Partial<ActiveRunData>) =>
+    ActiveRun.fromData({ ...PLACED_ROW, hostIdentity: "host-a#ns:1", ...over });
+
+  assertEquals(row.sharesOwnerWith(twin({ id: "run-2" })), true);
+  assertEquals(
+    row.sharesOwnerWith(twin({ hostIdentity: "host-a#ns:2" })),
+    false,
+  );
+  assertEquals(row.sharesOwnerWith(twin({ pid: 2 })), false);
+  assertEquals(row.sharesOwnerWith(twin({ hostname: "host-b" })), false);
 });

@@ -34,6 +34,24 @@ export const ActiveRunStatuses = [
 ] as const;
 export type ActiveRunStatus = typeof ActiveRunStatuses[number];
 
+/**
+ * where a row's owner ran, as seen from the asking process: only a pid from
+ * "here" can be looked up in the local process table
+ */
+export type OwnerPlacement = "here" | "other_namespace" | "other_host";
+
+export interface ProcessHost {
+  readonly hostname: string;
+  /** processHostIdentity(): the hostname and, on Linux, the pid namespace */
+  readonly hostIdentity: string;
+}
+
+/** the hostname part is left out: a machine can be renamed under a process */
+function pidNamespaceOf(hostIdentity: string | null): string | undefined {
+  const at = hostIdentity?.lastIndexOf("#") ?? -1;
+  return at === -1 ? undefined : hostIdentity!.slice(at + 1);
+}
+
 export interface ActiveRunData {
   readonly id: string;
   readonly runKind: RunKind;
@@ -132,19 +150,32 @@ export class ActiveRun {
   }
 
   /**
-   * Whether this run's owner is on the caller's host, so its pid can be
-   * checked against the local process table. A serve instance id decides
-   * when both sides have one; otherwise the hostname does.
+   * containers can share a hostname but not pids; a row that names no pid
+   * namespace (an older swamp, or not Linux) is placed by hostname alone
    */
-  isLocalTo(hostname: string, instanceId?: string): boolean {
-    return instanceId && this.instanceId
-      ? this.instanceId === instanceId
-      : this.hostname === hostname;
+  placementFrom(from: ProcessHost): OwnerPlacement {
+    if (this.hostname !== from.hostname) return "other_host";
+    const namespace = pidNamespaceOf(this.hostIdentity);
+    return namespace === undefined ||
+        namespace === pidNamespaceOf(from.hostIdentity)
+      ? "here"
+      : "other_namespace";
   }
 
-  /** its pid can be checked here whichever serve instance owned it */
-  sharesProcessHost(hostIdentity: string): boolean {
-    return this.hostIdentity !== null && this.hostIdentity === hostIdentity;
+  /** a side that is no serve instance is never another instance */
+  isOtherInstanceThan(instanceId: string | undefined): boolean {
+    return instanceId !== undefined && this.instanceId !== undefined &&
+      this.instanceId !== instanceId;
+  }
+
+  /** one process owns both rows: a pid alone repeats across pid namespaces */
+  sharesOwnerWith(other: ActiveRun): boolean {
+    if (this.pid !== other.pid || this.hostname !== other.hostname) {
+      return false;
+    }
+    const ours = pidNamespaceOf(this.hostIdentity);
+    const theirs = pidNamespaceOf(other.hostIdentity);
+    return ours === undefined || theirs === undefined || ours === theirs;
   }
 
   static createModelMethodRun(opts: {
@@ -262,9 +293,13 @@ export class ActiveRun {
   }
 
   isStale(ttlMs: number): boolean {
-    if (this._status !== "running") return false;
+    return this._status === "running" && this.heartbeatExpired(ttlMs);
+  }
+
+  /** whatever the status: the last heartbeat stays on a row that ended */
+  heartbeatExpired(ttlMs: number, now: number = Date.now()): boolean {
     const heartbeatTime = this._heartbeatAt.getTime();
     if (isNaN(heartbeatTime)) return true;
-    return Date.now() - heartbeatTime > ttlMs;
+    return now - heartbeatTime > ttlMs;
   }
 }

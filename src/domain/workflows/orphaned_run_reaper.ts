@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { ActiveRun } from "../models/active_run.ts";
-import type { TrackedOwnerRow } from "../models/tracked_owner.ts";
+import {
+  judgeTrackedOwner,
+  type OwnerVerdict,
+  type TrackedOwnerRow,
+} from "../models/tracked_owner.ts";
 import type { StepStart } from "./step_start.ts";
 import type { ModelOutput } from "../models/model_output.ts";
 import { ModelType } from "../models/model_type.ts";
@@ -198,6 +202,8 @@ export async function reapOrphanedWorkflowRuns(
 
 export interface OwnerLiveness {
   readonly hostname: string;
+  /** processHostIdentity(), which tells containers sharing a hostname apart */
+  readonly hostIdentity: string;
   readonly instanceId?: string;
   isDead(pid: number): boolean;
   /** judges a row by its owner's start time too; absent, the pid alone decides */
@@ -213,6 +219,20 @@ export function rowOwnerGone(
     : liveness.isDead(row.pid);
 }
 
+export function judgeOwner(
+  tracked: ActiveRun,
+  liveness: OwnerLiveness,
+): OwnerVerdict {
+  return judgeTrackedOwner(tracked, {
+    hostname: liveness.hostname,
+    hostIdentity: liveness.hostIdentity,
+    ...(liveness.instanceId !== undefined
+      ? { instanceId: liveness.instanceId }
+      : {}),
+    ownerGone: (row) => rowOwnerGone(row, liveness),
+  });
+}
+
 /**
  * a row owned on this host, running or interrupted, whose owner is gone; an
  * interrupted row's owner is checked too as its reaper may not have;
@@ -223,11 +243,8 @@ export function trackerShowsDeadOwner(
   liveness: OwnerLiveness,
 ): boolean {
   if (!tracked) return false;
-  if (!tracked.isLocalTo(liveness.hostname, liveness.instanceId)) {
-    return false;
-  }
   return (tracked.status === "running" || tracked.status === "interrupted") &&
-    rowOwnerGone(tracked, liveness);
+    judgeOwner(tracked, liveness) === "gone";
 }
 
 export interface GoneInstanceCheck {
@@ -254,7 +271,7 @@ export function goneInstanceIds(
     const id = row.instanceId;
     if (row.status !== "running" || !id || kept.has(id)) continue;
     if (id === check.liveness.instanceId || check.hasHeartbeat(id)) continue;
-    const pidCheckable = row.hostname === check.liveness.hostname &&
+    const pidCheckable = row.placementFrom(check.liveness) === "here" &&
       row.pid !== check.selfPid;
     const ownerGone = pidCheckable
       ? rowOwnerGone(row, check.liveness)
@@ -298,8 +315,7 @@ export function suspendedRunOwnerStillRuns(
   if (run.status !== "suspended") return false;
   const tracked = runTracker.findById(run.id);
   if (!tracked || tracked.status !== "running") return false;
-  if (!tracked.isLocalTo(liveness.hostname, liveness.instanceId)) return false;
-  return !rowOwnerGone(tracked, liveness);
+  return judgeOwner(tracked, liveness) === "live";
 }
 
 /**
@@ -359,12 +375,10 @@ export async function settleUnreadableRun(
 ): Promise<boolean> {
   if (!unreadable.damaged) return false;
   const tracked = runTracker.findById(unreadable.runId);
-  if (!tracked || !tracked.isLocalTo(liveness.hostname, liveness.instanceId)) {
-    return false;
-  }
+  if (!tracked) return false;
   // A row reads failed before its owner has run reports and made its last save.
   const ownerDead = tracked.status === "failed"
-    ? rowOwnerGone(tracked, liveness)
+    ? judgeOwner(tracked, liveness) === "gone"
     : trackerShowsDeadOwner(tracked, liveness);
   if (!ownerDead) return false;
   const stillDamaged = await runRepo.isRunDamaged?.(
@@ -645,12 +659,31 @@ export async function settleDeadOwnerMethodRuns(
   liveness: OwnerLiveness,
   pid?: number,
 ): Promise<OrphanedMethodRun[]> {
-  const { running, done } = await findDeadOwnerMethodRuns(
+  return await settleMatchedMethodRuns(
     outputRepo,
     runTracker,
-    liveness,
-    pid,
+    await findDeadOwnerMethodRuns(outputRepo, runTracker, liveness, pid),
   );
+}
+
+/** for rows whose owner the caller already judged gone */
+export async function settleMethodRunRows(
+  outputRepo: MethodRunOutputs,
+  runTracker: RunTrackerRepository,
+  rows: readonly ActiveRun[],
+): Promise<OrphanedMethodRun[]> {
+  return await settleMatchedMethodRuns(
+    outputRepo,
+    runTracker,
+    await matchMethodRunOutputs(outputRepo, rows),
+  );
+}
+
+async function settleMatchedMethodRuns(
+  outputRepo: MethodRunOutputs,
+  runTracker: RunTrackerRepository,
+  { running, done }: MethodRunMatch,
+): Promise<OrphanedMethodRun[]> {
   for (const row of done) {
     runTracker.complete(row.id, "interrupted");
     runTracker.markSettled(row.id, "record_settled");

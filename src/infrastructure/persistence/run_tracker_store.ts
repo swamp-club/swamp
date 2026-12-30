@@ -47,6 +47,7 @@ import {
   ActiveRun,
   type ActiveRunData,
   type ActiveRunStatus,
+  type ProcessHost,
 } from "../../domain/models/active_run.ts";
 import {
   RunTrackedElsewhereError,
@@ -54,6 +55,7 @@ import {
 } from "../../domain/models/run_tracker_repository.ts";
 import type { OwnerLiveness } from "../../domain/workflows/orphaned_run_reaper.ts";
 import {
+  judgeTrackedOwner,
   type OwnerProbe,
   trackedOwnerGone,
   type TrackedOwnerRow,
@@ -73,6 +75,8 @@ export { STALE_TTL_MS as DEFAULT_STALE_TTL_MS } from "../../domain/models/active
 export interface TrackerProcess {
   readonly pid: number;
   readonly startTime?: string;
+  /** processHostIdentity() of this process; read when absent */
+  readonly hostIdentity?: string;
   probe(pid: number): OwnerProbe;
 }
 
@@ -119,6 +123,7 @@ export function trackerOwnerGone(
 export function localOwnerLiveness(ownInstanceId?: string): OwnerLiveness {
   return {
     hostname: hostname(),
+    hostIdentity: processHostIdentity(),
     isDead: isProcessGone,
     ownerGone: (row) => trackerOwnerGone(row, ownInstanceId),
   };
@@ -135,12 +140,6 @@ export function namespacedHostIdentity(
   return os === "linux" && !identity.includes("#") ? null : identity;
 }
 
-/** a row naming another host was not registered by its owner, so says nothing */
-function ownHostIdentity(rowHostname: string): string | null {
-  return rowHostname === hostname()
-    ? namespacedHostIdentity(processHostIdentity(), Deno.build.os)
-    : null;
-}
 const RETENTION_DAYS = 7;
 /** backstop retention for an interrupted row that no path ever settles */
 const UNSETTLED_RETENTION_DAYS = 90;
@@ -250,13 +249,20 @@ export class RunTrackerStore implements RunTrackerRepository {
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA busy_timeout=5000");
     this.initializeWithRetry();
-    const localHostname = hostname();
+    const here = this.processHost();
     this.removeObservationSource = registerTrackedRunSource(() =>
       this.findAllRunning().filter((run) =>
-        run.pid === Deno.pid && run.hostname === localHostname
+        run.pid === Deno.pid && run.placementFrom(here) === "here"
       )
         .map((run) => ({ runId: run.id, kind: run.runKind }))
     );
+  }
+
+  private processHost(): ProcessHost {
+    return {
+      hostname: hostname(),
+      hostIdentity: this.process.hostIdentity ?? processHostIdentity(),
+    };
   }
 
   private initializeWithRetry(): void {
@@ -540,9 +546,11 @@ export class RunTrackerStore implements RunTrackerRepository {
     const earlier = this.findById(data.id);
     if (earlier !== null) {
       const over = earlier.status !== "running" ||
-        earlier.hostname !== hostname() ||
         this.reopened.has(data.id) ||
-        trackerOwnerGone(earlier, undefined, this.process);
+        judgeTrackedOwner(earlier, {
+            ...this.processHost(),
+            ownerGone: (row) => trackerOwnerGone(row, undefined, this.process),
+          }) !== "live";
       if (!over) throw new RunTrackedElsewhereError(data.id, earlier.pid);
       this.db.prepare("DELETE FROM active_runs WHERE id = ?").run(data.id);
     }
@@ -566,10 +574,18 @@ export class RunTrackerStore implements RunTrackerRepository {
       data.initiatedBy ?? null,
       data.instanceId ?? null,
       data.definitionId ?? null,
-      ownHostIdentity(data.hostname),
+      this.ownHostIdentity(data.hostname),
       this.ownStartTime(data.pid, data.hostname),
       data.triggeredBy ?? null,
     );
+  }
+
+  /** a row naming another host was not registered by its owner, so says nothing */
+  private ownHostIdentity(rowHostname: string): string | null {
+    const here = this.processHost();
+    return rowHostname === here.hostname
+      ? namespacedHostIdentity(here.hostIdentity, Deno.build.os)
+      : null;
   }
 
   /** a row written for another process is never stamped with this one's */
@@ -581,9 +597,11 @@ export class RunTrackerStore implements RunTrackerRepository {
 
   heartbeat(runId: string): void {
     const now = new Date().toISOString();
+    // a live owner whose row was reaped keeps beating, so it is not read as gone
     const result = this.db.prepare(`
       UPDATE active_runs SET heartbeat_at = ?
-      WHERE id = ? AND status = 'running'
+      WHERE id = ? AND (status = 'running'
+        OR (status = 'interrupted' AND cancel_reason IS NULL))
     `).run(now, runId);
     if (result.changes === 0) {
       logger
@@ -700,7 +718,7 @@ export class RunTrackerStore implements RunTrackerRepository {
       pid,
       hostname,
       instanceId ?? null,
-      ownHostIdentity(hostname),
+      this.ownHostIdentity(hostname),
       this.ownStartTime(pid, hostname),
       now,
       runId,
@@ -721,6 +739,39 @@ export class RunTrackerStore implements RunTrackerRepository {
       "SELECT * FROM active_runs WHERE status = 'running' ORDER BY started_at DESC",
     ).all() as unknown as ActiveRunRow[];
     return rows.map((r) => ActiveRun.fromData(this.rowToData(r)));
+  }
+
+  findUnsettled(): ActiveRun[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM active_runs WHERE status = 'running'
+         OR (status = 'interrupted' AND cancel_reason IS NULL)`,
+    ).all() as unknown as ActiveRunRow[];
+    return rows.map((r) => ActiveRun.fromData(this.rowToData(r)));
+  }
+
+  interruptUnmoved(rows: readonly ActiveRun[]): boolean {
+    const interrupt = this.db.prepare(`
+      UPDATE active_runs
+      SET status = 'interrupted', cancel_reason = NULL,
+          completed_at = CASE status WHEN 'running' THEN ? ELSE completed_at END
+      WHERE id = ? AND pid = ? AND heartbeat_at = ? AND (status = 'running'
+        OR (status = 'interrupted' AND cancel_reason IS NULL))
+    `);
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const all = rows.every((row) =>
+        Number(
+          interrupt.run(now, row.id, row.pid, row.heartbeatAt.toISOString())
+            .changes,
+        ) === 1
+      );
+      this.db.exec(all ? "COMMIT" : "ROLLBACK");
+      return all;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   findStaleRuns(ttlMs: number): ActiveRun[] {
@@ -748,15 +799,23 @@ export class RunTrackerStore implements RunTrackerRepository {
     return rows.map((r) => ActiveRun.fromData(this.rowToData(r)));
   }
 
-  reapStaleRuns(ttlMs: number, instanceId?: string): ActiveRun[] {
-    const currentHostname = hostname();
-    const stale = this.findStaleRuns(ttlMs);
+  reapStaleRuns(
+    ttlMs: number,
+    instanceId?: string,
+    keep: (run: ActiveRun) => boolean = () => false,
+  ): ActiveRun[] {
+    const here = this.processHost();
+    const stale = this.findStaleRuns(ttlMs).filter((run) => !keep(run));
     const reaped: ActiveRun[] = [];
 
     for (const run of stale) {
-      const isLocal = run.isLocalTo(currentHostname, instanceId);
+      const ownInstance = instanceId !== undefined &&
+        run.instanceId === instanceId;
+      const pidDecides = ownInstance ||
+        (!run.isOtherInstanceThan(instanceId) &&
+          run.placementFrom(here) === "here");
 
-      const shouldReap = isLocal
+      const shouldReap = pidDecides
         ? trackerOwnerGone(run, instanceId, this.process)
         : true;
 
@@ -770,13 +829,12 @@ export class RunTrackerStore implements RunTrackerRepository {
   }
 
   findDeadProcessRuns(instanceId?: string): ActiveRun[] {
-    const currentHostname = hostname();
-    const hostIdentity = processHostIdentity();
+    const here = this.processHost();
     // serve's instance id is new each start, so its own earlier rows are
     // judged by pid namespace; reapStaleRuns keeps the instance-id rule
     return this.findAllRunning().filter((run) =>
-      (run.isLocalTo(currentHostname, instanceId) ||
-        run.sharesProcessHost(hostIdentity)) &&
+      run.placementFrom(here) === "here" &&
+      (run.hostIdentity !== null || !run.isOtherInstanceThan(instanceId)) &&
       trackerOwnerGone(run, instanceId, this.process)
     );
   }

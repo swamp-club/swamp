@@ -117,6 +117,7 @@ const CLAIMED_PINNED = [
   "src/libswamp/workflows/nested_cascade.ts",
   "src/libswamp/workflows/reject.ts",
   "src/libswamp/workflows/supersede.ts",
+  "src/serve/left_run_sweep.ts",
 ];
 
 Deno.test("withClaim is called by the pinned run writers", async () => {

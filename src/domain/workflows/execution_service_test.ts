@@ -10832,6 +10832,14 @@ for (
 }
 
 class RecordingRunTracker implements RunTrackerRepository {
+  findUnsettled(): ActiveRun[] {
+    return [];
+  }
+
+  interruptUnmoved(): boolean {
+    return false;
+  }
+
   readonly completions: { runId: string; status: ActiveRunStatus }[] = [];
 
   readonly completionReasons: (string | undefined)[] = [];

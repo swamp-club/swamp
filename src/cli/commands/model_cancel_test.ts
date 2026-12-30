@@ -17,7 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { hostname } from "node:os";
+import { processHostIdentity } from "../../infrastructure/runtime/process.ts";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { dirname, join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { getLogger } from "@logtape/logtape";
@@ -37,6 +44,7 @@ import {
   sameProcessRuns,
   selectMethodRunToCancel,
   settleStoppedMethodRuns,
+  splitOtherContainerRuns,
   splitServeOwnedRuns,
   stopMethodRunOwners,
 } from "./model_cancel.ts";
@@ -54,6 +62,8 @@ import { YamlOutputRepository } from "../../infrastructure/persistence/yaml_outp
 import "../../domain/models/models.ts";
 
 await initializeLogging({});
+
+const LOCAL_HOST = hostname();
 
 // A PID that is not this process, so cancel asks to stop it.
 const OWNER_PID = Deno.pid + 1;
@@ -88,7 +98,7 @@ function methodRun(pid: number): ActiveRun {
     definitionId: "def-1",
     methodName: "execute",
     pid,
-    hostname: "test-host",
+    hostname: LOCAL_HOST,
   });
 }
 
@@ -147,7 +157,7 @@ Deno.test("cancelModelMethodRuns: gives a workflow's process the workflow cancel
       id: crypto.randomUUID(),
       workflowName: "deploy",
       pid: OWNER_PID,
-      hostname: "test-host",
+      hostname: LOCAL_HOST,
     }));
 
     const calls: OwnerStop[] = [];
@@ -352,7 +362,7 @@ function trackerRow(opts: {
     methodName: workflow ? null : "execute",
     workflowName: workflow ? "wf" : null,
     pid: opts.pid,
-    hostname: opts.hostname ?? "test-host",
+    hostname: opts.hostname ?? LOCAL_HOST,
     startedAt,
     heartbeatAt: startedAt,
     status: "running",
@@ -417,7 +427,7 @@ Deno.test("splitServeOwnedRuns: a serve-owned run whose serve is dead on this ho
     [serveRun],
     [serveRun],
     (pid) => pid !== SERVE_PID,
-    "test-host",
+    { hostname: LOCAL_HOST, hostIdentity: LOCAL_HOST },
   );
 
   assertEquals(cancellable, [serveRun]);
@@ -432,7 +442,7 @@ Deno.test("splitServeOwnedRuns: a serve-owned run from another host is skipped e
     [serveRun],
     [serveRun],
     () => false,
-    "other-host",
+    { hostname: "other-host", hostIdentity: "other-host" },
   );
 
   assertEquals(cancellable, []);
@@ -542,7 +552,11 @@ Deno.test("cancelModelMethodRuns: cancels the method-run record an owner killed 
     const [outcome] = await cancelModelMethodRuns([run], "Stop it", {
       tracker,
       outputRepo,
-      liveness: { hostname: "test-host", isDead: () => true },
+      liveness: {
+        hostname: LOCAL_HOST,
+        hostIdentity: processHostIdentity(),
+        isDead: () => true,
+      },
       killProcess: () => Promise.resolve(true),
     });
 
@@ -573,7 +587,8 @@ Deno.test("cancelModelMethodRuns: leaves the record of an owner that saved its o
       tracker,
       outputRepo,
       liveness: {
-        hostname: "test-host",
+        hostname: LOCAL_HOST,
+        hostIdentity: processHostIdentity(),
         isDead: (pid) => pid === OWNER_PID,
       },
       killProcess: async (pid) => {
@@ -622,7 +637,11 @@ Deno.test("cancelModelMethodRuns: an unwritable method-run record leaves its row
           outputRepo.findByIds(type, method, ids),
         save: () => Promise.reject(new Error("disk full")),
       },
-      liveness: { hostname: "test-host", isDead: () => true },
+      liveness: {
+        hostname: LOCAL_HOST,
+        hostIdentity: processHostIdentity(),
+        isDead: () => true,
+      },
       killProcess: () => Promise.resolve(true),
     });
 
@@ -747,7 +766,7 @@ function evidenceOf(
       return Promise.resolve(
         lock && {
           holder: "user@test-host",
-          hostname: "test-host",
+          hostname: LOCAL_HOST,
           pid: OWNER_PID,
           acquiredAt: "2026-01-01T00:00:00.000Z",
           ttlMs: 30_000,
@@ -891,7 +910,11 @@ Deno.test("findMethodRunsOfModel: a synced method-run record only attributes a t
     await cancelModelMethodRuns(runs, undefined, {
       tracker,
       outputRepo: noOutputs,
-      liveness: { hostname: "test-host", isDead: () => false },
+      liveness: {
+        hostname: LOCAL_HOST,
+        hostIdentity: processHostIdentity(),
+        isDead: () => false,
+      },
       killProcess: recordingKill(calls),
     });
     assertEquals(calls.map((c) => c.pid), [OWNER_PID]);
@@ -922,7 +945,8 @@ Deno.test("abandonedMethodRuns: only a stopped run whose owner died with its row
     for (const run of [saved, abandoned, alive]) tracker.register(run);
     tracker.complete(saved.id, "cancelled");
     const liveness = {
-      hostname: "test-host",
+      hostname: LOCAL_HOST,
+      hostIdentity: processHostIdentity(),
       isDead: (pid: number) => pid !== OWNER_PID + 2,
     };
     assertEquals(
@@ -974,7 +998,7 @@ Deno.test("sameProcessRuns: the other running rows of the stopped runs' process,
     id: crypto.randomUUID(),
     workflowName: "wf1",
     pid: OWNER_PID,
-    hostname: "test-host",
+    hostname: LOCAL_HOST,
   });
   const otherProcess = methodRun(OWNER_PID + 1);
   const otherHost = ActiveRun.createModelMethodRun({
@@ -1006,7 +1030,7 @@ Deno.test("settleStoppedMethodRuns: a dead process's other method runs, its nest
       id: crypto.randomUUID(),
       workflowName: "wf1",
       pid: OWNER_PID,
-      hostname: "test-host",
+      hostname: LOCAL_HOST,
     });
     for (const run of [caller, nested, deeper, elsewhere, workflow]) {
       tracker.register(run);
@@ -1019,7 +1043,11 @@ Deno.test("settleStoppedMethodRuns: a dead process's other method runs, its nest
       {
         tracker,
         outputRepo: recordsOf(outputs),
-        liveness: { hostname: "test-host", isDead: () => true },
+        liveness: {
+          hostname: LOCAL_HOST,
+          hostIdentity: processHostIdentity(),
+          isDead: () => true,
+        },
       },
     );
 
@@ -1058,7 +1086,11 @@ Deno.test("settleStoppedMethodRuns: a live owner's other runs are left to it", a
       {
         tracker,
         outputRepo: noOutputs,
-        liveness: { hostname: "test-host", isDead: () => false },
+        liveness: {
+          hostname: LOCAL_HOST,
+          hostIdentity: processHostIdentity(),
+          isDead: () => false,
+        },
       },
     );
 
@@ -1095,7 +1127,11 @@ Deno.test("settleStoppedMethodRuns: a dead process's run whose behavior lock is 
               ? null
               : { release: () => Promise.resolve() },
           ),
-        liveness: { hostname: "test-host", isDead: () => true },
+        liveness: {
+          hostname: LOCAL_HOST,
+          hostIdentity: processHostIdentity(),
+          isDead: () => true,
+        },
       },
     );
 
@@ -1112,5 +1148,161 @@ Deno.test("settleStoppedMethodRuns: a dead process's run whose behavior lock is 
     assertEquals(outcomes.slice(1).every((o) => o.alongside === true), true);
     assertEquals(tracker.findById(held.id)?.status, "running");
     assertEquals(tracker.findById(unsaved.id)?.status, "interrupted");
+  });
+});
+
+Deno.test("stopMethodRunOwners: a run live in another container is left running with advice, while a local one is stopped", async () => {
+  await withTracker(async (tracker, dbPath) => {
+    const other = new RunTrackerStore(dbPath, {
+      process: {
+        pid: OWNER_PID,
+        hostIdentity: `${LOCAL_HOST}#pid:[other]`,
+        probe: () => ({ present: true, zombie: false }),
+      },
+    });
+    // the same pid in both containers
+    const elsewhere = methodRun(OWNER_PID);
+    const local = methodRun(OWNER_PID);
+    other.register(elsewhere);
+    other.close();
+    tracker.register(local);
+    const calls: OwnerStop[] = [];
+
+    const { stopped, errors } = await stopMethodRunOwners(
+      tracker.findAllRunning(),
+      { tracker, killProcess: recordingKill(calls) },
+    );
+    assertEquals(stopped.map((r) => r.id), [local.id]);
+    assertEquals(calls.map((c) => c.pid), [OWNER_PID]);
+    assertEquals(errors.length, 1);
+    assertStringIncludes(String(errors[0]), "in another container");
+
+    calls.length = 0;
+    const alone = await stopMethodRunOwners(
+      [tracker.findById(elsewhere.id)!],
+      { tracker, killProcess: recordingKill(calls) },
+    );
+    assertEquals([alone.stopped, calls], [[], []]);
+  });
+});
+
+Deno.test("stopMethodRunOwners: a pid recorded on another host is never signalled here", async () => {
+  await withTracker(async (tracker) => {
+    const foreign = ActiveRun.fromData({
+      ...methodRun(OWNER_PID).toData(),
+      hostname: `not-${LOCAL_HOST}`,
+    });
+    tracker.register(foreign);
+    const calls: OwnerStop[] = [];
+    await stopMethodRunOwners([foreign], {
+      tracker,
+      killProcess: recordingKill(calls),
+    });
+    assertEquals(calls, []);
+  });
+});
+
+Deno.test("splitServeOwnedRuns: a serve in another container is live though its pid is dead here", () => {
+  const row = ActiveRun.fromData({
+    ...trackerRow({ pid: SERVE_PID, instanceId: "serve-c" }).toData(),
+    hostname: LOCAL_HOST,
+    heartbeatAt: new Date().toISOString(),
+    hostIdentity: `${LOCAL_HOST}#pid:[other]`,
+  });
+  const { cancellable, serveOwned } = splitServeOwnedRuns(
+    [row],
+    [row],
+    () => false,
+  );
+  assertEquals([cancellable, serveOwned.length], [[], 1]);
+});
+
+function agedElsewhere(run: ActiveRun, ageMs: number): ActiveRun {
+  return ActiveRun.fromData({
+    ...run.toData(),
+    heartbeatAt: new Date(Date.now() - ageMs).toISOString(),
+    hostIdentity: `${LOCAL_HOST}#pid:[other]`,
+  });
+}
+
+Deno.test("splitOtherContainerRuns: a live run of another container is set aside with a reason, so it cannot fail a cancel of the others", async () => {
+  await withTracker(async (tracker) => {
+    const local = methodRun(OWNER_PID);
+    tracker.register(local);
+    const live = agedElsewhere(methodRun(OWNER_PID), 30_000);
+    const gone = agedElsewhere(methodRun(OWNER_PID), 91_000);
+
+    const { cancellable, elsewhere } = splitOtherContainerRuns([
+      live,
+      local,
+      gone,
+    ]);
+    assertEquals(cancellable.map((r) => r.id), [local.id, gone.id]);
+    assertEquals(elsewhere.map(({ run }) => run.id), [live.id]);
+    assertStringIncludes(elsewhere[0].reason, "in another container");
+
+    const outcomes = await cancelModelMethodRuns([local], undefined, {
+      tracker,
+      outputRepo: noOutputs,
+      killProcess: recordingKill([]),
+    });
+    assertEquals(outcomes.map((o) => o.status), ["cancelled"]);
+  });
+});
+
+Deno.test("cancelModelMethodRuns: cancelling again once another container's run aged out settles its output", async () => {
+  await withTracker(async (tracker, dbPath) => {
+    const other = new RunTrackerStore(dbPath, {
+      process: {
+        pid: OWNER_PID,
+        hostIdentity: `${LOCAL_HOST}#pid:[other]`,
+        probe: () => ({ present: true, zombie: false }),
+      },
+    });
+    const output = ModelOutput.create({
+      definitionId: createDefinitionId(crypto.randomUUID()),
+      methodName: "execute",
+      provenance: {
+        definitionHash: "h",
+        modelVersion: "1",
+        triggeredBy: "manual",
+      },
+    });
+    output.markRunning(OWNER_PID);
+    other.register(ActiveRun.fromData({
+      ...methodRun(OWNER_PID).toData(),
+      id: output.id,
+      heartbeatAt: new Date(Date.now() - 91_000).toISOString(),
+    }));
+    other.close();
+    const saved: string[] = [];
+
+    // as the command does before it looks for runs to cancel
+    tracker.reapStaleRuns(
+      90_000,
+      undefined,
+      (run) =>
+        run.placementFrom({
+          hostname: LOCAL_HOST,
+          hostIdentity: processHostIdentity(),
+        }) === "other_namespace",
+    );
+    const outcomes = await cancelModelMethodRuns(
+      tracker.findAllRunning(),
+      "stop",
+      {
+        tracker,
+        outputRepo: {
+          findByIds: () => Promise.resolve(new Map([[output.id, output]])),
+          save: (_type, _method, o) => {
+            saved.push(o.status);
+            return Promise.resolve();
+          },
+        } as MethodRunOutputs,
+        killProcess: () => Promise.reject(new Error("signalled")),
+      },
+    );
+    assertEquals(outcomes.map((o) => o.status), ["cancelled"]);
+    assertEquals(saved, ["cancelled"]);
   });
 });

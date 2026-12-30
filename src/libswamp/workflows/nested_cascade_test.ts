@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { processHostIdentity } from "../../infrastructure/runtime/process.ts";
 import { assert, assertEquals } from "@std/assert";
 import { ActiveRun } from "../../domain/models/active_run.ts";
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
@@ -153,7 +154,11 @@ Deno.test("createNestedCascade: a suspended child whose owner still runs is left
   });
   const result = await createNestedCascade(depsOf(built, {
     runTracker: trackerWith(row),
-    liveness: { hostname: HOST, isDead: () => false },
+    liveness: {
+      hostname: HOST,
+      hostIdentity: processHostIdentity(),
+      isDead: () => false,
+    },
   }))(built.ended);
   assertEquals(result.cancelledNestedRuns, []);
   assertEquals(result.detachedNestedRuns.length, 1);
@@ -170,7 +175,11 @@ Deno.test("createNestedCascade: a suspended child whose tracked owner is dead is
   });
   const result = await createNestedCascade(depsOf(built, {
     runTracker: trackerWith(row),
-    liveness: { hostname: HOST, isDead: () => true },
+    liveness: {
+      hostname: HOST,
+      hostIdentity: processHostIdentity(),
+      isDead: () => true,
+    },
   }))(built.ended);
   assertEquals(result.cancelledNestedRuns.length, 1);
 });
