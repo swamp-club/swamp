@@ -85,8 +85,13 @@ const EVENTS: AttachedStartEvent[] = [
   },
 ];
 
+const DEPRECATED: AttachedStartEvent = {
+  kind: "deprecated-variable",
+  message: "use the flag",
+};
+
 Deno.test("renderAttachedStartEvent: json mode writes one object a line, its kind as status and a log line's fields flat", () => {
-  for (const event of EVENTS) {
+  for (const event of [...EVENTS, DEPRECATED]) {
     const out = captured(() => renderAttachedStartEvent(event, "json"));
     assertEquals(out.split("\n").length, 1);
     const parsed = JSON.parse(out);
@@ -116,7 +121,7 @@ Deno.test("renderAttachedStartEvent: log mode prints the address on ready and on
   );
   assertStringIncludes(reported, "http://h:8080/w/edge-dns (ready)");
   assertStringIncludes(reported, "Another swamp serve owns this workspace");
-  for (const event of EVENTS) {
+  for (const event of [...EVENTS, DEPRECATED]) {
     assert(captured(() => renderAttachedStartEvent(event, "log")).length > 0);
   }
 });

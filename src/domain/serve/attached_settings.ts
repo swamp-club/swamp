@@ -38,7 +38,7 @@ export interface ServeOptionSpec {
   readonly hidden: boolean;
 }
 
-const ALLOWED: ReadonlySet<string> = new Set(["repo-dir"]);
+const ALLOWED: ReadonlySet<string> = new Set(["repo-dir", "via-host"]);
 
 const HOST_YAML: ReadonlySet<string> = new Set([
   "port",

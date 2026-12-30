@@ -363,8 +363,8 @@ function RecentRequestsPanel(
         </a>
       </div>
       <p className="host-console-note">
-        A terminal's swamp serve starts its workspace without a request to the
-        root, so that start is not listed.
+        A terminal's swamp serve --via-host starts its workspace without a
+        request to the root, so that start is not listed.
       </p>
       <RecentRequestsBody recent={recent} />
     </section>

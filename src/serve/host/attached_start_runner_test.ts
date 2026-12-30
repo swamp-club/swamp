@@ -118,6 +118,7 @@ class World {
   };
   launches = 0;
   logTail: string[] = [];
+  repoRefusal: Error | null = null;
   version = "1.0.0";
   activeBesideRoot: string[] = [];
   stopRequests: HostStopReason[] = [];
@@ -192,7 +193,10 @@ class World {
       hostLogPath: "/state/logs/host.log",
       readHostLogTail: () => Promise.resolve(this.logTail),
       rootFolder: () => Promise.resolve(this.rootFolder),
-      realPath: (path) => Promise.resolve(path),
+      repoFolder: (path) =>
+        this.repoRefusal === null
+          ? Promise.resolve(path)
+          : Promise.reject(this.repoRefusal),
       importRepo: (path) => {
         this.imports++;
         return Promise.resolve({
@@ -327,6 +331,15 @@ Deno.test("runAttachedStart: with no host and a free host lock it starts one det
     kind: "starting-host",
     logPath: "/state/logs/host.log",
   });
+});
+
+Deno.test("runAttachedStart: a folder that is no swamp repo is refused before a host is started", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  world.repoRefusal = new UserError("isn't a swamp folder");
+  await assertRejects(() => run(world), UserError, "isn't a swamp folder");
+  assertEquals(world.launches, 0);
+  assertEquals(world.imports, 0);
 });
 
 Deno.test("runAttachedStart: as PID 1 with no host it is refused naming swamp serve host as the entrypoint, starting and registering nothing", async () => {
@@ -819,7 +832,7 @@ Deno.test("runAttachedStart: an upgrade restart stops only the host it judged, a
   await assertRejects(
     () => run(world),
     UserError,
-    "was stopped while swamp serve restarted it",
+    "was stopped while swamp serve --via-host restarted it",
   );
   assertEquals(world.stopPids, [7]);
   assertEquals(world.launches, 0);

@@ -332,7 +332,7 @@
     "integration/serve_v3_team_rolling_restart_test.ts": 15.1,
     "integration/serve_v3_token_rotation_test.ts": 1.2,
     "integration/serve_v3_workflow_lease_lapse_test.ts": 73,
-    "integration/serve_via_host_gate_rules_test.ts": 1.5,
+    "integration/serve_via_host_rules_test.ts": 1.5,
     "integration/serve_webhook_route_files_rules_test.ts": 1.2,
     "integration/serve_worker_gateway_record_test.ts": 2.7,
     "integration/serve_workflow_recover_test.ts": 1.7,

@@ -87,7 +87,8 @@ export interface AttachedStartDeps {
   readonly readHostLogTail: () => Promise<readonly string[]>;
   /** host-root's folder by its real path; null when none is recorded */
   readonly rootFolder: () => Promise<string | null>;
-  readonly realPath: (path: string) => Promise<string>;
+  /** the repo by its real path; refuses a folder that is missing or no swamp repo */
+  readonly repoFolder: (path: string) => Promise<string>;
   /** registers the repo by swamp workspace import's rule */
   readonly importRepo: (
     path: string,
@@ -121,6 +122,7 @@ export interface AttachedStartDeps {
 }
 
 export type AttachedStartEvent =
+  | { readonly kind: "deprecated-variable"; readonly message: string }
   /** a detached host keeps running after this command ends, Ctrl-C included */
   | { readonly kind: "starting-host"; readonly logPath: string }
   | { readonly kind: "host-started" }
@@ -231,14 +233,15 @@ async function* attachAndFollow(
   deps: AttachedStartDeps,
   held: Held,
 ): AsyncGenerator<AttachedStartEvent> {
-  const folder = await deps.realPath(repoDir);
+  // before a host is started, which would outlive the refusal
+  const folder = await deps.repoFolder(repoDir);
   const root = await deps.rootFolder();
   if (root !== null && root === folder) {
     // with root: set, host-root is not what the host serves at its address
     await deps.refuseHostRoot();
     throw markErrorPaths(
       new UserError(
-        `${folder} is the serve host's own root workspace, host-root, which the host serves at its own address. Run swamp serve in another repo, or manage host-root with swamp serve host.`,
+        `${folder} is the serve host's own root workspace, host-root, which the host serves at its own address. Run swamp serve --via-host in another repo, or manage host-root with swamp serve host.`,
       ),
       [folder],
     );
@@ -337,7 +340,7 @@ async function* attachAndFollow(
       throw new UserError(
         `Workspace ${name} kept exiting, so the serve host stopped restarting it${
           verdict.reason === null ? "" : `: ${verdict.reason}`
-        }. Fix the cause, then run swamp serve again.`,
+        }. Fix the cause, then run swamp serve --via-host again.`,
       );
     }
     if (verdict.kind === "host-gone") {
@@ -557,7 +560,7 @@ async function stopForRestart(
     case "stopped":
       if (outcome.stopReason === "stop") {
         throw new UserError(
-          `The serve host (pid ${outcome.pid}) was stopped while swamp serve restarted it, so no host was started. Run swamp serve again to start one.`,
+          `The serve host (pid ${outcome.pid}) was stopped while swamp serve --via-host restarted it, so no host was started. Run swamp serve --via-host again to start one.`,
         );
       }
       return "stopped";
@@ -568,11 +571,11 @@ async function stopForRestart(
       return "changed";
     case "still-draining":
       throw new UserError(
-        `The serve host (pid ${outcome.pid}) was asked to restart for this swamp's version and is still draining. Wait with swamp serve host status, then run swamp serve again.`,
+        `The serve host (pid ${outcome.pid}) was asked to restart for this swamp's version and is still draining. Wait with swamp serve host status, then run swamp serve --via-host again.`,
       );
     case "daemon-run":
       throw new UserError(
-        `The serve host (pid ${outcome.pid}) is run by the swamp serve host daemon, so swamp serve does not restart it. ${HOST_STOP_HELP}.`,
+        `The serve host (pid ${outcome.pid}) is run by the swamp serve host daemon, so swamp serve --via-host does not restart it. ${HOST_STOP_HELP}.`,
       );
     case "unreadable":
       throw hostRefusal("unreadable", outcome.reason, deps.stateDir);
@@ -599,7 +602,7 @@ async function* startHost(
   if (outcome.kind === "unstarted") {
     throw markErrorPaths(
       new UserError(
-        `The serve host could not be started in the background: ${outcome.reason}. Run swamp serve host to start one, then run swamp serve again.`,
+        `The serve host could not be started in the background: ${outcome.reason}. Run swamp serve host to start one, then run swamp serve --via-host again.`,
       ),
       [deps.hostLogPath],
     );
@@ -707,7 +710,7 @@ function foundOrRefuse(
   if (read.kind === "found") return read.workspace;
   if (read.kind === "absent") return null;
   throw new UserError(
-    `${read.reason}. Fix or remove it, then run swamp serve again; workspace ${name} is left as it is.`,
+    `${read.reason}. Fix or remove it, then run swamp serve --via-host again; workspace ${name} is left as it is.`,
   );
 }
 
@@ -728,7 +731,7 @@ function isLive(record: HostRecordView): boolean {
 
 function beingDeleted(name: string): UserError {
   return new UserError(
-    `Workspace ${name} is being deleted by the serve host, so it cannot be attached. Wait until it is gone, then run swamp serve again.`,
+    `Workspace ${name} is being deleted by the serve host, so it cannot be attached. Wait until it is gone, then run swamp serve --via-host again.`,
   );
 }
 
@@ -743,7 +746,7 @@ function hostLost(
   switch (why) {
     case "stopped":
       return new UserError(
-        `The serve host was stopped, so workspace ${name} no longer runs. Run swamp serve again to start a host and serve it.`,
+        `The serve host was stopped, so workspace ${name} no longer runs. Run swamp serve --via-host again to start a host and serve it.`,
       );
     case "second-death": {
       const tail = logTail.length === 0
@@ -764,15 +767,15 @@ function hostLost(
       return new UserError(
         `The serve host run by the swamp serve host daemon did not come back within ${
           HOST_LOSS_WAIT_MS / 1000
-        } s, so workspace ${name} no longer runs. Check it with swamp serve host daemon status, then run swamp serve again.`,
+        } s, so workspace ${name} no longer runs. Check it with swamp serve host daemon status, then run swamp serve --via-host again.`,
       );
     case "foreground":
       return new UserError(
-        `The serve host run in a terminal stopped, so workspace ${name} no longer runs. Start it again with swamp serve host, then run swamp serve again.`,
+        `The serve host run in a terminal stopped, so workspace ${name} no longer runs. Start it again with swamp serve host, then run swamp serve --via-host again.`,
       );
     case "gone":
       return new UserError(
-        `The serve host stopped, so workspace ${name} no longer runs. Run swamp serve again to start a host and serve it.`,
+        `The serve host stopped, so workspace ${name} no longer runs. Run swamp serve --via-host again to start a host and serve it.`,
       );
     case "unreadable":
       return hostRefusal("unreadable", detail, stateDir);
@@ -813,7 +816,7 @@ function hostRefusal(
   switch (why) {
     case "pid-one":
       return new UserError(
-        "No serve host is running, and swamp is running as PID 1, where nothing would reap a host started in the background. Run swamp serve host as the container's entrypoint, then run swamp serve in it.",
+        "No serve host is running, and swamp is running as PID 1, where nothing would reap a host started in the background. Run swamp serve host as the container's entrypoint, then run swamp serve --via-host in it.",
       );
     case "api-key":
       return new UserError(
@@ -821,7 +824,7 @@ function hostRefusal(
       );
     case "replaced":
       return new UserError(
-        `The serve host (pid ${detail}) runs a swamp binary that has since been replaced, as an update does, so it can start no workspace. Run swamp serve host stop, then run swamp serve again to start a host with this swamp.`,
+        `The serve host (pid ${detail}) runs a swamp binary that has since been replaced, as an update does, so it can start no workspace. Run swamp serve host stop, then run swamp serve --via-host again to start a host with this swamp.`,
       );
     case "old":
       return detail === null
@@ -839,13 +842,13 @@ function hostRefusal(
         );
     case "stopping":
       return new UserError(
-        "The serve host is stopping. Start it again with swamp serve host once it has stopped, then run swamp serve again.",
+        "The serve host is stopping. Start it again with swamp serve host once it has stopped, then run swamp serve --via-host again.",
       );
     case "still-starting":
       return new UserError(
         `The serve host has been starting for over ${
           HOST_START_WAIT_MS / 1000
-        } s. Check its output, then run swamp serve again.`,
+        } s. Check its output, then run swamp serve --via-host again.`,
       );
     case "unreadable":
       return markErrorPaths(

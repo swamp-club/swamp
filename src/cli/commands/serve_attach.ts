@@ -34,6 +34,10 @@ import {
   API_KEY_FILE_ENV,
   readCredentialFile,
 } from "../../infrastructure/persistence/api_key_source.ts";
+import {
+  SERVE_VIA_HOST_VARIABLE_DEPRECATED,
+  type ServeViaHostOptIn,
+} from "../../domain/serve/serve_via_host_gate.ts";
 import { probeHostProcess } from "../../infrastructure/persistence/host_record_file.ts";
 import { hostStateLockHeld } from "../../infrastructure/persistence/host_state_lock.ts";
 import {
@@ -58,6 +62,7 @@ import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { result } from "../../libswamp/stream.ts";
 import { createWorkspaceDeps } from "../../libswamp/workspace/deps.ts";
+import { importableFolder } from "../../libswamp/workspace/workspace_store.ts";
 import { workspaceImport } from "../../libswamp/workspace/import.ts";
 import { renderAttachedStartEvent } from "../../presentation/output/serve_attach_output.ts";
 import {
@@ -168,12 +173,20 @@ async function readServeYaml(path: string): Promise<unknown> {
   }
 }
 
-/** a gated swamp serve: the host runs the repo's serve, and this process owns it */
+/** the host runs the repo's serve, and this process owns it */
 export async function runServeAttach(
   options: GlobalOptions & { readonly repoDir?: string },
   serveOptions: readonly CliffyOption[],
+  optIn: ServeViaHostOptIn,
 ): Promise<void> {
   const ctx = createContext(options, ["serve"]);
+  if (optIn === "variable") {
+    // an output line, since --json and --quiet both drop a logged warning
+    renderAttachedStartEvent({
+      kind: "deprecated-variable",
+      message: SERVE_VIA_HOST_VARIABLE_DEPRECATED,
+    }, ctx.outputMode);
+  }
   const repoDir = resolve(resolveRepoDir(options.repoDir));
   const configDir = resolve(getSwampConfigDir());
   const swampHome = resolve(getSwampDataDir());
@@ -188,7 +201,7 @@ export async function runServeAttach(
   });
   if (refusals.length > 0) {
     throw new UserError(
-      `Under a serve host, swamp serve takes a repo's settings from files only:\n${
+      `Under a serve host, swamp serve --via-host takes a repo's settings from files only:\n${
         refusals.map((refusal) => `  - ${refusal}`).join("\n")
       }`,
     );
@@ -358,7 +371,10 @@ export function createAttachDeps(options: {
         return folder;
       }
     },
-    realPath: (path) => Deno.realPath(path),
+    repoFolder: async (path) =>
+      await Deno.realPath(
+        await importableFolder(createWorkspaceDeps({ version: VERSION }), path),
+      ),
     importRepo: async (path) => {
       try {
         const { data } = await result(
@@ -382,7 +398,7 @@ export function createAttachDeps(options: {
       } catch (error) {
         if (error instanceof LockTimeoutError) {
           throw new UserError(
-            `Workspace ${name} is busy with another change. Run swamp serve again in a moment.`,
+            `Workspace ${name} is busy with another change. Run swamp serve --via-host again in a moment.`,
           );
         }
         throw error;

@@ -51,12 +51,16 @@ export function EmptyWorkspaces({ copy }: { copy: CopyFn }) {
   return (
     <div className="panel host-console-empty">
       <EmptyState title="No workspaces yet">
-        Run <span className="mono">swamp serve</span>{" "}
+        Run <span className="mono">swamp serve --via-host</span>{" "}
         in a repo to serve it here, at{" "}
         <span className="mono">/w/&lt;name&gt;</span>. It runs while that
         terminal stays open. Or create an empty one with New workspace.
       </EmptyState>
-      <CopyableSnippet code="swamp serve" label="Command" copy={copy} />
+      <CopyableSnippet
+        code="swamp serve --via-host"
+        label="Command"
+        copy={copy}
+      />
     </div>
   );
 }
@@ -66,13 +70,14 @@ const HELD_BY_MEANINGS: Record<ConsoleHeldBy, ReactNode> = {
   terminal: (
     <>
       started by{" "}
-      <span className="mono">swamp serve</span>; it stops when that terminal
-      exits.
+      <span className="mono">swamp serve --via-host</span>; it stops when that
+      terminal exits.
     </>
   ),
   stopped_by_terminal: (
     <>
-      its <span className="mono">swamp serve</span> was stopped with Ctrl-C.
+      its <span className="mono">swamp serve --via-host</span>{" "}
+      was stopped with Ctrl-C.
     </>
   ),
   terminal_closed: "its terminal exited, so the host stopped it.",

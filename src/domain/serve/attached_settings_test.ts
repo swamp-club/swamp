@@ -33,6 +33,7 @@ const option = (name: string, hidden = false): ServeOptionSpec => ({
 
 const OPTIONS = [
   option("repo-dir"),
+  option("via-host"),
   option("config"),
   option("port"),
   option("trusted-hosts"),
@@ -68,8 +69,9 @@ function input(over: Partial<AttachedSettingsInput>): AttachedSettingsInput {
   };
 }
 
-Deno.test("classifyServeOption: repo-dir passes, listener flags name host.yaml, hidden ones are the host's, the rest are the repo's", () => {
+Deno.test("classifyServeOption: repo-dir and via-host pass, listener flags name host.yaml, hidden ones are the host's, the rest are the repo's", () => {
   assertEquals(classifyServeOption(option("repo-dir")), "allowed");
+  assertEquals(classifyServeOption(option("via-host")), "allowed");
   assertEquals(classifyServeOption(option("port")), "host-yaml");
   assertEquals(classifyServeOption(option("cert-file")), "host-yaml");
   assertEquals(classifyServeOption(option("trusted-hosts")), "unsupported");
@@ -84,10 +86,12 @@ Deno.test("classifyServeOption: repo-dir passes, listener flags name host.yaml, 
   assertEquals(classifyServeOption(option("a-new-option")), "serve-yaml");
 });
 
-Deno.test("attachedSettingsRefusals: nothing given is nothing refused, and repo-dir passes", () => {
+Deno.test("attachedSettingsRefusals: nothing given is nothing refused, and repo-dir and via-host pass", () => {
   assertEquals(attachedSettingsRefusals(input({})), []);
   assertEquals(
-    attachedSettingsRefusals(input({ explicitFlags: new Set(["repo-dir"]) })),
+    attachedSettingsRefusals(
+      input({ explicitFlags: new Set(["repo-dir", "via-host"]) }),
+    ),
     [],
   );
 });

@@ -6,7 +6,8 @@ grant-based access control.
 For a team writing one v3 datastore through serve (team mode), see
 [team-mode.md](team-mode.md). To join serves to a hub that sees them all (serve
 federation), see [federation.md](federation.md). To run several workspaces
-behind one address (`swamp serve host`), see [host.md](host.md).
+behind one address (`swamp serve host`), or serve this repo through a host with
+`swamp serve --via-host`, see [host.md](host.md).
 
 ## serve.yaml Version 2
 

@@ -162,9 +162,9 @@ const REFUSAL_TEXT: Readonly<Record<ConsoleRefusal, string>> = {
   env_file_refused:
     "The host refuses its .swamp/serve.env file, and starts it once the file is fixed or removed. Run swamp serve host status on the host's machine for the details.",
   owner_env_missing:
-    "The environment file its terminal's swamp serve wrote is missing. Run swamp serve in its repo again, or choose Keep running.",
+    "The environment file its terminal's swamp serve wrote is missing. Run swamp serve --via-host in its repo again, or choose Keep running.",
   owner_env_refused:
-    "The host refuses the environment file its terminal's swamp serve wrote. Run swamp serve in its repo again, or choose Keep running.",
+    "The host refuses the environment file its terminal's swamp serve wrote. Run swamp serve --via-host in its repo again, or choose Keep running.",
 };
 const REFUSALS: ReadonlySet<unknown> = new Set(Object.keys(REFUSAL_TEXT));
 

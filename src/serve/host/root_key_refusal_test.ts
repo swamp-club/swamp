@@ -148,7 +148,7 @@ Deno.test("refuseRootKey: an unregistered repo gets the import command and its a
       "5. Resume the workspace: swamp serve workspace resume repo",
       `6. Point its clients at ${ADDRESS}/w/repo`,
       `A client still set to ${ADDRESS} reaches host-root, not this repo`,
-      "7. Run swamp serve again.",
+      "7. Run swamp serve --via-host again.",
     ]);
     assert(!message.includes("does not exist"));
     assert(!message.includes("answers 503"));

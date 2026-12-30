@@ -156,7 +156,7 @@ const GUARDED_PINNED = [
   // builds a sync service to scan the remote index, and reads the format marker
   // before writing; writes go through requireInitializedRepoUnlocked
   "src/cli/commands/doctor_datastores.ts:createV2IndexDamageRepairDeps (x2)",
-  "src/cli/commands/serve.ts:serveCommand (x9)",
+  "src/cli/commands/serve.ts:serveCommand (x10)",
   // serve and the token commands pass a config from resolveDatastoreForRepo or
   // requireInitializedRepoUnlocked; it only reads the root's control plane
   "src/cli/root_control_plane_store.ts:openRootControlPlaneStore",

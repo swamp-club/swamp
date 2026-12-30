@@ -17,12 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
   awaitFirstFollowerCatchUp,
   FOLLOWER_READY_RETRY_MS,
   FOLLOWER_READY_STALL_LOG_MS,
   FOLLOWER_READY_WAIT_MS,
+  hostedFollowerGivesUp,
 } from "./follower_ready.ts";
 
 function clock() {
@@ -107,4 +108,22 @@ Deno.test("awaitFirstFollowerCatchUp: ends as soon as the node leads or shuts do
     "ended",
   );
   assertEquals(never, 0);
+});
+
+Deno.test("hostedFollowerGivesUp: only a connection that is down ends the wait, naming the leader and the cause", () => {
+  const address = "https://node-1.internal:9090";
+  assertEquals(
+    hostedFollowerGivesUp({ live: true, lastFailure: "reset" }, address),
+    undefined,
+  );
+  const why = hostedFollowerGivesUp(
+    { live: false, lastFailure: "invalid peer certificate" },
+    address,
+  );
+  assertStringIncludes(why ?? "", address);
+  assertStringIncludes(why ?? "", "invalid peer certificate");
+  assertStringIncludes(
+    hostedFollowerGivesUp({ live: false, lastFailure: null }, undefined) ?? "",
+    "no connection to it was made",
+  );
 });

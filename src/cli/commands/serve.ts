@@ -163,7 +163,7 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { ownExtensionDirs } from "../extension_code_dirs.ts";
-import { isServeViaHostEnabled } from "../../domain/serve/serve_via_host_gate.ts";
+import { serveViaHostOptIn } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   attachSignalWaits,
   cacheRelativeMarkPath,
@@ -331,8 +331,13 @@ import {
   type GrantReloadPrepared,
 } from "../../serve/serve_grant_reload.ts";
 import { summarizeServeReload } from "../../serve/serve_reload_summary.ts";
-import { readProcessStartTime } from "../../infrastructure/process/process_kill.ts";
 import {
+  readProcessCommand,
+  readProcessStartTime,
+} from "../../infrastructure/process/process_kill.ts";
+import {
+  pidFileNamesAnotherServe,
+  processExists,
   removePidFileIfOurs,
   writeServePidFiles,
 } from "../../serve/serve_pid_file.ts";
@@ -1045,7 +1050,10 @@ import {
   FollowerFeed,
   followerUnreadyReason,
 } from "../../serve/follower_feed.ts";
-import { awaitFirstFollowerCatchUp } from "../../serve/follower_ready.ts";
+import {
+  awaitFirstFollowerCatchUp,
+  hostedFollowerGivesUp,
+} from "../../serve/follower_ready.ts";
 import type { DeviceGrantOptions } from "../../serve/device_grant.ts";
 import type { ServeCommitEffects } from "../../serve/serve_commit_effects.ts";
 import { wireFollowerPolicy } from "../../serve/follower_policy_wiring.ts";
@@ -1069,11 +1077,16 @@ import {
 import {
   advertiseAddressInCleartext,
   followerCleartextRefusal,
+  hostedFollowRefusal,
   serializeServeLeader,
   SERVE_LEADER_KEY,
   type ServeLeader,
+  unreachableServeLeader,
 } from "../../domain/datastore_v3/serve_leader.ts";
-import { SERVE_WRITER_LEASE_TTL_MS } from "../../domain/datastore_v3/writer_lease.ts";
+import {
+  SERVE_WRITER_LEASE_TTL_MS,
+  V3_WRITER_BUSY_CODE,
+} from "../../domain/datastore_v3/writer_lease.ts";
 import { coLocatedTokenKeyWarningFor } from "../../serve/token_key_exposure.ts";
 import { reapWebhookDeliveryClaims } from "../../serve/webhook_delivery_claims.ts";
 import {
@@ -2056,6 +2069,10 @@ export const serveCommand = new Command()
   .example("Start server", "swamp serve")
   .example("Custom port", "swamp serve --port 8080")
   .example(
+    "Through the background serve host (preview)",
+    "swamp serve --via-host",
+  )
+  .example(
     "Config file",
     "swamp serve --config /etc/swamp/serve.yaml",
   )
@@ -2078,6 +2095,13 @@ export const serveCommand = new Command()
   .option(
     "--config <path:string>",
     "Path to serve config file (default: .swamp/serve.yaml; a relative path resolves against the repository)",
+  )
+  .option(
+    "--via-host",
+    "Preview: serve this repository through your background serve host instead of on a port of its own. " +
+      "Starts the host when none runs, and the address becomes <host address>/w/<name>. " +
+      "Ctrl-C stops this repository's serve and leaves the host running (see swamp serve host stop). " +
+      "Takes settings from .swamp/serve.yaml and host.yaml only, so other serve flags are refused",
   )
   .option("--port <port:number>", "Port to listen on", { default: 9090 })
   .option("--host <host:string>", "Host to bind to", { default: "127.0.0.1" })
@@ -2535,9 +2559,13 @@ export const serveCommand = new Command()
   )
   .action(async function (options: AnyOptions) {
     releaseReplacedBundles();
-    if (isServeViaHostEnabled((name) => Deno.env.get(name))) {
+    const viaHost = serveViaHostOptIn(
+      options.viaHost === true,
+      (name) => Deno.env.get(name),
+    );
+    if (viaHost !== null) {
       const { runServeAttach } = await import("./serve_attach.ts");
-      return await runServeAttach(options, this.getBaseOptions(true));
+      return await runServeAttach(options, this.getBaseOptions(true), viaHost);
     }
     using bootTrace = new ServeBootTrace();
     const ctx = createContext(options as GlobalOptions, ["serve"]);
@@ -2930,6 +2958,27 @@ export const serveCommand = new Command()
         : `${tlsEnabled ? "https" : "http"}://${
           host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
         }:${port}`);
+    // a node with an address of its own is one of a team, whose leader may not
+    // have recorded its address yet
+    if (
+      v3Location !== undefined && v3Follows &&
+      (options.hostedWorkspace === true || leaderAddress === undefined)
+    ) {
+      const other = await unreachableServeLeader({
+        lease: () => v3WriterLeaseHolder(v3Location.path),
+        leader: () => v3ServeControlPlaneAt(v3Location).get(SERVE_LEADER_KEY),
+      });
+      if (other !== undefined && options.hostedWorkspace === true) {
+        // exits 75, which a host retries without counting a crash
+        throw new UserError(hostedFollowRefusal(other), V3_WRITER_BUSY_CODE);
+      }
+      if (other !== undefined) {
+        logger.warn(
+          "Another swamp serve ({holder}, pid {pid}) already serves this repository's datastore and publishes no address to follow, so /ready stays 503 until it stops and this serve takes over. Stop that serve, or run swamp serve workspace suspend for its workspace if a serve host runs it",
+          { holder: other.holder, pid: other.pid },
+        );
+      }
+    }
     if (v3Location !== undefined && v3Follows) {
       const refusal = await followerCleartextRefusal(
         () => v3ServeControlPlaneAt(v3Location).get(SERVE_LEADER_KEY),
@@ -9550,20 +9599,39 @@ export const serveCommand = new Command()
       ? swampPath(resolvedRepoDir, "serve.pid")
       : null;
 
-    if (reloadOnHangup && pidPath) {
+    let latePidWrite: Promise<void> | undefined;
+    const writePidFile = async (path: string, required: boolean) => {
       try {
-        await writeServePidFiles(pidPath, {
+        await writeServePidFiles(path, {
           pid: Deno.pid,
           startTime: await readProcessStartTime(Deno.pid),
           executable: basename(Deno.execPath()),
         });
-        logger.info`SIGHUP reloads this serve, PID file written to ${pidPath}`;
+        logger.info`SIGHUP reloads this serve, PID file written to ${path}`;
       } catch (err) {
         // --hot-reload asked for the local reload; without it a read-only repo
         // must not stop a serve that only gained the option
-        if (hotReload) throw err;
+        if (required) throw err;
         logger
-          .warn`Could not write ${pidPath}, so swamp serve reload works here only with --server: ${err}`;
+          .warn`Could not write ${path}, so swamp serve reload works here only with --server: ${err}`;
+      }
+    };
+
+    if (reloadOnHangup && pidPath) {
+      const leftToAnother = v3Follows &&
+        await pidFileNamesAnotherServe(pidPath, Deno.pid, {
+          processExists,
+          startTime: readProcessStartTime,
+          command: readProcessCommand,
+        });
+      if (leftToAnother) {
+        logger
+          .info`${pidPath} names the serve this one follows, so swamp serve reload without --server reaches that one until this serve takes over`;
+        startWhenLeading(() => {
+          if (!shuttingDown) latePidWrite = writePidFile(pidPath, false);
+        });
+      } else {
+        await writePidFile(pidPath, hotReload);
       }
 
       Deno.addSignalListener("SIGHUP", () => {
@@ -9608,6 +9676,8 @@ export const serveCommand = new Command()
           serveHandover.begin();
         }
       });
+      // a write still going would land after the removal
+      await latePidWrite;
       // a stale file would point swamp serve reload at whatever process
       // reuses this pid
       if (pidPath) await removePidFileIfOurs(pidPath, Deno.pid);
@@ -11353,6 +11423,7 @@ export const serveCommand = new Command()
     ) {
       const effectsReachNow = serveFollowerEffectsReachNow;
       let effectsReached: (() => boolean) | undefined;
+      let givesUp: string | undefined;
       await awaitFirstFollowerCatchUp({
         caughtUp: async () => {
           if (effectsReached === undefined) {
@@ -11363,16 +11434,32 @@ export const serveCommand = new Command()
           }
           return effectsReached();
         },
-        ended: () => shuttingDown || serveLeadership?.role !== "follower",
-        stalled: (waitedMs) =>
+        ended: () =>
+          givesUp !== undefined || shuttingDown ||
+          serveLeadership?.role !== "follower",
+        stalled: (waitedMs) => {
+          const state = followerFeedAtBoot.describeCatchUp();
           logger.warn(
             "This serve node's copy has not caught up with the leader after {seconds}s; /ready stays 503 until it has: {state}",
-            {
-              seconds: Math.round(waitedMs / 1000),
-              state: followerFeedAtBoot.describeCatchUp(),
-            },
-          ),
+            { seconds: Math.round(waitedMs / 1000), state },
+          );
+          if (options.hostedWorkspace === true) {
+            givesUp = hostedFollowerGivesUp(
+              state,
+              connectionCtx.followerGate?.leader()?.address,
+            );
+          }
+        },
       });
+      if (
+        givesUp !== undefined && !shuttingDown &&
+        serveLeadership?.role === "follower"
+      ) {
+        // set first, so a shutdown that fails still exits with it
+        Deno.exitCode = SAFE_RESTART_EXIT_CODE;
+        await startShutdown();
+        throw new UserError(givesUp, V3_WRITER_BUSY_CODE);
+      }
     }
     // before listening, so a serve restarted with a narrower allowlist never
     // answers an existing sign-in with the wider ceiling

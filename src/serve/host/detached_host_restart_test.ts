@@ -151,6 +151,10 @@ Deno.test("restartDetachedHost: a missing launch environment reads as not runnin
   refused.kept = { kind: "refused", path: "/x", reason: "others can read it" };
   const error = await assertRejects(() => restartDetachedHost(refused.deps()));
   assertStringIncludes((error as Error).message, "left running");
+  assertStringIncludes(
+    (error as Error).message,
+    "then swamp serve --via-host.",
+  );
   assertEquals(refused.stops, []);
 
   const noBinary = new Fake();
@@ -164,6 +168,7 @@ Deno.test("restartDetachedHost: a new host that exits is reported with the end o
   fake.started = { kind: "fail", why: "exited", logTail: ["port in use"] };
   const error = await assertRejects(() => restartDetachedHost(fake.deps()));
   assertStringIncludes((error as Error).message, "port in use");
+  assertStringIncludes((error as Error).message, "next swamp serve --via-host");
 });
 
 Deno.test("restartDetachedHost: a host not older than the installed version, or a version that cannot be ordered, is left alone", async () => {

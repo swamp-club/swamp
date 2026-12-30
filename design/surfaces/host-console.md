@@ -25,7 +25,7 @@ show that this is a host.
 Someone who opens the root wants to know three things:
 
 - Which repos are served here, and at what address?
-- Which are held by a terminal's `swamp serve`, and which run in the background?
+- Which are held by a terminal's `swamp serve --via-host`, and which run in the background?
 - What is failing, and why?
 
 Today only `swamp serve host status` and `swamp serve workspace …` answer them.
@@ -137,7 +137,7 @@ its view, so the sidebar never links to one that is not built:
    refused row shows Refused with no reason. A
    failure with no denial, such as a name already taken, shows Failed, since
    the audit log keeps no reason for it; one whose denials the read could not
-   cover shows Not completed. A terminal's `swamp serve` starts its workspace
+   cover shows Not completed. A terminal's `swamp serve --via-host` starts its workspace
    without a request, so that start is not listed.
 
 Whether Activity and Access are listed comes from the root: a console root's
@@ -159,7 +159,7 @@ When the root's auth mode is `none`, a banner says that anyone on the machine
 can manage these workspaces. It names where to set an auth mode: `host-root`'s
 own `.swamp/serve.yaml`.
 
-With no workspaces, the page says "No workspaces yet. Run `swamp serve` in a
+With no workspaces, the page says "No workspaces yet. Run `swamp serve --via-host` in a
 repo to serve it here, at `/w/<name>`", that it runs while that terminal stays
 open, and that New workspace creates an empty one, with a button that copies the
 command (`EmptyWorkspaces` in `ConsoleNotices.tsx`).

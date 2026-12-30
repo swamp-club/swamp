@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import {
+  pidFileNamesAnotherServe,
   probeServePid,
   readServePidSidecar,
   removePidFileIfOurs,
@@ -186,5 +187,30 @@ Deno.test("removePidFileIfOurs: removes this serve's sidecar even when serve.pid
     );
     assertEquals(await removePidFileIfOurs(path, 4242), false);
     assertEquals(await readServePidSidecar(path), undefined);
+  });
+});
+
+Deno.test("pidFileNamesAnotherServe: only a file naming another serve that still runs is left to it", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "serve.pid");
+    const names = (deps: ServePidProbeDeps) =>
+      pidFileNamesAnotherServe(path, 4242, deps);
+    assertEquals(await names(exists("t1")), false);
+    await writeServePidFiles(path, {
+      pid: 5151,
+      startTime: "t1",
+      executable: "swamp",
+    });
+    assertEquals(await names(exists("t1")), true);
+    assertEquals(await names(exists(undefined)), true);
+    assertEquals(await names(exists("t2", "/usr/bin/vim notes")), false);
+    assertEquals(
+      await names({ ...exists("t1"), processExists: () => false }),
+      false,
+    );
+    await writeServePidFiles(path, { pid: 4242, startTime: "t1" });
+    assertEquals(await names(exists("t1")), false);
+    await Deno.writeTextFile(path, "not a pid");
+    assertEquals(await names(exists("t1")), false);
   });
 });

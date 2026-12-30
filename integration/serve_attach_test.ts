@@ -781,6 +781,29 @@ function gateCredential(env: Record<string, string>) {
   );
 }
 
+Deno.test("serve attach: a missing folder and one that is no swamp repo are refused by name, and no host is started", async () => {
+  await using f = await fixture();
+  const plain = join(f.dir, "plain");
+  await Deno.mkdir(plain);
+  let launches = 0;
+  for (
+    const [folder, message] of [
+      [join(f.dir, "missing"), "There's no folder at"],
+      [plain, "isn't a swamp folder"],
+    ]
+  ) {
+    const attach = f.attach(folder, () => ({
+      startDetachedHost: () => {
+        launches++;
+        return Promise.reject(new Error("a host was started"));
+      },
+    }));
+    await assertRejects(() => attach.done, UserError, message);
+    assertEquals(attach.events, []);
+  }
+  assertEquals(launches, 0);
+});
+
 Deno.test("serve attach: a detached host started from a shell with only a key file signs in with it, and so does host-root, while a bare key never reaches it", async () => {
   const dir = await Deno.makeTempDir({ prefix: "swamp-attach-key-" });
   try {
@@ -822,6 +845,7 @@ Deno.test("serve attach: with no host, a bare key and an empty or missing key fi
   const dir = await Deno.makeTempDir({ prefix: "swamp-attach-key-refused-" });
   try {
     await Deno.writeTextFile(join(dir, "empty-key"), "\n");
+    await Deno.writeTextFile(join(dir, ".swamp.yaml"), "repoId: r\n");
     const cases: [Record<string, string>, string][] = [
       [{ SWAMP_API_KEY: "swamp_k" }, "SWAMP_API_KEY_FILE to it"],
       [{ SWAMP_API_KEY_FILE: "empty-key" }, "file is empty"],
