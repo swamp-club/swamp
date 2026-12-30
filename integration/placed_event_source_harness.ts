@@ -112,6 +112,8 @@ export interface PlacedSource {
   /** the runs its events started */
   readonly runs: () => ReturnType<typeof runsOf>;
   readonly running: (worker: string) => Promise<void>;
+  /** while held, a source that ended is not placed again, however long the test takes */
+  readonly starts: { held: boolean };
 }
 
 /** a serve whose one source is placed on the rig's workers, and leads */
@@ -137,8 +139,14 @@ export async function withPlacedSource(
           config: { url: rig.upstream.url, mode: "known", ...options.config },
           ...placement,
         }]);
+        const starts = { held: false };
         await using serve = eventServe(repo, settings, {
-          placements: rig.placements,
+          placements: {
+            take: (entry, options) =>
+              starts.held
+                ? { kind: "waiting", waitingFor: "the test" }
+                : rig.placements.take(entry, options),
+          },
           ...(options.adjust ? { adjust: options.adjust } : {}),
         });
         const status = () => serve.host.status()[0];
@@ -147,6 +155,7 @@ export async function withPlacedSource(
           rig,
           serve,
           status,
+          starts,
           workflow,
           runs: () => runsOf(repo, workflow),
           running: (worker) =>

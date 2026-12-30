@@ -219,16 +219,19 @@ Deno.test({
       const runs = async () =>
         (await runsOf(repo, workflow))
           .map((run) => `${run.inputs?.total} ${run.status}`).sort();
-      await waitFor(
-        async () => (await runs()).join() === "3 succeeded",
-        "the woken run ends",
-      );
-      await settled(serve.ctx);
-      await sweepSignalStarts(serve.ctx);
+      // the next run starts as the woken one ends, so neither is seen alone
       await waitFor(
         async () => (await runs()).join() === "3 succeeded,4 suspended",
-        "the held event starts the next run",
+        "the woken run ends and the held event starts the next run",
       );
+      const [woken, next] = (await runsOf(repo, workflow))
+        .sort((a, b) => Number(a.inputs?.total) - Number(b.inputs?.total));
+      assert(woken.completedAt!.getTime() <= next.startedAt!.getTime());
+
+      await settled(serve.ctx);
+      await sweepSignalStarts(serve.ctx);
+      await settled(serve.ctx);
+      assertEquals(await runs(), ["3 succeeded", "4 suspended"]);
     }),
 });
 

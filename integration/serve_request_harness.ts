@@ -37,7 +37,8 @@ import {
   setConnectionTokenExpiresAt,
 } from "../src/serve/handlers/shared.ts";
 import type { ActorIdentity } from "../src/domain/serve_audit/audit_event.ts";
-import { join } from "@std/path";
+import { existsSync, walkSync } from "@std/fs";
+import { join, relative } from "@std/path";
 import { z } from "zod";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { handleMessage } from "../src/serve/connection.ts";
@@ -95,6 +96,24 @@ export interface ServeRepoOptions {
 
 export const CALLER: Principal = { kind: "user", id: "caller" };
 
+/** each repo removed here, with the frame of the test that had it */
+const removedRepos = new Map<string, string>();
+
+/** a write that outlives its test brings the repo back; this names both */
+export function reposBroughtBack(): string[] {
+  return [...removedRepos].filter(([dir]) => existsSync(dir)).map((
+    [dir, test],
+  ) =>
+    `${dir} is back after its test ended (${test}), with: ${
+      [...walkSync(dir)].map(({ path }) => relative(dir, path) || ".").join(" ")
+    }`
+  );
+}
+
+globalThis.addEventListener("unload", () => {
+  for (const line of reposBroughtBack()) console.error(line);
+});
+
 /**
  * the model type is registered per run (crypto.randomUUID) so deno test
  * --repeats re-exercises it; the config dir is the test's own, since a search
@@ -104,6 +123,9 @@ export async function withServeRepo(
   fn: (repo: ServeRepo) => Promise<void>,
   options: ServeRepoOptions = {},
 ): Promise<void> {
+  const test =
+    new Error().stack?.split("\n").findLast((line) => line.includes("_test.ts"))
+      ?.trim() ?? "unknown test";
   const dir = await Deno.makeTempDir({ prefix: "swamp-serve-requests-" });
   const configDir = await Deno.makeTempDir({ prefix: "swamp-serve-config-" });
   const modelType = ModelType.create(
@@ -156,6 +178,7 @@ export async function withServeRepo(
       await Deno.remove(dir, { recursive: true });
       await Deno.remove(configDir, { recursive: true });
     }
+    removedRepos.set(dir, test);
   }
 }
 

@@ -677,6 +677,7 @@ async function withPidFile(
       } catch { /* the process is already gone */ }
     }
     await Deno.remove(pidFile).catch(() => {});
+    await Deno.remove(leaveFile(pidFile)).catch(() => {});
   }
 }
 
@@ -684,11 +685,21 @@ async function pidWritten(readPid: () => Promise<number>): Promise<boolean> {
   return await readPid().then((pid) => pid > 0, () => false);
 }
 
+function leaveFile(pidFile: string): string {
+  return `${pidFile}.leave`;
+}
+
+/** Deno reaps at once a command that ends as it is spawned, so one waits to be let go */
+function exitOnceLet(pidFile: string): string {
+  return `until [ -e '${leaveFile(pidFile)}' ]; do sleep 0.01; done; exit 0`;
+}
+
 /**
- * returns with the command exited and Deno not yet told: nothing here yields,
- * so a caller that does not either acts inside that gap
+ * lets the command go, and returns with it exited and Deno not yet told:
+ * nothing here yields, so a caller that does not either acts inside that gap
  */
-function blockUntilUnheardExit(pid: number): void {
+function blockUntilUnheardExit(pid: number, pidFile: string): void {
+  Deno.writeTextFileSync(leaveFile(pidFile), "");
   const cell = new Int32Array(new SharedArrayBuffer(4));
   const deadline = Date.now() + 30_000;
   while (processStateOf(pid)?.zombie !== true) {
@@ -967,7 +978,10 @@ for (
           let commandPid = 0;
           const run = executeProcess({
             command: "sh",
-            args: ["-c", `sleep 30 & echo $! > '${pidFile}'; exit 0`],
+            args: [
+              "-c",
+              `sleep 30 & echo $! > '${pidFile}'; ${exitOnceLet(pidFile)}`,
+            ],
             logger: silentLogger,
             signal: controller.signal,
             timeoutMs,
@@ -977,7 +991,7 @@ for (
               return attachJob(pid);
             },
           });
-          blockUntilUnheardExit(commandPid);
+          blockUntilUnheardExit(commandPid, pidFile);
           controller.abort();
 
           const err = await assertRejects(() => run);
@@ -1009,7 +1023,9 @@ Deno.test({
             command: "sh",
             args: [
               "-c",
-              `sh -c "$1" >/dev/null 2>&1 & until [ -s "$2" ]; do sleep 0.01; done; exit 0`,
+              `sh -c "$1" >/dev/null 2>&1 & until [ -s "$2" ]; do sleep 0.01; done; ${
+                exitOnceLet(pidFile)
+              }`,
               "sh",
               background,
               pidFile,
@@ -1020,7 +1036,7 @@ Deno.test({
               return undefined;
             },
           });
-          blockUntilUnheardExit(commandPid);
+          blockUntilUnheardExit(commandPid, pidFile);
 
           killLiveProcessGroups();
 
