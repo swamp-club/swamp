@@ -1576,9 +1576,9 @@ Implementation: `src/domain/vaults/run_vault_access.ts`,
   another way, such as its base64 form.
 - One matcher, `src/domain/secrets/secret_pattern.ts`, serves the redactor and
   `RunSensitiveValues`, which writes a run's placeholders.
-- When masking part of a field would leave its JSON text unreadable, at any
-  level, the whole field becomes `***`. The exception is a number: masked inside
-  JSON text it becomes a bare `***`, and the rest of the text stays.
+- When masking part of a field would leave JSON text in it that no longer
+  parses, at any level, the whole field becomes `***`. A number masked inside
+  JSON text always does this, since a bare `***` is not JSON.
 - A command's output is masked line by line, so a secret printed over several
   lines is masked only where a line holds all of it, as escaped text does.
 - Expression evaluation errors do not expose secret values.

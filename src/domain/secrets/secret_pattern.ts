@@ -37,14 +37,13 @@ type Part =
     readonly least: number;
     readonly char: string;
     /** the tabs and spaces that follow a line break in the secret */
-    readonly indent: string;
-    readonly indentParts: readonly Part[];
+    readonly indent: readonly Part[];
   };
 
 /**
  * finds one secret in text however often the text was escaped, as JSON or by
- * an inspector. Each part consumes a whole run of backslashes, so a match never
- * backtracks and hostile text costs no more than its length
+ * an inspector. Each opening is searched for once along the text, and a run of
+ * backslashes is read whole, never from each place inside it
  */
 export class SecretPattern {
   private readonly parts: readonly Part[];
@@ -56,7 +55,7 @@ export class SecretPattern {
   occursIn(text: string): boolean {
     return this.isPlain
       ? text.includes(this.value)
-      : this.next(text, 0) !== undefined;
+      : this.next(text, new Starts(this.parts[0], text), 0) !== undefined;
   }
 
   replaceIn(text: string, standIn: string): string {
@@ -65,12 +64,13 @@ export class SecretPattern {
         ? text.split(this.value).join(standIn)
         : text;
     }
+    const starts = new Starts(this.parts[0], text);
     let result = "";
     let from = 0;
     for (
-      let match = this.next(text, 0);
+      let match = this.next(text, starts, 0);
       match !== undefined;
-      match = this.next(text, from)
+      match = this.next(text, starts, from)
     ) {
       result += text.slice(from, match.start) + standIn;
       from = match.end;
@@ -84,9 +84,14 @@ export class SecretPattern {
 
   private next(
     text: string,
+    starts: Starts,
     from: number,
   ): { start: number; end: number } | undefined {
-    for (const start of startsOf(this.parts[0], text, from)) {
+    for (
+      let start = starts.next(from);
+      start !== -1;
+      start = starts.next(Math.max(start + 1, endOfRun(text, start, "\\")))
+    ) {
       const end = endOfParts(this.parts, text, start);
       if (end !== undefined) return { start, end };
     }
@@ -133,8 +138,7 @@ function partsOf(value: string): Part[] {
         kind: "control",
         least,
         char,
-        indent,
-        indentParts: indent === "" ? [] : partsOf(indent),
+        indent: partsOf(indent),
       });
       i += indent.length;
     } else {
@@ -168,38 +172,34 @@ function spellingsOf(char: string): readonly string[] {
   return code >= 0xd800 && code < 0xe000 ? [char, "\ufffd"] : [char];
 }
 
-/** only the start of a run of backslashes is tried, never a place inside it */
-export function* startsOf(
-  first: Part,
-  text: string,
-  from: number,
-): Generator<number> {
-  if (first.kind === "text") {
-    for (
-      let at = text.indexOf(first.text, from);
-      at !== -1;
-      at = text.indexOf(first.text, at + 1)
-    ) yield at;
-    return;
+/**
+ * the places a match may start, in order. Each opening keeps its last find, and
+ * is searched for again only from beyond it
+ */
+class Starts {
+  private readonly openings: readonly string[];
+  private readonly found: number[];
+
+  constructor(first: Part, private readonly text: string) {
+    this.openings = first.kind === "text"
+      ? [first.text]
+      : first.least === 0
+      ? ["\\", ...spellingsOf(first.char)]
+      : ["\\"];
+    this.found = this.openings.map((opening) => text.indexOf(opening));
   }
-  const openings = first.least === 0
-    ? ["\\", ...spellingsOf(first.char)]
-    : ["\\"];
-  const next = openings.map((opening) => text.indexOf(opening, from));
-  while (true) {
+
+  /** the first at or after from, or -1; from never goes back */
+  next(from: number): number {
     let nearest = -1;
-    for (let i = 0; i < next.length; i++) {
-      if (next[i] !== -1 && (nearest === -1 || next[i] < next[nearest])) {
-        nearest = i;
+    for (let i = 0; i < this.found.length; i++) {
+      if (this.found[i] !== -1 && this.found[i] < from) {
+        this.found[i] = this.text.indexOf(this.openings[i], from);
       }
+      const at = this.found[i];
+      if (at !== -1 && (nearest === -1 || at < nearest)) nearest = at;
     }
-    if (nearest === -1) return;
-    const at = next[nearest];
-    yield at;
-    next[nearest] = text.indexOf(
-      openings[nearest],
-      nearest === 0 ? endOfRun(text, at, "\\") : at + 1,
-    );
+    return nearest;
   }
 }
 
@@ -234,26 +234,24 @@ function endOfPart(
   if (
     spellingsOf(part.char).includes(text[at]) && (part.least > 0 || run === 0)
   ) {
-    return part.char === "\n"
-      ? endAfterIndent(part.indent, text, at + 1)
-      : at + 1;
+    return endAfterIndent(part, text, at + 1);
   }
   const end = run === 0 ? undefined : endOfEscape(part.char, text, at);
-  return end === undefined
-    ? undefined
-    : endOfParts(part.indentParts, text, end);
+  return end === undefined ? undefined : endAfterIndent(part, text, end);
 }
 
 /** a nested error is indented at every line, so more tabs and spaces may come first */
 function endAfterIndent(
-  indent: string,
+  { char, indent }: Extract<Part, { kind: "control" }>,
   text: string,
   start: number,
 ): number | undefined {
-  const end = endOfIndent(text, start);
-  if (indent === "") return end;
-  const found = text.slice(start, end).lastIndexOf(indent);
-  return found === -1 ? undefined : start + found + indent.length;
+  if (char !== "\n") return start;
+  for (let at = endOfIndent(text, start); at >= start; at--) {
+    const end = endOfParts(indent, text, at);
+    if (end !== undefined) return end;
+  }
+  return undefined;
 }
 
 /** the end of an escape's letter or hexadecimal digits, after its backslashes */

@@ -63,17 +63,16 @@ Deno.test("maskedField: a secret that starts with an escape's letter never leave
   }
 });
 
-Deno.test("maskedField: a number the mask replaced leaves the text beside it readable", () => {
+Deno.test("maskedField: a number masked inside JSON text hides the field, and one inside a string does not", () => {
   for (
-    const [text, expected] of [
-      ['{"port":5432,"on":true}', '{"port":***,"on":true}'],
-      ["[15432, 1]", "[1***, 1]"],
-      [
-        JSON.stringify({ s: '{"port":5432}' }),
-        JSON.stringify({ s: '{"port":***}' }),
-      ],
+    const text of [
+      '{"port":5432,"on":true}',
+      "[15432, 1]",
+      JSON.stringify({ s: '{"port":5432}' }),
     ]
-  ) assertEquals(mask(text, "5432"), expected);
+  ) assertEquals(mask(text, "5432"), "***");
+  assertEquals(mask('{"port":"5432"}', "5432"), '{"port":"***"}');
+  assertEquals(mask("port 15432", "5432"), "port 1***");
 });
 
 Deno.test("maskedField: two names that would become one hide the field", () => {

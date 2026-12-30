@@ -431,7 +431,7 @@ again, then delete the earlier versions and rotate the secret.
 
 A masked value is found inside JSON text too, however deeply nested, but not
 once encoded another way, such as base64. If masking part of a field would break
-the JSON it holds, the whole field becomes `***`.
+the JSON it holds, as a masked number does, the whole field becomes `***`.
 
 A run's own output masks every vault value it read, so `***` in
 `dataArtifacts[].attributes`, a step's `outputs` or a report does not mean `***`

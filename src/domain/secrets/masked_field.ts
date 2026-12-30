@@ -20,8 +20,7 @@ const MASK = "***";
 
 /**
  * what a field shows once masked: when it held JSON text, at any level inside,
- * that the mask left unreadable, the mask alone. A bare number may become the
- * mask, which has never parsed
+ * that no longer parses, the mask alone
  */
 export function maskedField(text: string, masked: string): string {
   if (masked === text) return text;
@@ -39,7 +38,7 @@ function readsAsBefore(before: unknown, after: unknown): boolean {
     const value = jsonIn(before);
     if (value === undefined || after === MASK) return true;
     if (typeof after !== "string") return false;
-    const shown = jsonIn(after) ?? jsonIn(withQuotedMasks(after));
+    const shown = jsonIn(after);
     return shown !== undefined && readsAsBefore(value, shown);
   }
   if (before === null || typeof before !== "object") return true;
@@ -59,27 +58,4 @@ function jsonIn(text: string): unknown {
   } catch {
     return undefined;
   }
-}
-
-/** quotes a number the mask replaced, whole or in part, outside any string */
-function withQuotedMasks(text: string): string {
-  let result = "";
-  for (let i = 0; i < text.length;) {
-    let end = i + 1;
-    if (text[i] === '"') {
-      while (end < text.length && text[end] !== '"') {
-        end += text[end] === "\\" ? 2 : 1;
-      }
-      end++;
-      result += text.slice(i, end);
-    } else if (/[\s,:[\]{}]/.test(text[i])) {
-      result += text[i];
-    } else {
-      while (end < text.length && !/[\s,:[\]{}"]/.test(text[end])) end++;
-      const token = text.slice(i, end);
-      result += token.includes(MASK) ? `"${MASK}"` : token;
-    }
-    i = end;
-  }
-  return result;
 }

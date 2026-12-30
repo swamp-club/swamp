@@ -16,9 +16,9 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assert, assertEquals, assertStrictEquals } from "@std/assert";
 import fc from "fast-check";
-import { SecretPattern, startsOf, unescapedOnce } from "./secret_pattern.ts";
+import { SecretPattern, unescapedOnce } from "./secret_pattern.ts";
 
 const json = (text: string) => JSON.stringify({ s: text });
 const inspected = (text: string) =>
@@ -139,14 +139,54 @@ Deno.test("SecretPattern: finds half of a surrogate pair once UTF-8 has replaced
   }
 });
 
-Deno.test("startsOf: a match that may open with backslashes is tried once for each run of them", () => {
-  const run = "\\".repeat(50);
-  for (const char of ['"', "\n"]) {
-    for (const least of [0, 2]) {
-      const first = char === "\n"
-        ? { kind: "control", least, char, indent: "", indentParts: [] } as const
-        : { kind: "quoted", least, char } as const;
-      assertEquals([...startsOf(first, `x${run}y${run}`, 0)], [1, 52]);
+/** text that counts the characters read from it one by one or by indexOf */
+function counted(value: string): { text: string; read: () => number } {
+  let read = 0;
+  const indexOf = (search: string, from = 0): number => {
+    const at = value.indexOf(search, from);
+    read += (at === -1 ? value.length : at + search.length) - from;
+    return at;
+  };
+  const text = new Proxy(new String(value), {
+    get(target, name) {
+      if (name === "indexOf") return indexOf;
+      if (typeof name === "string" && /^\d+$/.test(name)) read++;
+      const member = Reflect.get(target, name, target);
+      return typeof member === "function" ? member.bind(target) : member;
+    },
+  });
+  return { text: text as unknown as string, read: () => read };
+}
+
+Deno.test("SecretPattern: reads the text once for each way a match may open, however many matches there are", () => {
+  const run = "\\".repeat(200);
+  for (
+    const [secret, line] of [
+      ["$ecret", "$ecret ok\n"],
+      ["\nKq", "\nKq ok"],
+      ["\\Kq", "\\Kq ok\n"],
+      ["\ud83dKq", "\ud83dKq ok\n"],
+      ['"Kq', "$ no match\n"],
+      ['"Kq', `${run}x`],
+      ["\\\\Kq", `${run}"`],
+      ["\nKq", `${run}\n`],
+    ]
+  ) {
+    const { text, read } = counted(line.repeat(100));
+    new SecretPattern(secret).replaceIn(text, "***");
+    // at most three openings, each found again, then the match itself
+    assert(read() <= 10 * text.length, `${JSON.stringify(secret)}: ${read()}`);
+  }
+});
+
+Deno.test("SecretPattern: an indent added before an escaped or raw line keeps no part of the secret readable", () => {
+  for (const secret of ["Kq1\nKq2\nKq3", "Kq1\n  Kq2\n\tKq3", 'Kq"\n\t Kq2']) {
+    const nested = Deno.inspect({
+      err: new AggregateError([new Error(secret)]),
+    }, { colors: false });
+    for (const text of [nested, json(nested), json(json(nested))]) {
+      const masked = new SecretPattern(secret).replaceIn(text, "***");
+      assertEquals(masked.includes("Kq"), false, masked);
     }
   }
 });
