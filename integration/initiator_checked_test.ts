@@ -362,8 +362,7 @@ seerTest("a client cannot send it", async ({ repo, ctx, send, save, seen }) => {
   });
   const open = createServeCtx(repo);
   await send(open, "model.method.run", { ...LOOK, ...payload });
-  assert(seen.length >= 2);
-  for (const value of seen) assertEquals(value, null);
+  assertEquals(seen, [null, null, null]);
 });
 
 seerTest(
@@ -558,7 +557,12 @@ seerTest(
 const actAsCaller = async (asCaller: AsCaller) => {
   const ran = await asCaller.runModel({ definition: "seer", method: "look" });
   assert(ran.ok, JSON.stringify(ran));
-  await asCaller.request("model.method.run", LOOK);
+  // no agent may ask for a run; if that changes, this must be looked at again
+  const refused = await asCaller.request("model.method.run", LOOK);
+  assert(
+    !refused.ok && refused.code === "not_offered",
+    JSON.stringify(refused),
+  );
 };
 
 seerTest(
@@ -570,8 +574,7 @@ seerTest(
         methodName: "act",
       }),
     );
-    assert(seen.length >= 1);
-    for (const value of seen) assertEquals(value, null);
+    assertEquals(seen, [null]);
   },
   actAsCaller,
 );

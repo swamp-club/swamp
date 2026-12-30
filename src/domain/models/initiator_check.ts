@@ -20,8 +20,8 @@
 const APP_RUN_TAG = "swamp.app";
 
 /**
- * serve authenticated the user who started exactly this run, with a sign-in of
- * their own. Only an instance counts, so data shaped like one is never taken
+ * serve accepted the user's own token for the request that started exactly this
+ * run. Only an instance counts, so data shaped like one is never taken
  * for it.
  */
 export class InitiatorCheck {

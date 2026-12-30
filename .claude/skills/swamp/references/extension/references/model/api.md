@@ -742,8 +742,9 @@ In a unit test, pass `calledBy` to `createModelTestContext`.
 
 `context.initiatedBy` names who started a run, but in a local run that is the
 CLI's own word. Swamp sets `context.initiatorChecked` only when `swamp serve`
-signed that user in and they started exactly this run themselves. Use it for a
-method that records a person's own decision, such as an approval:
+accepted a token of that user's own, one that no app or agent acts through, and
+the request with it started exactly this run. Use it for a method that records a
+person's own decision, such as an approval:
 
 ```typescript
 execute: async (args, context) => {
@@ -757,8 +758,14 @@ execute: async (args, context) => {
 },
 ```
 
-- Shape: `{ client: string }`, read-only. `client` is the token's client, such
-  as `direct:cli`, or `direct:` for a token without one.
+- Shape: `{ client: string }`, read-only. `client` says how the token was
+  issued: `direct:cli` and `direct:dashboard` when the person signed in,
+  `direct:token` when somebody minted it, and `direct:` for an old token that
+  does not say.
+- **It proves the token, not the person.** Whoever may mint tokens can mint one
+  for any user, and a script or an app that is given a person's token looks like
+  that person. Refuse `direct:token` and `direct:` when only a real sign-in may
+  count; on a serve where everybody uses minted tokens, that refuses everybody.
 - Present in a method the user runs with `--server`, and in the top-level steps
   of a workflow they run with it.
 - `undefined` everywhere else: a local run, also when signed in; a serve without
@@ -771,8 +778,7 @@ execute: async (args, context) => {
   workflow, not one after a `manual_approval` gate or a signal wait.
 - It says who started the run, not who chose its arguments: a saved workflow can
   fill them in. Take what is being approved from an input the person sends.
-- It is checked once, when the run starts. An agent or a script that uses a
-  person's own token looks like that person. A `swamp` command that a running
+- It is checked once, when the run starts. A `swamp` command that a running
   method starts goes without it only while that run holds a lock.
 - It guards against how a run was started, not against installed extension code
   or data somebody else wrote.
