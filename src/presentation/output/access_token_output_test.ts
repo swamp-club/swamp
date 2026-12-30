@@ -30,6 +30,7 @@ import {
   renderServerTokenCreate,
   renderServerTokenList,
   renderServerTokenReveal,
+  renderServerTokenRevoke,
   renderServerTokenRotate,
 } from "./access_token_output.ts";
 
@@ -201,4 +202,19 @@ Deno.test("renderServerTokenList: a shadowed token that is already revoked gets 
   );
   assertStringIncludes(output, "shadowed");
   assertEquals(output.includes("access token revoke"), false);
+});
+
+Deno.test("renderServerTokenRevoke: names the id only when login reaches another definition", () => {
+  const render = (resolution: "current" | "shadowed") =>
+    captureLogs(() =>
+      renderServerTokenRevoke({
+        name: "my-ui",
+        definitionId: "def-b",
+        resolution,
+        state: "revoked",
+        alreadyRevoked: false,
+      }, "log")
+    );
+  assertStringIncludes(render("shadowed"), "def-b");
+  assertEquals(render("current").includes("def-b"), false);
 });

@@ -116,6 +116,7 @@ async function withServeRepo(fn: (f: Fixture) => Promise<void>): Promise<void> {
     } as unknown as ConnectionContext;
     await fn({ ctx, repoDir, repoContext });
   } finally {
+    VaultService.unregisterGlobalProvider(TOKEN_SECRETS_VAULT_NAME);
     repoContext.catalogStore.close();
     if (Deno.build.os === "windows") {
       await Deno.remove(repoDir, { recursive: true }).catch(() => {});

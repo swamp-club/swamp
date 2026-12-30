@@ -49,7 +49,7 @@ export interface ServerTokenHolderDeps {
   /** the definition a login with the name reaches */
   findByName: (name: string) => Promise<NamedDefinition | null>;
   findById: (id: string) => Promise<NamedDefinition | null>;
-  /** the stored token record, unparsed; null when the definition has none */
+  /** the stored token record, unchecked; null when the definition has none */
   readRecord: (definitionId: string) => Promise<unknown>;
   /** ids the catalog lists records of the name under */
   listDefinitionIds: (name: string) => Promise<string[]>;
@@ -89,9 +89,13 @@ export function createServerTokenHolderDeps(
         definitionId,
         TOKEN_DATA_NAME,
       );
-      return content === null
-        ? null
-        : JSON.parse(new TextDecoder().decode(content));
+      if (content === null) return null;
+      const text = new TextDecoder().decode(content);
+      try {
+        return JSON.parse(text);
+      } catch {
+        return text;
+      }
     },
     listDefinitionIds: async (name) => {
       const records = await dataQueryService.query(
@@ -124,9 +128,20 @@ async function otherHolders(
   currentId: string | undefined,
 ): Promise<ServerTokenHolder[]> {
   const holders: ServerTokenHolder[] = [];
+  let ids: string[];
+  // the token login reaches must stay revocable when another cannot be read
   try {
-    for (const id of new Set(await deps.listDefinitionIds(name))) {
-      if (id === currentId) continue;
+    ids = await deps.listDefinitionIds(name);
+  } catch (error) {
+    logger.warn(
+      "Could not look for other server tokens named {name}: {error}",
+      { name, error: error instanceof Error ? error.message : String(error) },
+    );
+    return holders;
+  }
+  for (const id of new Set(ids)) {
+    if (id === currentId) continue;
+    try {
       const definition = await deps.findById(id);
       if (definition !== null && definition.name !== name) continue;
       const holder = await readHolder(
@@ -135,13 +150,16 @@ async function otherHolders(
         definition === null ? "orphaned" : "shadowed",
       );
       if (holder !== null) holders.push(holder);
+    } catch (error) {
+      logger.warn(
+        "Could not read server token {name} of definition {id}: {error}",
+        {
+          name,
+          id,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
     }
-  } catch (error) {
-    // the token login reaches must stay revocable when another cannot be read
-    logger.warn(
-      "Could not look for other server tokens named {name}: {error}",
-      { name, error: error instanceof Error ? error.message : String(error) },
-    );
   }
   return holders;
 }
@@ -160,9 +178,10 @@ export function createServerTokenResolutionLookup(
         currentIds.set(tokenName, (await deps.findByName(tokenName))?.id);
       }
       if (currentIds.get(tokenName) === definitionId) return "current";
-      return await deps.findById(definitionId) === null
-        ? "orphaned"
-        : "shadowed";
+      const definition = await deps.findById(definitionId);
+      if (definition === null) return "orphaned";
+      // a renamed definition is reached by its new name, not by the record's
+      return definition.name === tokenName ? "shadowed" : undefined;
     } catch (error) {
       logger.warn(
         "Could not tell whether login reaches server token {name}: {error}",
@@ -283,7 +302,7 @@ export function serverTokenTargetRefusal(
         message: `Server token '${target.holder.token.name}' ` +
           `(${target.holder.definitionId}) has a record but no definition, so ` +
           `no one can log in with it and it cannot be changed. ` +
-          `It expires at ${target.holder.token.expiresAt}.`,
+          `Its expiry date is ${target.holder.token.expiresAt}.`,
       };
     case "ambiguous": {
       const shown = target.holders.slice(0, MAX_NAMED_HOLDERS).map((h) =>

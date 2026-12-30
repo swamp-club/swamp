@@ -47,7 +47,7 @@ export function isLiveServerToken(
   return token.state === "active" && Date.parse(token.expiresAt) > nowMs;
 }
 
-/** which of the records sharing one name that name means */
+/** a live record wins over the one login reaches; two live ones are ambiguous */
 export function chooseServerTokenHolder(
   holders: readonly ServerTokenHolder[],
   nowMs: number,

@@ -283,6 +283,7 @@ export async function handleAccessGrantList(
 
     if (unresolvedSubs.size > 0) {
       const libCtx = handlerLibSwampContext(ctx);
+      // display names only, so tokens of every namespace count
       const { query } = createServerTokenListDeps(ctx.repoContext);
       await consumeStream(
         serverTokenList(libCtx, { query }),
@@ -1338,11 +1339,10 @@ export async function handleAccessTokenReveal(
   try {
     const libCtx = handlerLibSwampContext(ctx);
     const deps = createServerTokenRevealDeps(
-      ctx.repoContext.dataQueryService,
+      ctx.repoContext,
       await VaultService.fromRepository(ctx.repoDir, {
         vaultsDir: ctx.vaultsDir,
       }),
-      ctx.repoContext.definitionRepo,
     );
 
     let revealed: ServerTokenRevealData | undefined;

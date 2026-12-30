@@ -191,6 +191,14 @@ export function renderServerTokenRevoke(
       `${bold(cyan("Revoked at:"))} ${escapeControlCharacters(data.revokedAt)}`,
     );
   }
+  if (data.resolution === "shadowed") {
+    lines.push(
+      `${bold(cyan("ID:"))} ${escapeControlCharacters(data.definitionId)}`,
+      dim(
+        "Login with this name reaches another definition, which is unchanged.",
+      ),
+    );
+  }
   writeOutput(lines.join("\n"));
 }
 

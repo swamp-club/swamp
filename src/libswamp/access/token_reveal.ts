@@ -20,8 +20,8 @@
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
-import type { DataQueryService } from "../../domain/data/data_query_service.ts";
-import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
+import { ownNamespaceTerm } from "../../domain/data/namespace.ts";
+import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import type { VaultService } from "../../domain/vaults/vault_service.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import {
@@ -56,18 +56,22 @@ export interface ServerTokenRevealDeps {
 }
 
 export function createServerTokenRevealDeps(
-  dataQueryService: DataQueryService,
+  repoContext: Pick<
+    RepositoryContext,
+    "dataQueryService" | "definitionRepo" | "unifiedDataRepo"
+  >,
   vaultService: VaultService,
-  definitionRepo: Pick<DefinitionRepository, "findByName">,
 ): ServerTokenRevealDeps {
+  const { dataQueryService, definitionRepo, unifiedDataRepo } = repoContext;
   return {
     findCurrentId: async (name) =>
       (await definitionRepo.findByName(SERVER_TOKEN_MODEL_TYPE, name))?.id ??
         null,
     query: async (predicate) => {
-      const results = await dataQueryService.query(predicate, {
-        loadAttributes: true,
-      });
+      const results = await dataQueryService.query(
+        `${predicate} && ${ownNamespaceTerm(unifiedDataRepo.namespace)}`,
+        { loadAttributes: true },
+      );
       return results as DataRecord[];
     },
     readSecret: (vaultName, secretKey) =>

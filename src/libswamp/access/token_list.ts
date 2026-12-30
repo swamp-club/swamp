@@ -39,7 +39,7 @@ const TOKEN_DATA_NAME = "token-main";
 export interface ServerTokenListItem {
   name: string;
   definitionId: string;
-  /** absent when the token's definition could not be read */
+  /** absent when it could not be told */
   resolution?: ServerTokenResolution;
   state: ServerTokenState;
   effectiveState: ServerTokenState;

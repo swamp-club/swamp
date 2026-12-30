@@ -19,8 +19,10 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { collect } from "../testing.ts";
+import { ownNamespaceTerm } from "../../domain/data/namespace.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
+  createServerTokenRevealDeps,
   serverTokenReveal,
   type ServerTokenRevealDeps,
   type ServerTokenRevealEvent,
@@ -270,4 +272,23 @@ Deno.test("serverTokenReveal: reads the record login reaches when two share the 
     error.error.message,
     "swamp access token rotate def-new",
   );
+});
+
+Deno.test("createServerTokenRevealDeps: reads only the repository's own namespace", async () => {
+  const predicates: string[] = [];
+  const deps = createServerTokenRevealDeps(
+    {
+      definitionRepo: {},
+      unifiedDataRepo: { namespace: "team-a" },
+      dataQueryService: {
+        query: (predicate: string) => {
+          predicates.push(predicate);
+          return Promise.resolve([]);
+        },
+      },
+    } as unknown as Parameters<typeof createServerTokenRevealDeps>[0],
+    {} as Parameters<typeof createServerTokenRevealDeps>[1],
+  );
+  await deps.query("true");
+  assertEquals(predicates, [`true && ${ownNamespaceTerm("team-a")}`]);
 });

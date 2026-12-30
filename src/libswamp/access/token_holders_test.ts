@@ -19,6 +19,7 @@
 
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
+  createServerTokenHolderDeps,
   createServerTokenResolutionLookup,
   findShadowedLiveToken,
   resolveServerToken,
@@ -200,4 +201,51 @@ Deno.test("createServerTokenResolutionLookup: tells current, shadowed and orphan
     }),
   );
   assertEquals(await failing(EMPTY, "my-ui"), undefined);
+});
+
+Deno.test("resolveServerToken and findShadowedLiveToken: one unreadable record does not hide the others", async () => {
+  const corrupt = "00000000-0000-4000-8000-0000000000aa";
+  const definitions = [...PAIR, { id: corrupt, name: "my-ui" }];
+  const records: Record<string, unknown> = {
+    [OLD]: record(),
+    [EMPTY]: record(),
+  };
+  const deps = makeDeps(definitions, records, {
+    listDefinitionIds: () => Promise.resolve([corrupt, OLD, EMPTY]),
+    readRecord: (id) =>
+      id === corrupt
+        ? Promise.reject(new Error("unreadable"))
+        : Promise.resolve(records[id]),
+  });
+  assertEquals(
+    (await findShadowedLiveToken(deps, "my-ui"))?.definitionId,
+    OLD,
+  );
+  assertEquals((await resolveServerToken(deps, "my-ui")).kind, "ambiguous");
+});
+
+Deno.test("createServerTokenResolutionLookup: a record whose definition was renamed is left unmarked", async () => {
+  const lookup = createServerTokenResolutionLookup(
+    makeDeps([{ id: OLD, name: "renamed" }], {}),
+  );
+  assertEquals(await lookup(OLD, "my-ui"), undefined);
+});
+
+Deno.test("createServerTokenHolderDeps: a current record that is not JSON is left to the method to report", async () => {
+  const deps = createServerTokenHolderDeps(
+    {
+      definitionRepo: {
+        findByName: () => Promise.resolve({ id: OLD, name: "my-ui" }),
+      },
+      unifiedDataRepo: {
+        namespace: "",
+        getContent: () => Promise.resolve(new TextEncoder().encode("{oops")),
+      },
+      dataQueryService: { query: () => Promise.resolve([]) },
+    } as unknown as Parameters<typeof createServerTokenHolderDeps>[0],
+  );
+  assertEquals(
+    await resolveServerToken(deps, "my-ui"),
+    { kind: "found", id: OLD, name: "my-ui", resolution: "current" },
+  );
 });
