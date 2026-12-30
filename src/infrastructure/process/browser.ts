@@ -45,6 +45,8 @@ const defaultDeps: OpenBrowserDeps = {
   spawn: (command, options) => new Deno.Command(command, options).spawn(),
 };
 
+const OPENABLE_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
 /**
  * resolves once the launcher hands off; one still running after the grace
  * window counts as launched, since some (xdg-open) run the browser in the
@@ -56,17 +58,28 @@ export async function openBrowser(
 ): Promise<void> {
   const { os, graceMs, spawn } = { ...defaultDeps, ...deps };
 
+  // Links can come from a server or an extension manifest, and the launchers
+  // also open files, apps and options.
+  const parsed = URL.parse(url);
+  if (parsed === null || !OPENABLE_PROTOCOLS.has(parsed.protocol)) {
+    throw new UserError(
+      `Did not open ${JSON.stringify(url)}: it is not a web or mail link.`,
+    );
+  }
+  const link = parsed.href;
+
   let cmd: string[];
   if (os === "darwin") {
-    cmd = ["open", url];
+    cmd = ["open", link];
   } else if (os === "windows") {
-    cmd = ["cmd", "/c", "start", url];
+    // Never through cmd: it runs whatever follows an & in the link.
+    cmd = ["rundll32", "url.dll,FileProtocolHandler", link];
   } else {
-    cmd = ["xdg-open", url];
+    cmd = ["xdg-open", link];
   }
 
   const failure = new UserError(
-    `Could not open a browser. Please open this URL manually:\n  ${url}`,
+    `Could not open a browser. Please open this URL manually:\n  ${link}`,
   );
 
   let child: BrowserLauncherProcess;

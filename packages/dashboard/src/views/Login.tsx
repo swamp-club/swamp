@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { serverPath } from "../client/workspace_path.ts";
+import { safeLink } from "../lib/safe_link.ts";
 import { pollDeviceToken } from "../client/device_token_poll.ts";
 import { useCallback, useEffect, useState } from "react";
 import { useSwamp } from "../client/SwampProvider.tsx";
@@ -153,6 +154,14 @@ export function OAuthLogin(
         return r.json();
       })
       .then((data: DeviceGrant) => {
+        if (
+          data.verificationUriComplete &&
+          !safeLink(data.verificationUriComplete)
+        ) {
+          throw new Error(
+            "The server sent a sign-in link that is not a web address",
+          );
+        }
         setGrant(data);
         setState("waiting");
         if (data.verificationUriComplete) {

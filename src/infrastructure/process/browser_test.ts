@@ -82,7 +82,7 @@ Deno.test("openBrowser: runs xdg-open on linux with null stdio", async () => {
   });
 });
 
-Deno.test("openBrowser: uses open on darwin and cmd start on windows", async () => {
+Deno.test("openBrowser: uses open on darwin and rundll32 on windows", async () => {
   const mac = fakeLauncher(exited(0));
   await openBrowser(URL, { os: "darwin", spawn: mac.spawn });
   assertEquals(mac.calls[0].command, "open");
@@ -90,9 +90,56 @@ Deno.test("openBrowser: uses open on darwin and cmd start on windows", async () 
 
   const windows = fakeLauncher(exited(0));
   await openBrowser(URL, { os: "windows", spawn: windows.spawn });
-  assertEquals(windows.calls[0].command, "cmd");
-  assertEquals(windows.calls[0].options.args, ["/c", "start", URL]);
+  assertEquals(windows.calls[0].command, "rundll32");
+  assertEquals(windows.calls[0].options.args, [
+    "url.dll,FileProtocolHandler",
+    URL,
+  ]);
 });
+
+for (
+  const url of [
+    "https://github.com/o/r/issues/new?title=A+title&body=a+%26+b&labels=bug",
+    "https://git.example.com/a&b",
+    "http://localhost:8080/?token=abc&view=start",
+    "mailto:help@example.com?subject=Hello&body=a%20%26%20b",
+  ]
+) {
+  Deno.test(`openBrowser: hands ${url} to the launcher whole, with no shell`, async () => {
+    for (const os of ["darwin", "linux", "windows"] as const) {
+      const launcher = fakeLauncher(exited(0));
+      await openBrowser(url, { os, spawn: launcher.spawn });
+      assertEquals(launcher.calls.length, 1);
+      assertEquals(launcher.calls[0].command === "cmd", false);
+      assertEquals(launcher.calls[0].options.args?.at(-1), url);
+    }
+  });
+}
+
+for (
+  const url of [
+    "file:///etc/hosts",
+    "smb://example.com/share",
+    "javascript:alert(1)",
+    "/System/Applications/Calculator.app",
+    "C:\\Windows\\notepad.exe",
+    "\\\\example.com\\share",
+    "-aCalculator",
+    "",
+  ]
+) {
+  Deno.test(`openBrowser: refuses ${JSON.stringify(url)} without starting a launcher`, async () => {
+    for (const os of ["darwin", "linux", "windows"] as const) {
+      const launcher = fakeLauncher(exited(0));
+      await assertRejects(
+        () => openBrowser(url, { os, spawn: launcher.spawn }),
+        UserError,
+        "not a web or mail link",
+      );
+      assertEquals(launcher.calls.length, 0);
+    }
+  });
+}
 
 Deno.test("openBrowser: throws UserError when the launcher exits with an error", async () => {
   const launcher = fakeLauncher(exited(3));

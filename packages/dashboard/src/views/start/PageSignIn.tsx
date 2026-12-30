@@ -20,16 +20,12 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
 import { useEffect, useState } from "react";
+import { safeLink } from "../../lib/safe_link.ts";
 import {
   beginPageSignIn,
   type PageSignInCode,
   pollPageSignIn,
 } from "./page_sign_in.ts";
-
-/** only a web address is offered as a link */
-function safeLink(url: string): string | null {
-  return /^https?:\/\//i.test(url) ? url : null;
-}
 
 export function PageSignIn(
   { token, onSignedIn, fetchFn = fetch, initialCode = null }: {
