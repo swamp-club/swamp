@@ -736,6 +736,14 @@ parse, and by a listed source whose path is gone (`workflow_report_owners.ts`).
 So does anything that vanishes while the pass reads it, as when an install
 replaces an extension. In a source loaded whole, damaged files in dot-folders
 and build output, such as CI workflows, are left out.
+
+An extension may ship YAML that is no workflow, so a file there without a
+top-level `jobs` key is not damaged by itself. It is when it declares the id of
+reports no healthy file owns: a workflow file cut off or badly merged. The prune
+then refuses and names it. A file that lost its `id` too, or was cut off inside
+it, cannot be tied to its reports, which are reclaimed. Under `workflows/` every
+file must be a workflow, so any without `jobs` refuses.
+
 An extension this checkout has not installed may own reports a teammate
 wrote.
 

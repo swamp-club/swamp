@@ -16,10 +16,16 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertStringIncludes,
+} from "@std/assert";
 import { consumeStream } from "../../libswamp/stream.ts";
 import type { DatastoreSetupEvent } from "../../libswamp/datastores/setup.ts";
 import { createDatastoreSetupRenderer } from "./datastore_setup.ts";
+import { UserError } from "../../domain/errors.ts";
 
 async function* toStream(
   events: DatastoreSetupEvent[],
@@ -126,4 +132,39 @@ Deno.test("createDatastoreSetupRenderer: json mode reports sourceKept", async ()
     consumeStream(toStream([relocated(true)]), renderer.handlers())
   );
   assertEquals(JSON.parse(lines.join("\n")).sourceKept, true);
+});
+
+Deno.test("createDatastoreSetupRenderer: a refusal keeps its code in both modes, with or without a UserError cause", async () => {
+  const code = "datastore_records_not_carried";
+  for (const mode of ["json", "log"] as const) {
+    for (
+      const cause of [undefined, new Error("io"), new UserError("codeless")]
+    ) {
+      const error = await assertRejects(
+        () =>
+          consumeStream(
+            toStream([{
+              kind: "error",
+              error: { code, message: "refused", ...(cause ? { cause } : {}) },
+            }]),
+            createDatastoreSetupRenderer(mode).handlers(),
+          ),
+        UserError,
+        "refused",
+      );
+      assertEquals(error.code, code);
+    }
+
+    const cause = new UserError("refused", "own_code");
+    const rethrown = await assertRejects(() =>
+      consumeStream(
+        toStream([{
+          kind: "error",
+          error: { code: "own_code", message: "refused", cause },
+        }]),
+        createDatastoreSetupRenderer(mode).handlers(),
+      )
+    );
+    assertStrictEquals(rethrown, cause);
+  }
 });

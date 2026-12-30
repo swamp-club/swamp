@@ -1237,3 +1237,137 @@ Deno.test("Data Prune: extension files are not read when every report has an own
     );
   });
 });
+
+Deno.test("Data Prune: a damaged file under workflows refuses the prune, whether or not its name holds the id", async () => {
+  const id = crypto.randomUUID();
+  const damaged = [
+    "id: [unclosed\nname: w1\n",
+    CONFLICTED,
+    `id: ${id}\nname: w1\nversion: 1\n`,
+  ];
+  for (const file of [`workflow-${id}.yaml`, "workflow-w1.yaml"]) {
+    for (const content of damaged) {
+      await withTempDir(async (repoDir) => {
+        await writeFileAt(join(repoDir, "workflows", file), content);
+        const dataRepo = openDataRepo(repoDir);
+        await writeData(dataRepo, WORKFLOW_TYPE, id, "report", 2);
+        const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
+
+        await assertPruneRefuses(deps, [join("workflows", file)]);
+        assertEquals(
+          (await dataRepo.listVersions(WORKFLOW_TYPE, id, "report")).length,
+          2,
+        );
+
+        await writeFileAt(
+          join(repoDir, "extensions", "workflows", "w.yaml"),
+          workflowText(id, "w1"),
+        );
+        assertEquals(await deps.findOrphanedData(), []);
+      });
+    }
+  }
+});
+
+Deno.test("Data Prune: a failed workflow lookup is raised when no file reads as damaged, never taken for an orphan", async () => {
+  await withTempDir(async (repoDir) => {
+    const id = crypto.randomUUID();
+    const dataRepo = openDataRepo(repoDir);
+    await writeData(dataRepo, WORKFLOW_TYPE, id, "report", 2);
+    const findById = YamlWorkflowRepository.prototype.findById;
+    YamlWorkflowRepository.prototype.findById = () =>
+      Promise.reject(new Error("repaired meanwhile"));
+    try {
+      await assertRejects(
+        () =>
+          createDataPruneDeps(repoDir, workflowSources(repoDir))
+            .deleteOrphanedData({ dryRun: false }),
+        Error,
+        "repaired meanwhile",
+      );
+    } finally {
+      YamlWorkflowRepository.prototype.findById = findById;
+    }
+    assertEquals(
+      (await dataRepo.listVersions(WORKFLOW_TYPE, id, "report")).length,
+      2,
+    );
+  });
+});
+
+Deno.test("Data Prune: an extension's workflow file that lost its jobs section refuses the prune only for the id it declares", async () => {
+  const places: {
+    name: string;
+    file: (root: string) => string;
+    prepare?: (root: string) => Promise<void>;
+  }[] = [
+    {
+      name: "own",
+      file: (root) => join(root, "repo", "extensions", "workflows", "w.yaml"),
+    },
+    {
+      name: "pulled",
+      file: (root) => join(root, "repo", PULLED, "workflows", "w.yaml"),
+      prepare: (root) =>
+        writeLockfile(join(root, "repo"), [`${PULLED}/workflows/w.yaml`]),
+    },
+    {
+      name: "source",
+      file: (root) => join(root, "source", "extensions", "workflows", "w.yaml"),
+      prepare: (root) => writeSource(join(root, "repo"), join(root, "source")),
+    },
+  ];
+  for (const { name, file, prepare } of places) {
+    await withTempDir(async (root) => {
+      const repoDir = join(root, "repo");
+      await ensureDir(repoDir);
+      await prepare?.(root);
+      const id = crypto.randomUUID();
+      const otherId = crypto.randomUUID();
+      const text = workflowText(id, "w");
+      await writeFileAt(file(root), text.slice(0, text.indexOf("jobs:")));
+      const dataRepo = openDataRepo(repoDir);
+      await writeData(dataRepo, WORKFLOW_TYPE, otherId, "report", 1);
+      const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
+      assertEquals(
+        (await deps.findOrphanedData()).map((o) => o.modelId),
+        [otherId],
+        name,
+      );
+
+      await writeData(dataRepo, WORKFLOW_TYPE, id, "report", 2);
+      await assertPruneRefuses(deps, [
+        `${join("workflows", "w.yaml")} (has no jobs section)`,
+      ]);
+      assertEquals(
+        (await dataRepo.listVersions(WORKFLOW_TYPE, id, "report")).length,
+        2,
+        name,
+      );
+
+      await writeFileAt(file(root), text);
+      const pruned = await deps.deleteOrphanedData({ dryRun: false });
+      assertEquals(pruned.reclaimedModels.map((m) => m.modelId), [otherId]);
+    });
+  }
+});
+
+Deno.test("Data Prune: in a source loaded whole, a file without jobs in a dot-folder keeps the reports of the id it declares", async () => {
+  await withTempDir(async (root) => {
+    const repoDir = join(root, "repo");
+    const source = join(root, "flat");
+    await ensureDir(repoDir);
+    const id = crypto.randomUUID();
+    await writeFileAt(join(source, ".cache", "w.yaml"), `id: ${id}\nname: w\n`);
+    await writeFileAt(
+      join(source, "top.yaml"),
+      workflowText(crypto.randomUUID(), "top"),
+    );
+    await writeSource(repoDir, source);
+    await writeData(openDataRepo(repoDir), WORKFLOW_TYPE, id, "report", 1);
+
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
+
+    assertEquals(await deps.findOrphanedData(), []);
+  });
+});

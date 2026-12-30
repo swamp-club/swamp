@@ -215,6 +215,12 @@ export type DatastoreSetupWarningData =
     vaultName: string;
   }
   | {
+    /** local_encryption vaults other than the default one */
+    code: "other_local_vaults";
+    message: string;
+    vaultNames: string[];
+  }
+  | {
     /** --skip-migration from a bucket: an explicit choice, never a silent one */
     code: "control_plane_not_carried";
     message: string;
@@ -346,6 +352,7 @@ export interface DatastoreSetupDeps {
     repoDir: string,
   ) => Promise<ManagedConfigTierInspection>;
   findLocalDefaultVault: (repoDir: string) => Promise<string | undefined>;
+  findOtherLocalVaults: (repoDir: string) => Promise<string[]>;
   updateRepoConfig: (
     repoDir: string,
     datastoreConfig: Record<string, unknown>,
@@ -1362,6 +1369,8 @@ async function* setupV3Extension(
   // The v2 catalog indexes the old datastore; the v3 one is the read model's.
   await deps.invalidateCatalog(input.repoDir);
 
+  yield* localVaultWarnings(ctx, deps, input.repoDir);
+
   yield {
     kind: "completed",
     data: {
@@ -2324,12 +2333,7 @@ export async function* datastoreSetupExtension(
           }
         }
 
-        const vaultWarning = await localDefaultVaultWarning(
-          ctx,
-          deps,
-          input.repoDir,
-        );
-        if (vaultWarning) yield vaultWarning;
+        yield* localVaultWarnings(ctx, deps, input.repoDir);
 
         const migratedDirs = migrationResult?.directoriesMigrated ?? [];
         const migratedBytes = migrationResult?.bytesCopied ?? 0;
@@ -2827,6 +2831,50 @@ async function migratedSubdirHolding(
   return undefined;
 }
 
+/** each lookup fails on its own, so one never hides the other's warning */
+async function* localVaultWarnings(
+  ctx: LibSwampContext,
+  deps: DatastoreSetupDeps,
+  repoDir: string,
+): AsyncGenerator<DatastoreSetupEvent> {
+  const warnings = [
+    await localDefaultVaultWarning(ctx, deps, repoDir),
+    await otherLocalVaultsWarning(ctx, deps, repoDir),
+  ];
+  for (const warning of warnings) {
+    if (warning) yield warning;
+  }
+}
+
+async function otherLocalVaultsWarning(
+  ctx: LibSwampContext,
+  deps: DatastoreSetupDeps,
+  repoDir: string,
+): Promise<DatastoreSetupEvent | undefined> {
+  let vaultNames: string[];
+  try {
+    vaultNames = await deps.findOtherLocalVaults(repoDir);
+  } catch (error) {
+    ctx.logger.debug`Could not inspect the vaults: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+    return undefined;
+  }
+  if (vaultNames.length === 0) return undefined;
+  return {
+    kind: "warning",
+    data: {
+      code: "other_local_vaults",
+      message:
+        `These vaults use local encryption: ${vaultNames.join(", ")}. Their ` +
+        `keys and secrets stay on this machine, so other machines using this ` +
+        `datastore cannot read them. To share one, migrate it with ` +
+        `'swamp vault migrate <vault>'.`,
+      vaultNames,
+    },
+  };
+}
+
 /**
  * its key and secrets stay on this machine, so other machines sharing the
  * datastore cannot read the values; advisory: a failed lookup is logged and
@@ -3002,6 +3050,19 @@ export function createDatastoreSetupDeps(
     readonly swampVersion?: string;
   } = {},
 ): DatastoreSetupDeps {
+  const vaultConfigsOf = async (
+    repoDir: string,
+    marker: RepoMarkerData | null,
+  ) => {
+    const tierPath = marker?.datastore?.managedConfig === true
+      ? await resolveConfigTierPath(repoDir, marker)
+      : undefined;
+    return new YamlVaultConfigRepository(
+      repoDir,
+      undefined,
+      join(tierPath ?? repoDir, "vaults"),
+    );
+  };
   const openOutgoing = async (repoDir: string) => {
     const marker = await new RepoMarkerRepository().read(
       RepoPath.create(repoDir),
@@ -3186,17 +3247,25 @@ export function createDatastoreSetupDeps(
         RepoPath.create(repoDir),
       );
       if (!marker?.defaultVault) return undefined;
-      const tierPath = marker.datastore?.managedConfig === true
-        ? await resolveConfigTierPath(repoDir, marker)
-        : undefined;
-      const vault = await new YamlVaultConfigRepository(
-        repoDir,
-        undefined,
-        join(tierPath ?? repoDir, "vaults"),
-      ).findByName(marker.defaultVault, true);
+      const vaults = await vaultConfigsOf(repoDir, marker);
+      const vault = await vaults.findByName(marker.defaultVault, true);
       return vault && isLocalEncryptionType(vault.type)
         ? vault.name
         : undefined;
+    },
+    findOtherLocalVaults: async (repoDir: string) => {
+      const marker = await new RepoMarkerRepository().read(
+        RepoPath.create(repoDir),
+      );
+      const vaults = await vaultConfigsOf(repoDir, marker);
+      const { configs } = await vaults.findAllReadable();
+      return configs
+        .filter((vault) =>
+          isLocalEncryptionType(vault.type) &&
+          vault.name !== marker?.defaultVault
+        )
+        .map((vault) => vault.name)
+        .sort();
     },
     collapseEnvVars,
     inspectV3Target,

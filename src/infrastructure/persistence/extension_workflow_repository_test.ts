@@ -1407,11 +1407,15 @@ Deno.test("scanExtensionWorkflowOwners: every declared id, each unreadable file,
   await withTempDir(async (dir) => {
     const first = crypto.randomUUID();
     const shadowed = crypto.randomUUID();
+    const lost = crypto.randomUUID();
     const write = (name: string, text: string) =>
       Deno.writeTextFile(join(dir, name), text);
     await write("a.yaml", stringifyYaml(createWorkflowYaml("same", first)));
     await write("b.yaml", stringifyYaml(createWorkflowYaml("same", shadowed)));
     await write("data.yaml", "region: eu-west-1\n");
+    await write("numbered.yaml", "id: 7\n");
+    await write("list.yaml", "- id: x\n");
+    await write("lost.yaml", `id: ${lost}\nname: lost\n`);
     await write("manifest.yaml", "");
     await write("empty.yaml", "# nothing\n");
     await write("broken.yaml", "id: [\n");
@@ -1419,12 +1423,15 @@ Deno.test("scanExtensionWorkflowOwners: every declared id, each unreadable file,
       type: "file",
     });
 
-    const { ids, unreadable } = await scanExtensionWorkflowOwners([
+    const { ids, withoutJobs, unreadable } = await scanExtensionWorkflowOwners([
       { dir, root: dir },
       { dir: join(dir, "not-there"), root: dir },
     ]);
 
     assertEquals([...ids], [first, shadowed]);
+    assertEquals([...withoutJobs], [
+      [lost, { path: join(dir, "lost.yaml"), root: dir, reason: "no_jobs" }],
+    ]);
     assertEquals(unreadable, [
       { path: join(dir, "broken.yaml"), root: dir, reason: "broken" },
       { path: join(dir, "empty.yaml"), root: dir, reason: "empty" },
