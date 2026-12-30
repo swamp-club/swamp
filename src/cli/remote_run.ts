@@ -24,6 +24,11 @@ import {
 } from "../serve/reply_schemas.ts";
 import type { z } from "zod";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
+import {
+  type ConnectionLiveness,
+  type ConnectionLivenessOptions,
+  watchConnection,
+} from "../infrastructure/http/connection_liveness.ts";
 import type { Command } from "@cliffy/command";
 import { getLogger } from "@logtape/logtape";
 import { errorPaths, markErrorPaths, UserError } from "../domain/errors.ts";
@@ -798,6 +803,7 @@ export interface ServerRunOptions extends RetryTiming {
   reattachBudgetMs?: number;
   connectTimeoutMs?: number;
   stopConfirmMs?: number;
+  liveness?: LivenessLimits;
 }
 
 /** stored credentials are keyed by http(s) URL, but --server often uses ws(s) */
@@ -1958,12 +1964,18 @@ export async function* streamServerResponse<T extends { done?: boolean }>(
   }
 }
 
+export type LivenessLimits = Pick<
+  ConnectionLivenessOptions,
+  "pingAfterMs" | "answerWithinMs"
+>;
+
 export interface SubscribeServerOptions {
   readonly server: string;
   readonly token: string | undefined;
   readonly signal?: AbortSignal;
   readonly caCerts?: string[];
   readonly headers?: Record<string, string>;
+  readonly liveness?: LivenessLimits;
 }
 
 /** a subscription serve has acknowledged; close is safe to call more than once */
@@ -2034,10 +2046,12 @@ export async function openServerSubscription(
   }
 
   const socket = createSocket(baseUrl, headers, options.caCerts);
+  let liveness: ConnectionLiveness | undefined;
 
   function close() {
     if (closed) return;
     closed = true;
+    liveness?.stop();
     options.signal?.removeEventListener("abort", onAbort);
     if (socket.readyState === WebSocket.OPEN && subscriptionId) {
       socket.send(JSON.stringify({
@@ -2073,10 +2087,21 @@ export async function openServerSubscription(
   };
 
   socket.onopen = () => {
+    if (closed) return;
     socket.send(JSON.stringify({ ...request, id: requestId }));
+    liveness = watchConnection({
+      ...options.liveness,
+      ping: () => sendPing(socket),
+      onSilent: () =>
+        enqueue({
+          kind: "error",
+          error: new UserError("The server stopped answering"),
+        }),
+    });
   };
 
   socket.onmessage = (event) => {
+    liveness?.received();
     if (typeof event.data !== "string") return;
     try {
       const message = JSON.parse(event.data) as Record<string, unknown>;
@@ -2724,6 +2749,12 @@ export function diagnoseTlsMessage(
   return undefined;
 }
 
+function sendPing(socket: WebSocket): void {
+  socket.send(
+    JSON.stringify({ type: "connection.ping", id: crypto.randomUUID() }),
+  );
+}
+
 interface OutboundRequest {
   type: "workflow.run" | "model.method.run" | "workflow.resume";
   payload: WorkflowRunPayload | ModelMethodRunPayload | WorkflowResumePayload;
@@ -2852,6 +2883,13 @@ class RunStop {
 /** an abort that serve did not confirm: the run may still be going */
 class RunStopUnconfirmedError extends UserError {}
 
+interface FollowState {
+  runId: string | undefined;
+  lastSeq: number;
+  /** this connection answered a ping, so it was more than briefly open */
+  answeredPing: boolean;
+}
+
 /** the state object tracks the runId and last seen seq across reconnections */
 async function* singleConnectionStream(
   options: ServerRunOptions,
@@ -2859,7 +2897,7 @@ async function* singleConnectionStream(
     type: "run.attach";
     payload: { runId: string; afterSeq: number };
   },
-  state: { runId: string | undefined; lastSeq: number },
+  state: FollowState,
   stop: RunStop,
 ): AsyncGenerator<
   { kind: string; [key: string]: unknown },
@@ -2882,12 +2920,15 @@ async function* singleConnectionStream(
   let closeDetail = "";
   let closeCode: number | undefined;
   let connectError: string | null = null;
+  let silent = false;
+  let liveness: ConnectionLiveness | undefined;
   const notify = () => {
     wake?.();
     wake = null;
   };
 
   socket.onmessage = (event) => {
+    liveness?.received();
     if (typeof event.data !== "string") {
       return;
     }
@@ -2997,6 +3038,17 @@ async function* singleConnectionStream(
     socket.send(JSON.stringify({ ...request, id: requestId }));
     requestSent = true;
     stop.sent = true;
+    liveness = watchConnection({
+      ...options.liveness,
+      ping: () => sendPing(socket),
+      onAnswered: () => {
+        state.answeredPing = true;
+      },
+      onSilent: () => {
+        silent = true;
+        notify();
+      },
+    });
 
     while (true) {
       cancelIfDue();
@@ -3067,7 +3119,18 @@ async function* singleConnectionStream(
         }
         continue;
       }
-      if (socketClosed) {
+      if (silent && !socketClosed && !state.runId) {
+        if (stop.requested) {
+          throw stop.unconfirmed("the server stopped answering");
+        }
+        throw new UserError(
+          "The server stopped answering before it named the run, so the run may have started. " +
+            `Check for it with: swamp run history${
+              formatCommandTarget({ server: options.server })
+            }`,
+        );
+      }
+      if (socketClosed || silent) {
         // 4003: the server revoked this session's credential. Reconnecting
         // with the same credential cannot succeed, so report why instead.
         if (stop.requested && closeCode === SESSION_REVOKED_CLOSE_CODE) {
@@ -3099,6 +3162,7 @@ async function* singleConnectionStream(
       clearTimeout(timer);
     }
   } finally {
+    liveness?.stop();
     stopListening();
     try {
       socket.close();
@@ -3129,7 +3193,11 @@ async function* followServerRun(
   stop: RunStop,
 ): AsyncIterable<{ kind: string; [key: string]: unknown }> {
   writeRemoteIndicator(options.server);
-  const state = { runId: undefined as string | undefined, lastSeq: 0 };
+  const state: FollowState = {
+    runId: undefined,
+    lastSeq: 0,
+    answeredPing: false,
+  };
   const sleep = options.sleep ?? delay;
   const startWindow = new RetryWindow(
     options.restartRetryBudgetMs ?? START_RETRY_BUDGET_MS,
@@ -3160,6 +3228,7 @@ async function* followServerRun(
   while (true) {
     let outcome: StreamOutcome;
     let receivedEvents = false;
+    state.answeredPing = false;
     try {
       const stream = singleConnectionStream(
         stop.requested
@@ -3230,6 +3299,18 @@ async function* followServerRun(
           throw stop.unconfirmed(err.message);
         }
         if (
+          currentRequest !== request && !receivedEvents &&
+          err instanceof ServerResponseError && err.code === "not_found"
+        ) {
+          throw new UserError(
+            `Run ${state.runId} is no longer active on the server, so its result did not arrive. ` +
+              `Check its final status with: swamp run history${
+                formatCommandTarget({ server: options.server })
+              }`,
+            err.code,
+          );
+        }
+        if (
           err instanceof UserError && lastCloseDetail && !receivedEvents &&
           !(err instanceof RunStopUnconfirmedError)
         ) {
@@ -3259,7 +3340,8 @@ async function* followServerRun(
       }
     }
 
-    if (receivedEvents) {
+    // a run can go hours without an event, so an answered ping counts too
+    if (receivedEvents || state.answeredPing) {
       reattachWindow.reset();
       lastNotice = "";
       lastCloseDetail = "";

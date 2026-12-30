@@ -162,6 +162,7 @@ export type {
   SwampConnection,
   SwampTransport,
   SwampTransportHandlers,
+  WebSocketTransportOptions,
 } from "./client.ts";
 
 // Protocol types

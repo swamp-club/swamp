@@ -12331,8 +12331,9 @@ the leader went on allowing access on a follower.
 serve-mode checkout watch serve's feed while they run (`watchV3ServeFeeds`,
 stopped when the datastores close). The watch is a wake-up: when a frame
 brings commits, the checkout's own catch-up reads them through the changes
-feed, with its filtering, base loads and gaps. Short commands need nothing
-new; serve never watches. It wakes only for what the copy lacks
+feed, with its filtering, base loads and gaps. A feed that brings no frame, not
+even its heartbeat, is pinged and then subscribed again (`watchConnection`). Short
+commands need nothing new; serve never watches. It wakes only for what the copy lacks
 (swamp-club#4457): the `commits.head` reply starts a catch-up only past the
 feed cursor the copy has applied, since the command caught up just before it
 started watching, and a frame whose commits this process sent itself

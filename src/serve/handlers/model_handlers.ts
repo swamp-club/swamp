@@ -1790,7 +1790,7 @@ export async function handleModelMethodRun(
       if (modelLocks) {
         await releaseModelLocks(modelLocks, lockPushFailure);
       }
-      registry.deregister(runId);
+      registry.deregisterRetained(runId);
       try {
         if (ctx.controlPlaneStore && ctx.instanceId) {
           deleteActiveRun(ctx.controlPlaneStore, ctx.instanceId, runId);

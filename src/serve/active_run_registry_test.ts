@@ -17,13 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import {
   type ActiveRun,
   ActiveRunRegistry,
+  MAX_ENDED_RUN_EVENTS,
   RegistryCapacityError,
   type RunKind,
 } from "./active_run_registry.ts";
@@ -970,7 +971,7 @@ Deno.test("ActiveRunRegistry.setLimits: a run aborted for its duration logs the 
   assertEquals(records.map((r) => r.properties.durationMs), [20]);
 });
 
-Deno.test("ActiveRunRegistry: an ended continued run stays attachable, but is no longer active, drained or cancellable", () => {
+Deno.test("ActiveRunRegistry: an ended run stays attachable, but is no longer active, drained or cancellable", () => {
   const reg = new ActiveRunRegistry();
   const run = makeRun("r-continued");
   reg.register(run);
@@ -1003,4 +1004,81 @@ Deno.test("ActiveRunRegistry: a plain deregister keeps nothing attachable", () =
   reg.deregister("r-plain");
 
   assertEquals(reg.findForAttach("r-plain"), undefined);
+});
+
+function endedRun(reg: ActiveRunRegistry, runId: string, events: number) {
+  const run = { ...makeRun(runId), buffer: new RunEventBuffer(100_000) };
+  reg.register(run);
+  for (let i = 0; i < events; i++) run.buffer.push({ kind: "output" });
+  run.buffer.finish({ kind: "done" });
+  reg.deregisterRetained(runId);
+  return run;
+}
+
+Deno.test("ActiveRunRegistry: ended runs are kept up to the event bound, the oldest leaving first", () => {
+  const reg = new ActiveRunRegistry();
+  const half = MAX_ENDED_RUN_EVENTS / 2;
+  endedRun(reg, "oldest", half);
+  const second = endedRun(reg, "second", half);
+  assertEquals(reg.findForAttach("oldest")?.runId, "oldest");
+
+  const newest = endedRun(reg, "newest", 1);
+
+  assertEquals(reg.findForAttach("oldest"), undefined);
+  assertEquals(reg.findForAttach("second"), second);
+  assertEquals(reg.findForAttach("newest"), newest);
+});
+
+Deno.test("ActiveRunRegistry: the newest ended run is kept even when it alone passes the bound", () => {
+  const reg = new ActiveRunRegistry();
+  endedRun(reg, "small", 1);
+  const large = endedRun(reg, "large", MAX_ENDED_RUN_EVENTS + 1);
+
+  assertEquals(reg.findForAttach("small"), undefined);
+  assertEquals(reg.findForAttach("large"), large);
+});
+
+Deno.test("ActiveRunRegistry: a parked run is not kept, as the next process continues it", () => {
+  const reg = new ActiveRunRegistry();
+  const run = makeRun("r-parked");
+  reg.register(run);
+  run.buffer.park();
+
+  reg.deregisterRetained("r-parked");
+
+  assertEquals(reg.findForAttach("r-parked"), undefined);
+});
+
+Deno.test("ActiveRunRegistry: a run resumed or rekeyed under an ended run's id replaces it for good", () => {
+  const reg = new ActiveRunRegistry();
+  endedRun(reg, "r1", 1);
+  const resumed = makeRun("r1");
+  reg.register(resumed);
+  assertEquals(reg.findForAttach("r1"), resumed);
+  reg.deregister("r1");
+  assertEquals(reg.findForAttach("r1"), undefined);
+
+  endedRun(reg, "r2", 1);
+  reg.register(makeRun("request-id"));
+  assert(reg.rekey("request-id", "r2"));
+  reg.deregister("r2");
+  assertEquals(reg.findForAttach("r2"), undefined);
+});
+
+Deno.test("ActiveRunRegistry: an ended run's expiry does not end the window of the next run under its id", async () => {
+  const reg = new ActiveRunRegistry();
+  reg.register(makeRun("r1"));
+  reg.deregisterRetained("r1", 5);
+  const resumed = makeRun("r1");
+  reg.register(resumed);
+  reg.deregisterRetained("r1", 60_000);
+  reg.register(makeRun("marker"));
+  reg.deregisterRetained("marker", 20);
+
+  await waitFor(
+    () => reg.findForAttach("marker") === undefined,
+    "a later expiry than the first run's to pass",
+  );
+
+  assertEquals(reg.findForAttach("r1"), resumed);
 });

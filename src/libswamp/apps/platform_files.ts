@@ -59,6 +59,7 @@ export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
   ],
   client: [
     "client.ts",
+    "connection_liveness.ts",
     "http_errors.ts",
     "http_transport.ts",
     "protocol.ts",

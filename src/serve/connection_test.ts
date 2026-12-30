@@ -6983,3 +6983,38 @@ Deno.test("handleConnection: a held session stays listed for revalidation, and a
   assertEquals(resumed.revoke(), 0);
   assertEquals(abandoned, 1);
 });
+
+Deno.test("connection.ping: answered at once with its id, unaudited, even to a caller with no grant, at the request limit and on a follower with a stale copy", () => {
+  const audited: unknown[] = [];
+  using base = makeCtx(modeTokenConfig, []);
+  const ctx = {
+    ...base,
+    auditEmitter: { emit: (event: unknown) => audited.push(event) },
+    followerGate: {
+      role: "follower",
+      leader: () => undefined,
+      isStale: () => true,
+    },
+  } as unknown as ConnectionContext;
+  const active = new Map(
+    Array.from(
+      { length: 1_000 },
+      (_, i) => [`r${i}`, new AbortController()] as const,
+    ),
+  );
+  const mock = createMockSocket();
+
+  handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    active,
+    makeEvent(JSON.stringify({ type: "connection.ping", id: "p1" })),
+    testPrincipal,
+  );
+
+  assertEquals(mock.sent.map((frame) => JSON.parse(frame)), [
+    { type: "connection.ping", id: "p1" },
+  ]);
+  assertEquals(audited, []);
+  assertEquals(active.size, 1_000);
+});

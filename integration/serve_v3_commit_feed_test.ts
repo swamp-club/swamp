@@ -40,6 +40,9 @@ import {
   writer,
 } from "./serve_datastore_api_harness.ts";
 
+import { watchServeFeed } from "../src/infrastructure/datastore_v3/serve_feed_client.ts";
+import { startSilentRelay } from "./silent_relay.ts";
+
 const PEER_TOKEN = "swamp-peer.test";
 
 async function withFeedSocket(
@@ -663,6 +666,45 @@ Deno.test({
           assertEquals(sub.frames[0]!.error?.code, "data_feed_unavailable");
         } finally {
           sub.socket.close();
+        }
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "commit feed: a checkout whose path to serve goes silent subscribes again, and catches up on a commit that lands after it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      await withFeedSocket(server, async (url) => {
+        await using relay = startSilentRelay(Number(new URL(url).port));
+        let applied = server.v3.commitStore.highWaterMark().cursor;
+        const watch = watchServeFeed({
+          target: {
+            serverUrl: `http://127.0.0.1:${relay.port}`,
+            token: "alice-token",
+            caCerts: undefined,
+            extraHeaders: {},
+          },
+          appliedCursor: () => applied,
+          catchUp: () => {
+            applied = server.v3.commitStore.highWaterMark().cursor;
+            return Promise.resolve();
+          },
+          liveness: { pingAfterMs: 50, answerWithinMs: 500 },
+        });
+        try {
+          await waitFor(() => relay.accepted() >= 1, "the first connection");
+          relay.goSilent();
+          await waitFor(() => relay.accepted() >= 2, "a new connection");
+          await land(server);
+          const head = server.v3.commitStore.highWaterMark().cursor;
+          await waitFor(() => applied >= head, "the commit to be caught up on");
+        } finally {
+          await watch.stop();
         }
       });
     });

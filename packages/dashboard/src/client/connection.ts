@@ -30,6 +30,11 @@ import {
   probeOutcome,
   type ProbeResult,
 } from "./reconnect.ts";
+import {
+  type ConnectionLiveness,
+  watchConnection,
+} from "../../../client/connection_liveness.ts";
+import { SERVE_ANSWER_WITHIN_MS } from "../../../client/client.ts";
 
 export type AuthMode = "none" | "token" | "oauth";
 
@@ -66,6 +71,7 @@ export const CHECK_TIMEOUT_MS = 10_000;
 
 /** The part of a WebSocket the controller drives. */
 export interface SocketLike {
+  send(text: string): void;
   close(): void;
 }
 
@@ -89,6 +95,7 @@ export interface ConnectionDeps<S extends SocketLike> extends Timers {
   fetchAuthAnswer(signal: AbortSignal): Promise<AuthAnswer | null>;
   random?: () => number;
   checkTimeoutMs?: number;
+  now?: () => number;
   onOpen(socket: S): void;
   onMessage(socket: S, text: string): void;
   /** The live socket closed; any requests on it are lost. */
@@ -112,6 +119,26 @@ export interface Connection {
   start(options: { token: string | null; authMode: AuthMode }): void;
   /** Closes the socket and cancels any pending retry or check. */
   stop(): void;
+}
+
+/** The id every ping carries, so a socket's own handler can pass its reply over. */
+export const PING_ID = "connection-ping";
+
+/** Pings serve over a quiet socket; any frame back shows the path is alive. */
+export function watchServeConnection(options: {
+  send(text: string): void;
+  onSilent(): void;
+  timers?: Timers;
+  now?: () => number;
+}): ConnectionLiveness {
+  return watchConnection({
+    answerWithinMs: SERVE_ANSWER_WITHIN_MS,
+    timers: options.timers,
+    now: options.now,
+    ping: () =>
+      options.send(JSON.stringify({ type: "connection.ping", id: PING_ID })),
+    onSilent: options.onSilent,
+  });
 }
 
 /**
@@ -170,6 +197,7 @@ export function createConnection<S extends SocketLike>(
   // Whether `socket` reached open, so stopping it must report the disconnect.
   let socketOpened = false;
   let retryTimer: number | null = null;
+  let liveness: ConnectionLiveness | null = null;
   let cancelCheck: (() => void) | null = null;
 
   const halt = () => {
@@ -180,6 +208,8 @@ export function createConnection<S extends SocketLike>(
     }
     cancelCheck?.();
     cancelCheck = null;
+    liveness?.stop();
+    liveness = null;
     const closing = socket;
     const wasOpen = socketOpened;
     socket = null;
@@ -287,21 +317,40 @@ export function createConnection<S extends SocketLike>(
         opened = true;
         socketOpened = true;
         attempt = 0;
+        const watched = created;
+        liveness = watchServeConnection({
+          timers: deps,
+          now: deps.now,
+          send: (text) => watched.send(text),
+          onSilent: () => {
+            if (gen !== generation) return;
+            // stale from here: a dead path may report the close much later
+            generation++;
+            watched.close();
+            lost(1006);
+          },
+        });
         deps.onOpen(created);
       },
       onMessage: (text) => {
         if (gen !== generation || created === null) return;
+        liveness?.received();
         deps.onMessage(created, text);
       },
       onClose: (code) => {
         if (gen !== generation) return;
-        socket = null;
-        socketOpened = false;
-        deps.onDisconnect();
-        afterClose(
-          closeAction({ code, opened, tokenPresented: presented !== null }),
-        );
+        lost(code);
       },
+    };
+    const lost = (code: number) => {
+      liveness?.stop();
+      liveness = null;
+      socket = null;
+      socketOpened = false;
+      deps.onDisconnect();
+      afterClose(
+        closeAction({ code, opened, tokenPresented: presented !== null }),
+      );
     };
     try {
       created = deps.createSocket(

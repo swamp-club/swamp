@@ -34,6 +34,8 @@ import {
   type WorkspaceAbsence,
 } from "./connection.ts";
 import { MAX_DELAY_MS, type ProbeResult } from "./reconnect.ts";
+import { PING_AFTER_MS } from "../../../client/connection_liveness.ts";
+import { SERVE_ANSWER_WITHIN_MS } from "../../../client/client.ts";
 
 // Fake timers tell check timeouts from retries by this duration. Retries are
 // capped at MAX_DELAY_MS (30s), so no retry can ever share it.
@@ -45,10 +47,14 @@ Deno.test("fakeTimers: check timeouts cannot collide with retry delays", () => {
 
 class FakeSocket {
   closed = false;
+  readonly sent: { type: string; id: string }[] = [];
   constructor(
     readonly protocols: string[] | undefined,
     readonly handlers: SocketHandlers,
   ) {}
+  send(text: string) {
+    this.sent.push(JSON.parse(text));
+  }
   close() {
     this.closed = true;
   }
@@ -57,6 +63,7 @@ class FakeSocket {
 /** A timer queue the test advances by hand. */
 function fakeTimers() {
   let nextId = 1;
+  let time = 0;
   const timers = new Map<number, { fn: () => void; ms: number }>();
   const api: Timers = {
     setTimer(fn, ms) {
@@ -68,14 +75,30 @@ function fakeTimers() {
       timers.delete(id);
     },
   };
+  // no backoff delay in these tests is either of the connection check's
+  const checksConnection = (ms: number) =>
+    ms === PING_AFTER_MS || ms === SERVE_ANSWER_WITHIN_MS;
   const find = (timeout: boolean) =>
-    [...timers].filter(([, t]) => (t.ms === CHECK_TIMEOUT) === timeout);
+    [...timers].filter(([, t]) =>
+      !checksConnection(t.ms) && (t.ms === CHECK_TIMEOUT) === timeout
+    );
   return {
     api,
     /** Delays of pending retry timers. */
     retries: () => find(false).map(([, t]) => t.ms),
     /** Number of pending check timeouts. */
     checkTimeouts: () => find(true).length,
+    /** Delays of the open connection's own check. */
+    connectionChecks: () =>
+      [...timers.values()].map((t) => t.ms).filter(checksConnection),
+    /** Lets `ms`, the delay of the pending connection check, pass. */
+    fireConnectionCheck(ms: number) {
+      const [id, timer] = [...timers].find(([, t]) => t.ms === ms)!;
+      timers.delete(id);
+      time += ms;
+      timer.fn();
+    },
+    now: () => time,
     fireRetry() {
       const [[id, timer]] = find(false);
       timers.delete(id);
@@ -108,6 +131,7 @@ function harness(overrides: Partial<ConnectionDeps<FakeSocket>> = {}) {
   const authChecks: Pending<AuthInfo | WorkspaceAbsence | null>[] = [];
   const connection = createConnection<FakeSocket>({
     ...timers.api,
+    now: timers.now,
     random: () => 1,
     checkTimeoutMs: CHECK_TIMEOUT,
     createSocket: (protocols, handlers) => {
@@ -154,6 +178,54 @@ Deno.test("createConnection: a close after open schedules one retry and reconnec
   assertEquals(h.sockets.length, 2);
   h.latest().handlers.onOpen();
   assertEquals(h.events[h.events.length - 1], "open:1");
+});
+
+Deno.test("createConnection: a socket that goes silent is left once and replaced, and its late close is ignored", () => {
+  const h = harness();
+  h.connection.start({ token: "t", authMode: "token" });
+  const first = h.latest();
+  first.handlers.onOpen();
+  h.timers.fireConnectionCheck(PING_AFTER_MS);
+  assertEquals(first.sent.map((f) => f.type), ["connection.ping"]);
+  h.timers.fireConnectionCheck(SERVE_ANSWER_WITHIN_MS);
+
+  assertEquals(h.events, ["open:0", "disconnect"]);
+  assert(first.closed);
+  assertEquals(h.timers.connectionChecks(), []);
+  assertEquals(h.timers.retries(), [500]);
+  assertEquals(h.probes.length, 0);
+
+  first.handlers.onClose(1006);
+  first.handlers.onMessage("late");
+  assertEquals(h.events, ["open:0", "disconnect"]);
+  assertEquals(h.timers.retries(), [500]);
+
+  h.timers.fireRetry();
+  h.latest().handlers.onOpen();
+  assertEquals(h.events, ["open:0", "disconnect", "open:1"]);
+});
+
+Deno.test("createConnection: any frame answers the ping, so a quiet socket is kept", () => {
+  const h = harness();
+  h.connection.start({ token: null, authMode: "none" });
+  h.latest().handlers.onOpen();
+  h.timers.fireConnectionCheck(PING_AFTER_MS);
+  h.latest().handlers.onMessage("anything");
+  assertEquals(h.timers.connectionChecks(), [PING_AFTER_MS]);
+  assertEquals(h.events, ["open:0", "message:0:anything"]);
+});
+
+Deno.test("createConnection: stop and an ordinary close end the connection check", () => {
+  const h = harness();
+  h.connection.start({ token: null, authMode: "none" });
+  h.latest().handlers.onOpen();
+  assertEquals(h.timers.connectionChecks(), [PING_AFTER_MS]);
+  h.latest().handlers.onClose(1006);
+  assertEquals(h.timers.connectionChecks(), []);
+  h.timers.fireRetry();
+  h.latest().handlers.onOpen();
+  h.connection.stop();
+  assertEquals(h.timers.connectionChecks(), []);
 });
 
 Deno.test("createConnection: presents the token as a bearer subprotocol", () => {

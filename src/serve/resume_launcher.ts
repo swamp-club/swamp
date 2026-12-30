@@ -704,12 +704,7 @@ export async function startDetachedResume(
             : String(disposeErr),
         });
       }
-      // a client reattaching after a restart may arrive once this has ended
-      if (resolvedRun.parker !== undefined && !parkedRun) {
-        registry.deregisterRetained(runId);
-      } else {
-        registry.deregister(runId);
-      }
+      registry.deregisterRetained(runId);
       try {
         if (ctx.controlPlaneStore && ctx.instanceId) {
           deleteActiveRun(ctx.controlPlaneStore, ctx.instanceId, runId);

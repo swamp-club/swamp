@@ -1397,3 +1397,56 @@ Deno.test("SwampClient - a run finishes when serve sends an event kind the clien
     },
   );
 });
+
+// ── Connection check ──────────────────────────────────────────────────
+
+// Answers nothing, so only the client can find out.
+function muteServer() {
+  const received: { type: string }[] = [];
+  const server = Deno.serve({ port: 0, onListen: () => {} }, (req) => {
+    const { socket, response } = Deno.upgradeWebSocket(req);
+    socket.onmessage = (event) => received.push(JSON.parse(event.data));
+    return response;
+  });
+  return { server, received, url: `ws://localhost:${server.addr.port}/ws` };
+}
+
+Deno.test("SwampClient - a server that stops answering rejects pending requests with connection_closed", async () => {
+  const { server, received, url } = muteServer();
+  const client = new SwampClient(
+    new WebSocketTransport(url, undefined, {
+      answerWithinMs: 50,
+      liveness: { pingAfterMs: 10 },
+    }),
+  );
+  const error = await assertRejects(
+    () => client.request("workflow.search", {}),
+    SwampClientError,
+  );
+  assertEquals(error.code, "connection_closed");
+  assertEquals(received.map((r) => r.type), [
+    "workflow.search",
+    "connection.ping",
+  ]);
+  client.close();
+  await server.shutdown();
+});
+
+Deno.test("SwampClient - an answer limit of 0 sets no timer, so a slow server is waited for", async () => {
+  const { server, url } = muteServer();
+  let timersSet = 0;
+  const transport = new WebSocketTransport(url, undefined, {
+    answerWithinMs: 0,
+    liveness: {
+      timers: { setTimer: () => ++timersSet, clearTimer: () => {} },
+    },
+  });
+  const connection = await transport.open({
+    onFrame: () => {},
+    onClose: () => {},
+  });
+  assert(connection.isOpen);
+  assertEquals(timersSet, 0);
+  connection.close();
+  await server.shutdown();
+});

@@ -50,6 +50,11 @@ import {
 import { AsyncIterableQueue } from "./queue.ts";
 import { retryAfterDelayMs } from "./http_transport.ts";
 import { randomId } from "./random_id.ts";
+import {
+  type ConnectionLiveness,
+  type ConnectionLivenessOptions,
+  watchConnection,
+} from "./connection_liveness.ts";
 
 /** Handlers a {@link SwampTransport} calls for one connection. */
 export interface SwampTransportHandlers {
@@ -74,15 +79,39 @@ export interface SwampTransport {
   open(handlers: SwampTransportHandlers): Promise<SwampConnection>;
 }
 
-/** The default transport: a WebSocket to serve per connection. */
+/**
+ * How long serve may take to answer a ping. A frame counts only once all of it
+ * has arrived, and the answer waits behind a large reply, so this also bounds
+ * how long one reply may take to download.
+ */
+export const SERVE_ANSWER_WITHIN_MS = 60_000;
+
+export interface WebSocketTransportOptions {
+  /** defaults to {@link SERVE_ANSWER_WITHIN_MS}; 0 leaves the connection unchecked */
+  answerWithinMs?: number;
+  /** for tests: the timers and clock the check runs on */
+  liveness?: Pick<ConnectionLivenessOptions, "pingAfterMs" | "timers" | "now">;
+}
+
+/**
+ * The default transport: a WebSocket to serve per connection. A connection
+ * that brings no frame for a while is pinged, and one that stays silent is
+ * reported closed.
+ */
 export class WebSocketTransport implements SwampTransport {
   readonly reopens = true;
   private url: string;
   private token: string | undefined;
+  private options: WebSocketTransportOptions;
 
-  constructor(url: string, token?: string) {
+  constructor(
+    url: string,
+    token?: string,
+    options: WebSocketTransportOptions = {},
+  ) {
     this.url = url;
     this.token = token;
+    this.options = options;
   }
 
   open(handlers: SwampTransportHandlers): Promise<SwampConnection> {
@@ -90,9 +119,19 @@ export class WebSocketTransport implements SwampTransport {
       const protocols = this.token ? [`bearer.${this.token}`] : undefined;
       const socket = new WebSocket(this.url, protocols);
       let opened = false;
+      let gone = false;
+      let liveness: ConnectionLiveness | undefined;
+      const lost = () => {
+        if (gone) return;
+        gone = true;
+        liveness?.stop();
+        handlers.onClose();
+      };
+      const answerWithinMs = this.options.answerWithinMs ??
+        SERVE_ANSWER_WITHIN_MS;
       const connection: SwampConnection = {
         get isOpen() {
-          return socket.readyState === WebSocket.OPEN;
+          return !gone && socket.readyState === WebSocket.OPEN;
         },
         send(request) {
           if (socket.readyState !== WebSocket.OPEN) {
@@ -101,12 +140,26 @@ export class WebSocketTransport implements SwampTransport {
           socket.send(JSON.stringify(request));
         },
         close() {
+          liveness?.stop();
           socket.close();
         },
       };
 
       socket.onopen = () => {
         opened = true;
+        if (answerWithinMs > 0) {
+          liveness = watchConnection({
+            ...this.options.liveness,
+            answerWithinMs,
+            ping: () =>
+              connection.send({ type: "connection.ping", id: randomId() }),
+            onSilent: () => {
+              // a dead path never answers the close, so its event is not waited for
+              socket.close();
+              lost();
+            },
+          });
+        }
         resolve(connection);
       };
 
@@ -118,6 +171,8 @@ export class WebSocketTransport implements SwampTransport {
       };
 
       socket.onmessage = (event) => {
+        if (gone) return;
+        liveness?.received();
         let msg: ServerMessage;
         try {
           msg = JSON.parse(event.data as string) as ServerMessage;
@@ -132,7 +187,7 @@ export class WebSocketTransport implements SwampTransport {
           reject(new Error("WebSocket closed before it opened"));
           return;
         }
-        handlers.onClose();
+        lost();
       };
     });
   }
@@ -190,6 +245,12 @@ export interface SwampClientOptions {
    * connections or answers that it is starting or draining; defaults to 30 s
    */
   retryBudgetMs?: number;
+  /**
+   * how long serve may take to answer a ping before the connection counts as
+   * closed; defaults to {@link SERVE_ANSWER_WITHIN_MS}. Raise it when single
+   * replies take longer than that to download; 0 leaves it unchecked
+   */
+  answerWithinMs?: number;
   /** for tests: waits between attempts */
   sleep?: (ms: number) => Promise<void>;
   /** for tests: the source of jitter, in [0, 1) */
@@ -284,7 +345,9 @@ export class SwampClient {
 
   constructor(target: string | SwampTransport, options?: SwampClientOptions) {
     this.transport = typeof target === "string"
-      ? new WebSocketTransport(target, options?.token)
+      ? new WebSocketTransport(target, options?.token, {
+        answerWithinMs: options?.answerWithinMs,
+      })
       : target;
     this.retryBudgetMs = Math.max(0, options?.retryBudgetMs ?? 30_000);
     this.sleep = options?.sleep ?? defaultSleep;

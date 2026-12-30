@@ -93,6 +93,10 @@ export class RunEventBuffer {
     this.#parked = true;
   }
 
+  get parked(): boolean {
+    return this.#parked && this.#terminal === null;
+  }
+
   get highSeq(): number {
     return this.#nextSeq - 1;
   }

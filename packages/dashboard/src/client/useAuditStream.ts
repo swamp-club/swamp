@@ -18,7 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { localSocketProtocols, serverPath } from "./workspace_path.ts";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { openAuditFeed } from "./audit_feed.ts";
 import { socketProtocols } from "./connection.ts";
 import { useSwamp } from "./SwampProvider.tsx";
 import { requestErrorInfo } from "./stream.ts";
@@ -29,7 +30,6 @@ import {
   classifyAuditError,
   mergeAuditHistory,
 } from "./audit_state.ts";
-import { randomId } from "../../../client/random_id.ts";
 
 export interface AuditEvent {
   id: string;
@@ -85,7 +85,6 @@ export function useAuditStream(): AuditStream {
   const [problem, setProblem] = useState<AuditProblem | null>(null);
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const wsRef = useRef<WebSocket | null>(null);
 
   const clearEvents = useCallback(() => setEvents([]), []);
   const reconnect = useCallback(() => {
@@ -134,121 +133,47 @@ export function useAuditStream(): AuditStream {
 
   useEffect(() => {
     if (!connected || !liveEnabled) {
-      if (wsRef.current) {
-        if (wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({
-            type: "audit.unsubscribe",
-            id: randomId(),
-          }));
-          wsRef.current.close();
-        } else {
-          wsRef.current.close();
-        }
-        wsRef.current = null;
-      }
       setStreaming(false);
       return;
     }
 
-    let cancelled = false;
-    // Set once serve answered the subscription with an error, so the close
-    // that follows is not reported as a dropped feed.
-    let failed = false;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${location.host}${serverPath("/")}`;
-    const ws = new WebSocket(
-      wsUrl,
-      localSocketProtocols() ?? socketProtocols(token, authMode),
-    );
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      if (cancelled) {
-        ws.close();
-        return;
-      }
-      ws.send(JSON.stringify({
-        type: "audit.subscribe",
-        id: randomId(),
-      }));
-    };
-
-    ws.onmessage = (event) => {
-      let msg: {
-        type: string;
-        id: string;
-        payload?: Record<string, unknown>;
-      };
-      try {
-        msg = JSON.parse(event.data as string);
-      } catch {
-        return;
-      }
-
-      if (msg.type === "audit.subscribe" && msg.payload) {
-        if (!cancelled) {
+    const feed = openAuditFeed(
+      new WebSocket(
+        wsUrl,
+        localSocketProtocols() ?? socketProtocols(token, authMode),
+      ),
+      {
+        onStreaming: () => {
           setStreaming(true);
           setError(null);
           setProblem(null);
-        }
-        return;
-      }
-
-      if (msg.type === "error") {
-        const errPayload = msg as unknown as {
-          error?: { code?: string; message?: string };
-        };
-        failed = true;
-        if (!cancelled) {
-          setProblem(classifyAuditError(errPayload.error?.code));
-          setError(errPayload.error?.message ?? "Subscription failed");
-          setStreaming(false);
-        }
-        return;
-      }
-
-      if (msg.type === "audit.event" && msg.payload) {
-        const auditEvent = (msg.payload as { event: AuditEvent }).event;
-        if (!cancelled) {
+        },
+        onEvent: (event) =>
           setEvents((prev) => {
-            const next = [...prev, auditEvent];
+            const next = [...prev, event];
             return next.length > maxEvents ? next.slice(-maxEvents) : next;
-          });
-        }
-      }
-    };
-
-    ws.onclose = () => {
-      if (!cancelled) {
-        setStreaming(false);
-        if (!failed) {
+          }),
+        onRefused: (code, message) => {
+          setProblem(classifyAuditError(code));
+          setError(message ?? "Subscription failed");
+          setStreaming(false);
+        },
+        onFailed: () => {
+          setProblem((p) => p ?? "error");
+          setError("WebSocket connection failed");
+          setStreaming(false);
+        },
+        onEnded: (reported) => {
+          setStreaming(false);
+          if (reported) return;
           setProblem((p) => p ?? "error");
           setError((e) => e ?? "The live feed disconnected");
-        }
-      }
-      wsRef.current = null;
-    };
-
-    ws.onerror = () => {
-      failed = true;
-      if (!cancelled) {
-        setProblem((p) => p ?? "error");
-        setError("WebSocket connection failed");
-        setStreaming(false);
-      }
-    };
-
-    return () => {
-      cancelled = true;
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-          type: "audit.unsubscribe",
-          id: randomId(),
-        }));
-        ws.close();
-      }
-      wsRef.current = null;
-    };
+        },
+      },
+    );
+    return () => feed.close();
   }, [connected, token, authMode, liveEnabled, maxEvents, attempt]);
 
   return {

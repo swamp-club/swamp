@@ -92,15 +92,23 @@ export interface ActiveRunRegistryOptions {
 }
 
 /**
- * how long a run continued after a restart stays attachable once it ends: a
- * client reattaching to it retries for this long, and may arrive after it ended
+ * how long a run stays attachable once it ends: a client reattaching to it
+ * retries for this long, and may arrive after it ended
  */
-export const CONTINUED_RUN_RETENTION_MS = 120_000;
+export const ENDED_RUN_RETENTION_MS = 120_000;
+
+/** what two running runs may buffer; past it the oldest ended run goes first */
+export const MAX_ENDED_RUN_EVENTS = 20_000;
+
+interface EndedRun {
+  readonly run: ActiveRun;
+  readonly expiry: ReturnType<typeof setTimeout>;
+}
 
 export class ActiveRunRegistry {
   readonly #runs = new Map<string, ActiveRun>();
-  // ended continued runs, attachable only; never drained, cancelled or counted
-  readonly #ended = new Map<string, ActiveRun>();
+  // attachable only, oldest first; never drained, cancelled or counted
+  readonly #ended = new Map<string, EndedRun>();
   #maxConcurrent: number;
   #maxPerPrincipal: number | undefined;
   #maxRunDurationMs: number | undefined;
@@ -179,6 +187,7 @@ export class ActiveRunRegistry {
       }
     }
     this.#runs.set(run.runId, run);
+    this.#forgetEnded(run.runId);
 
     const durationMs = this.#maxRunDurationMs;
     if (durationMs !== undefined) {
@@ -213,16 +222,34 @@ export class ActiveRunRegistry {
 
   deregisterRetained(
     runId: string,
-    retainMs = CONTINUED_RUN_RETENTION_MS,
+    retainMs = ENDED_RUN_RETENTION_MS,
   ): void {
     const run = this.#runs.get(runId);
     this.deregister(runId);
-    if (run === undefined || retainMs <= 0) return;
-    this.#ended.set(runId, run);
-    const timer = setTimeout(() => {
-      if (this.#ended.get(runId) === run) this.#ended.delete(runId);
-    }, retainMs);
-    Deno.unrefTimer(timer);
+    // a parked run goes on in the next process, so nothing here ends it
+    if (run === undefined || run.buffer.parked || retainMs <= 0) return;
+    const expiry = setTimeout(() => this.#ended.delete(runId), retainMs);
+    Deno.unrefTimer(expiry);
+    this.#ended.set(runId, { run, expiry });
+    this.#trimEnded();
+  }
+
+  #trimEnded(): void {
+    let events = 0;
+    for (const { run } of this.#ended.values()) events += run.buffer.length;
+    for (const [runId, { run }] of this.#ended) {
+      if (events <= MAX_ENDED_RUN_EVENTS || this.#ended.size === 1) return;
+      this.#forgetEnded(runId);
+      events -= run.buffer.length;
+    }
+  }
+
+  // an expiry left running would delete a later ended run of the same id
+  #forgetEnded(runId: string): void {
+    const ended = this.#ended.get(runId);
+    if (ended === undefined) return;
+    clearTimeout(ended.expiry);
+    this.#ended.delete(runId);
   }
 
   deregister(runId: string): void {
@@ -243,6 +270,7 @@ export class ActiveRunRegistry {
     if (this.#runs.has(newId)) return false;
     this.#runs.delete(oldId);
     this.#runs.set(newId, { ...run, runId: newId });
+    this.#forgetEnded(newId);
     for (const [childId, parentId] of this.#nested) {
       if (parentId === oldId) this.#nested.set(childId, newId);
     }
@@ -268,7 +296,7 @@ export class ActiveRunRegistry {
     if (run) return run;
     const parentId = this.#nested.get(runId);
     if (parentId !== undefined) return this.#runs.get(parentId);
-    return this.#ended.get(runId);
+    return this.#ended.get(runId)?.run;
   }
 
   cancel(runId: string, reason = "cancelled by user"): boolean {

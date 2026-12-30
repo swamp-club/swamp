@@ -182,7 +182,7 @@ The client protocol has two interaction patterns:
   with a `payload` field, matching the request's `type`.
 
 The `ServerRequest` union in `src/serve/protocol.ts` is the full list of client
-request types (107 members at last verification). The table shows only the
+request types. The table shows only the
 families and the verb each handler asks `authorizeOrReject` for:
 
 | Family (`type` prefix)                                                       | Typical auth verb                                                                                                            |
@@ -273,7 +273,8 @@ delegated token, which serve has no way to watch once the socket is gone.
 On the client, a run whose socket closes with 4003 stops and reports the
 server's reason (`src/cli/remote_run.ts`) instead of reconnecting: the
 credential was revoked, so reattaching with it cannot succeed. Other drops
-after the run ID is known, including 4002, still reconnect and send
+after the run ID is known, including 4002 and a serve that stops answering the
+client's pings, still reconnect and send
 `run.attach`: 4002 covers both the 8-hour cap, where reconnecting works, and
 token expiry, where the upgrade refuses it. The client keeps the last close
 reason and, when a reconnect is refused, reports it alongside the refusal, so
@@ -2428,7 +2429,8 @@ to it as soon as it leads, or reads another serve named as the leader
 (`LeaderLink.leaderNamed`). It does not wait for them to close: a frozen leader
 never closes one. A client waiting on a run there gets the refusal it gets when a
 leader dies, and a relayed worker reconnects. A client connected straight to a
-frozen leader is not told.
+frozen leader finds out from its own pings, which the leader does not answer, and
+reattaches.
 
 A connection that dies without closing leaves the runner's data-plane requests
 waiting on it, with nothing to say so. The worker's pings find it out for the
