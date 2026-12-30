@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isStopSourceError } from "../../domain/event_sources/event_source.ts";
 import { EventSignalMapping } from "../../domain/event_sources/event_signal_mapping.ts";
 import type { SignalSender } from "../../domain/models/signal_sender.ts";
 import type { TemplateEvaluate } from "../../domain/signal_template.ts";
@@ -361,6 +362,10 @@ export class EventSourceRunner {
     } catch (error) {
       failure = built.shownError(error);
       workerGone = error instanceof SourceWorkerGoneError;
+      if (isStopSourceError(error) && !signal.aborted) {
+        stopped = true;
+        this.#stopFor({ code: "source_gave_up", message: failure });
+      }
     }
     const ended = signal.aborted;
     // a send left behind by a source that did not wait for it ends first
@@ -416,14 +421,22 @@ export class EventSourceRunner {
       ? stop.message
       : `event ${stop.event}: ${stop.message}`;
     this.#firstOutcome.resolve();
-    logger.error(
-      "Event source {source} is stopped: {reason}. Fix the cause, or leave the event out with the source's filter, then run {command}",
-      {
-        source: this.entry.name,
-        reason: this.#lastError,
-        command: "swamp serve reload",
-      },
-    );
+    const properties = {
+      source: this.entry.name,
+      reason: this.#lastError,
+      command: "swamp serve reload",
+    };
+    if (stop.event === undefined) {
+      logger.error(
+        "Event source {source} is stopped: {reason}. Fix the cause, then run {command}",
+        properties,
+      );
+    } else {
+      logger.error(
+        "Event source {source} is stopped: {reason}. Fix the cause, or leave the event out with the source's filter, then run {command}",
+        properties,
+      );
+    }
     this.#deps.onNotice(this.entry, {
       kind: "ended",
       reason: "stopped",

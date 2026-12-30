@@ -30,6 +30,7 @@ import {
   ScriptedSender,
   SkippingClock,
   sourceEntry,
+  stopSourceError,
 } from "./event_source_test_helpers.ts";
 
 const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -40,6 +41,7 @@ type Command =
   | "lose"
   | "emit"
   | "throw"
+  | "giveUp"
   | "gone"
   | "unplace"
   | "place"
@@ -56,6 +58,7 @@ Deno.test("EventSourceHost: whatever happens to it, a source never runs twice at
           "lose",
           "emit",
           "throw",
+          "giveUp",
           "gone",
           "unplace",
           "place",
@@ -135,6 +138,7 @@ Deno.test("EventSourceHost: whatever happens to it, a source never runs twice at
           if (command === "lose") leads = false;
           if (command === "emit") emit();
           if (command === "throw") fail(new Error("x"));
+          if (command === "giveUp") fail(stopSourceError("x"));
           if (command === "gone") fail(new SourceWorkerGoneError("w-1", "x"));
           if (command === "unplace") placed = false;
           if (command === "place") placed = true;

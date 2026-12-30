@@ -63,6 +63,14 @@ interface SourceEvent {
   close them in a `finally`.
 - If `run` returns or throws earlier, the host starts it again, so let a lost
   connection throw instead of retrying forever.
+- **Mark an error that only an operator can fix** with `stopSource: true`, such
+  as a queue of a kind the source cannot read:
+  `throw Object.assign(new Error("orders is a stream"), { stopSource: true })`.
+  The source stays stopped, with that reason in health, until
+  `swamp serve reload` or a restart of serve. Throw it from `run` or `create`,
+  and do not wrap it: a mark on an error's `cause` does not count. Never mark a
+  lost connection, a timeout or a broker that is down. An older serve or worker
+  ignores the mark and retries; set `minSwampVersion` if that would lose events.
 - **Never block the event loop.** Unless `serve.yaml` places it on a remote
   worker, a source shares serve's process, so a long synchronous computation or
   a synchronous client slows every request serve answers.
@@ -71,8 +79,9 @@ interface SourceEvent {
   `signal` aborts. Take settings from `config`, not from files or variables, and
   never write to stdout except through `console`.
 - Mark secret config fields `.meta({ sensitive: true })`. Do not log config.
-- **Put no event content in an error's message.** Serve logs the first line of
-  an error that ends `run` and shows it in health.
+- **Put no event content in an error's message**, and keep it to one short line.
+  Serve logs the first line of an error that ends `run` and shows it in health
+  and, for a marked one, in its `--json` output.
 
 ## Example: polled queue
 

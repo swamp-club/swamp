@@ -147,6 +147,17 @@ Deno.test("runSourceRunner: an error is reported without the config's secrets, t
   }
 });
 
+Deno.test("runSourceRunner: reports an error that asks not to start the source again", async () => {
+  await withRunner(
+    "throw Object.assign(new Error('no ' + config.password), { stopSource: true });",
+    async ({ done, result }) => {
+      await done;
+      await waitFor(() => result() !== undefined, "a result");
+      assertEquals(result(), { status: "failed", error: "no ***", stop: true });
+    },
+  );
+});
+
 Deno.test("runSourceRunner: refuses a bundle that exports another type", async () => {
   await withRunner("", async ({ done, result }) => {
     await done;

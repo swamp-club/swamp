@@ -1667,7 +1667,9 @@ declares it; `REMOTE_PROTOCOL_VERSION` is unchanged.
 `worker.source.run` starts one: a run id, the source's name and type, the bundle
 fingerprint, and a credential. It is answered when the source ends, `returned`
 or `failed` with a redacted message, so it has no deadline and serve stops the
-source by cancelling the call. `worker.source.emit` carries one event, or an
+source by cancelling the call. A failure carries `stop: true` when the source
+asked [not to be started again](event-sources.md#running-stopping-and-reloading).
+`worker.source.emit` carries one event, or an
 event's `id` and why the worker could not send it, and is answered once serve
 took it. `worker.source.settled` names a source and is answered once no process
 of it runs in that worker process, which is how serve learns that a run it lost

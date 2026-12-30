@@ -41,6 +41,7 @@ import {
   eventServe,
   eventSettings,
   orderWorkflow,
+  registerUpstreamType,
 } from "./event_source_serve_harness.ts";
 import { withServeRepo } from "./serve_request_harness.ts";
 
@@ -211,4 +212,47 @@ Deno.test({
         assertEquals(serve.host.status(), []);
       })
     ),
+});
+
+Deno.test({
+  name:
+    "event source reload: a source that gave up leaves its event upstream, and an unchanged entry starts it again",
+  ...opts,
+  fn: () =>
+    withServeRepo(async (repo) => {
+      const workflow = await orderWorkflow(repo);
+      let isStream = true;
+      let runs = 0;
+      using source = registerUpstreamType((inner) => ({
+        run: async (context) => {
+          runs++;
+          if (isStream) {
+            throw Object.assign(new Error("the queue is a stream"), {
+              stopSource: true,
+            });
+          }
+          await inner.run(context);
+        },
+      }));
+      const settings = await eventSettings(repo.repoDir, [{
+        type: source.type,
+        workflow: workflow.name,
+      }]);
+      await using serve = eventServe(repo, settings);
+      source.upstream.publish({ total: 1 }, { orderId: "o-1" });
+      serve.host.lead();
+      await waitFor(
+        () => serve.host.status()[0].state === "stopped",
+        "the source stops",
+      );
+      assertEquals([runs, source.upstream.acknowledged()], [1, 0]);
+
+      isStream = false;
+      await serve.host.reconcile(configuredEventSources(settings));
+      await waitFor(
+        () => source.upstream.acknowledged() === 1,
+        "the event is acknowledged after the reload",
+      );
+      assertEquals(runs, 2);
+    }),
 });

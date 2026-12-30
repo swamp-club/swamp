@@ -266,6 +266,8 @@ export const RunSourceResultSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("failed"),
     error: z.string().max(MAX_SOURCE_ERROR_LENGTH),
+    /** the source asked not to be started again; an older serve ignores it */
+    stop: z.boolean().optional(),
   }),
 ]);
 

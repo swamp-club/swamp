@@ -142,6 +142,33 @@ Deno.test("event source placement: a source that fails on one worker runs on ano
   });
 });
 
+Deno.test("event source placement: a source that gives up on one worker is not moved to another, and a reload starts it again", async () => {
+  await withPlacedSource(BY_LABEL, async ({ rig, serve, status }) => {
+    await waitFor(() => status().state === "stopped", "it stops", SLOW);
+    assertEquals(
+      [status().restarts, status().lastError],
+      [0, "on worker 'it-worker': a stream"],
+    );
+    const [line, ...others] = serve.jsonLines.map((text) => JSON.parse(text));
+    assertEquals(others, []);
+    assertEquals(
+      [line.status, line.code, line.worker],
+      ["event_source_stopped", "source_gave_up", "it-worker"],
+    );
+    await listsSources(rig, { "it-worker": [], "w-2": [] });
+    assertEquals(rig.upstream.pids.length, 1);
+
+    await serve.host.reconcile(serve.ctx.serveOptions!.eventSources!);
+    await waitFor(() => serve.jsonLines.length === 2, "it stops again", SLOW);
+    assertEquals(rig.upstream.pids.length, 2);
+  }, {
+    config: { mode: "givesUp" },
+    before: async (rig) => {
+      await rig.startWorker("w-2");
+    },
+  });
+});
+
 Deno.test("event source placement: a source that an event stops says on which worker it ran", async () => {
   await withPlacedSource(BY_LABEL, async ({ rig, serve, status }) => {
     await waitFor(() => status().state === "stopped", "it stops", SLOW);

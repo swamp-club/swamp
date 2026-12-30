@@ -131,7 +131,8 @@ export class WorkerEventSource implements EventSource {
       ended();
     }
     if (result.status === "failed" && !signal.aborted) {
-      throw new Error(`on worker '${worker}': ${result.error}`);
+      const error = new Error(`on worker '${worker}': ${result.error}`);
+      throw result.stop ? Object.assign(error, { stopSource: true }) : error;
     }
   }
 }

@@ -123,3 +123,6 @@ export class HandSource implements EventSource {
     await (await this.started.promise).emit(event);
   }
 }
+
+export const stopSourceError = (message: string): Error =>
+  Object.assign(new Error(message), { stopSource: true });

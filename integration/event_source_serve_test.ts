@@ -274,7 +274,7 @@ const FAILURES: {
   readonly grants?: Grant[];
   readonly total?: unknown;
   readonly filter?: string;
-  readonly throws?: boolean;
+  readonly throws?: "retried" | "for good";
 }[] = [
   { code: "forbidden", grants: [EVENT_GRANTS[1]] },
   {
@@ -287,7 +287,8 @@ const FAILURES: {
   { code: "invalid_payload", total: MARKER },
   { code: "mapping_failed", total: "${{ " + MARKER + " }}" },
   { code: "mapping_failed", filter: "${{ event.body.note > 1 }}" },
-  { code: "failed", throws: true },
+  { code: "failed", throws: "retried" },
+  { code: "source_gave_up", throws: "for good" },
 ];
 
 Deno.test({
@@ -313,7 +314,11 @@ Deno.test({
             failure.throws
               ? {
                 run: () =>
-                  Promise.reject(new Error(`refused password ${MARKER}`)),
+                  Promise.reject(
+                    Object.assign(new Error(`refused password ${MARKER}`), {
+                      stopSource: failure.throws === "for good",
+                    }),
+                  ),
               }
               : inner
           );
@@ -335,7 +340,9 @@ Deno.test({
             );
             const last = () => serve.host.status()[0];
             await waitFor(
-              () => last().state === (failure.throws ? "retrying" : "stopped"),
+              () =>
+                last().state ===
+                  (failure.throws === "retried" ? "retrying" : "stopped"),
               `row ${i} (${code}) fails`,
             );
             assertEquals(source.created, [{ password: MARKER }]);
@@ -346,17 +353,19 @@ Deno.test({
             assertEquals(audited.length, 1);
             assertEquals(audited[0].principalId, "event-source");
             const lines = serve.jsonLines.map((text) => JSON.parse(text));
+            assertEquals(
+              lines.map(({ status, code, event }) => [status, code, event]),
+              failure.throws === "retried" ? [] : [[
+                "event_source_stopped",
+                code,
+                failure.throws ? undefined : "1",
+              ]],
+            );
             if (failure.throws) {
-              assertEquals(lines, []);
               assertStringIncludes(last().lastError ?? "", "refused password");
               assertEquals(
                 JSON.stringify(serve.audit).includes("refused password"),
                 false,
-              );
-            } else {
-              assertEquals(
-                lines.map(({ status, code, event }) => [status, code, event]),
-                [["event_source_stopped", code, "1"]],
               );
             }
             const surfaces = {

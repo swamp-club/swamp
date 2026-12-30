@@ -29,7 +29,7 @@ import {
   buildEventSource,
   type EventSourceBuilderDeps,
 } from "./event_source_builder.ts";
-import { sourceEntry } from "./event_source_test_helpers.ts";
+import { sourceEntry, stopSourceError } from "./event_source_test_helpers.ts";
 import { channelPair } from "../../domain/remote/channel_pair_test_helpers.ts";
 import { WorkerMethod } from "../../domain/remote/protocol.ts";
 import { BundleRegistry } from "../bundle_registry.ts";
@@ -133,6 +133,13 @@ Deno.test("buildEventSource: what only an operator can fix is told apart from wh
       await build({ create: () => Promise.reject(new Error("no broker")) }),
       "passing",
       "no broker",
+    ],
+    [
+      await build({
+        create: () => Promise.reject(stopSourceError("no zq-secret here")),
+      }, { config: { a: "@vault=prod:zq-key" } }),
+      "operator",
+      "could not be created: no *** here",
     ],
     [
       await build({ create: () => new Promise(() => {}) }, {

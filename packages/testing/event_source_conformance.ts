@@ -19,7 +19,11 @@
 
 // deno-lint-ignore-file no-import-prefix
 import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
-import type { EventSource, SourceEvent } from "./event_source_types.ts";
+import type {
+  EventSource,
+  SourceEvent,
+  StopSourceError,
+} from "./event_source_types.ts";
 import type { EventUpstream } from "./fake_event_upstream.ts";
 import { waitFor } from "./wait_for.ts";
 
@@ -148,10 +152,17 @@ function startHost(
     while (!signal.aborted) {
       const before = emitted.length;
       let ended = "returned";
+      let gaveUp = false;
       try {
         await (await create()).run({ emit, signal });
       } catch (error: unknown) {
         ended = `threw: ${error instanceof Error ? error.message : error}`;
+        gaveUp = (error as Partial<StopSourceError> | null | undefined)
+          ?.stopSource === true;
+      }
+      if (!signal.aborted && gaveUp) {
+        problems.push(`run asked not to be started again: it ${ended}`);
+        return;
       }
       // a host restarts a run that ends early, but one that got nowhere won't
       if (!signal.aborted && emitted.length === before) {

@@ -48,7 +48,19 @@ export interface EventSourceRunContext {
   readonly signal: AbortSignal;
 }
 
-/** What `create` returns. A run that ends before `signal` aborts is restarted. */
+/**
+ * What `create` returns. A run that ends before `signal` aborts is restarted,
+ * unless it threw a `StopSourceError`.
+ */
 export interface EventSource {
   run(context: EventSourceRunContext): Promise<void>;
+}
+
+/**
+ * Throw one when only a change by an operator can help: the source then stays
+ * stopped until swamp is reloaded or restarted. Any error with the property
+ * counts: `Object.assign(new Error("..."), { stopSource: true })`.
+ */
+export interface StopSourceError extends Error {
+  readonly stopSource: true;
 }
