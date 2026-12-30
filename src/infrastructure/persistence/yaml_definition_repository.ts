@@ -414,7 +414,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     return found;
   }
 
-  /** the types whose folder holds an auto-definition, opening no file */
+  /** the types whose folder holds a file, opening none: it may be one no listing accepts */
   async findAutoDefinitionTypes(): Promise<ModelType[]> {
     const types: ModelType[] = [];
     const walk = async (dir: string, segments: string[]): Promise<void> => {

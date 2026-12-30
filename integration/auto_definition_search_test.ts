@@ -26,6 +26,7 @@ import { Definition } from "../src/domain/definitions/definition.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import { setRefusedDefinitions } from "../src/infrastructure/persistence/refused_definitions.ts";
 import { captureLog } from "../src/presentation/renderers/search_list_test_helpers.ts";
 import {
   initializeTestRepo,
@@ -224,11 +225,21 @@ Deno.test("behavior search: a folder of a type not installed whose files no list
 
     await Deno.writeTextFile(file, "id: [");
     assertEquals(await typesNamed(), []);
-    await Deno.writeTextFile(
-      file,
-      `id: ${crypto.randomUUID()}\nname: item\nversion: 1\n`,
-    );
+    const id = crypto.randomUUID();
+    await Deno.writeTextFile(file, `id: ${id}\nname: item\nversion: 1\n`);
     assertEquals(await typesNamed(), ["@test/gone"]);
+    // what a create refused for its name left
+    const refuse = (ids: string[]) =>
+      setRefusedDefinitions(repoDir, "", {
+        ids: new Set(ids),
+        withoutData: new Set(),
+      });
+    refuse([id]);
+    try {
+      assertEquals(await typesNamed(), []);
+    } finally {
+      refuse([]);
+    }
   } finally {
     await Deno.remove(repoDir, { recursive: true }).catch((error) => {
       if (Deno.build.os !== "windows") throw error;
