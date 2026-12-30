@@ -736,7 +736,10 @@ names each run it stops alongside (`alsoStopped` in JSON). Cancelling a run
 whose process is already dead also cancels every method run that process left
 running, its nested runs among them (`alsoCancelled`); one whose behavior lock
 another process holds, one whose record cannot be saved, and the process's
-workflow runs are named as left for `run doctor --fix` (`alsoLeft`).
+workflow runs are named as left for `run doctor --fix` (`alsoLeft`). With
+`--all`, a run still going in another container or on another host is left
+running and listed under `notCancelled`, each with its `id`, `type`, `method`,
+`status` and `reason`; the array is always present.
 
 ### Execution Identity
 

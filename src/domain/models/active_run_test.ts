@@ -421,6 +421,32 @@ Deno.test("ActiveRun.sharesOwnerWith: the same pid in another namespace is anoth
     row.sharesOwnerWith(twin({ hostIdentity: "host-a#ns:2" })),
     false,
   );
+  // a missing namespace is unknown, never a match for a known one
+  assertEquals(row.sharesOwnerWith(twin({ hostIdentity: null })), false);
+  assertEquals(
+    twin({ hostIdentity: null }).sharesOwnerWith(twin({ hostIdentity: null })),
+    true,
+  );
   assertEquals(row.sharesOwnerWith(twin({ pid: 2 })), false);
   assertEquals(row.sharesOwnerWith(twin({ hostname: "host-b" })), false);
+});
+
+Deno.test("ActiveRun.placementFrom: a machine renamed while the run goes on still finds its process", () => {
+  const renamed = (startTime: string | null) =>
+    ActiveRun.fromData({
+      ...PLACED_ROW,
+      hostname: "old-name",
+      hostIdentity: "old-name",
+      pid: 7,
+      ownerStartTime: startTime,
+    });
+  const here = {
+    hostname: "new-name",
+    hostIdentity: "new-name",
+    ranHere: (pid: number, startTime: string) => pid === 7 && startTime === "s",
+  };
+
+  assertEquals(renamed("s").placementFrom(here), "here");
+  assertEquals(renamed("other").placementFrom(here), "other_host");
+  assertEquals(renamed(null).placementFrom(here), "other_host");
 });

@@ -103,3 +103,18 @@ export function judgeTrackedOwner(
       return "unjudged";
   }
 }
+
+/**
+ * only for a cancel someone asked for: judgeTrackedOwner leaves another host's
+ * run to that host, but a cancel must refuse it or settle it
+ */
+export function judgeOwnerForCancel(
+  row: ActiveRun,
+  here: ProcessHost,
+  now: number = Date.now(),
+): "here" | "live_elsewhere" | "gone_elsewhere" {
+  if (row.placementFrom(here) === "here") return "here";
+  return row.heartbeatExpired(STALE_TTL_MS, now)
+    ? "gone_elsewhere"
+    : "live_elsewhere";
+}

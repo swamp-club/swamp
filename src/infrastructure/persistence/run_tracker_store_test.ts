@@ -25,10 +25,13 @@ import { DatabaseSync } from "node:sqlite";
 import { ActiveRun, STALE_TTL_MS } from "../../domain/models/active_run.ts";
 import { processHostIdentity } from "../runtime/process.ts";
 import {
+  localOwnerLiveness,
+  localTrackerProcess,
   namespacedHostIdentity,
   parsePendingRunOwner,
   type PendingRunEntry,
   RunTrackerStore,
+  seenHere,
   type TrackerProcess,
 } from "./run_tracker_store.ts";
 import { isSensitiveHeader } from "../../serve/webhook.ts";
@@ -2463,4 +2466,51 @@ Deno.test("RunTrackerStore: interruptUnmoved keeps when a reaped row ended, so r
   } finally {
     store.close();
   }
+});
+
+Deno.test("seenHere: only a live process with the same wall-clock start is proven here, and stays so once it stops", () => {
+  let alive = true;
+  let zombie = false;
+  const ranHere = seenHere((pid) => ({
+    present: alive && pid === 7,
+    zombie,
+    startTime: "darwin-us:100",
+  }));
+
+  assertEquals(ranHere(8, "darwin-us:100"), false);
+  assertEquals(ranHere(7, "darwin-us:101"), false);
+  zombie = true;
+  assertEquals(ranHere(7, "darwin-us:100"), false);
+  zombie = false;
+  assertEquals(ranHere(7, "darwin-us:100"), true);
+  alive = false;
+  assertEquals(ranHere(7, "darwin-us:100"), true);
+  assertEquals(ranHere(7, "darwin-us:101"), false);
+});
+
+Deno.test("seenHere: a start in ticks after boot proves nothing, since machines share them", () => {
+  const ranHere = seenHere(() => ({
+    present: true,
+    zombie: false,
+    startTime: "linux-ticks:100",
+  }));
+  assertEquals(ranHere(1, "linux-ticks:100"), false);
+});
+
+Deno.test({
+  name:
+    "localOwnerLiveness: a run registered before this machine was renamed is still placed here while its process runs",
+  ignore: Deno.build.os !== "darwin",
+  fn: () => {
+    const before = (startTime: string) =>
+      ActiveRun.fromData({
+        ...localRow("before-rename", Deno.pid).toData(),
+        hostname: "old-name",
+        ownerStartTime: startTime,
+      });
+    const started = localTrackerProcess().startTime!;
+    const here = localOwnerLiveness();
+    assertEquals(before(started).placementFrom(here), "here");
+    assertEquals(before(`${started}1`).placementFrom(here), "other_host");
+  },
 });

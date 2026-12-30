@@ -79,11 +79,13 @@ import {
   RunTrackerStore,
 } from "../../infrastructure/persistence/run_tracker_store.ts";
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
-import type { ActiveRun } from "../../domain/models/active_run.ts";
-import { secondsUntilOwnerExpires } from "../../domain/models/tracked_owner.ts";
+import type { ActiveRun, ProcessHost } from "../../domain/models/active_run.ts";
+import {
+  judgeOwnerForCancel,
+  secondsUntilOwnerExpires,
+} from "../../domain/models/tracked_owner.ts";
 import {
   cancelOrphanedMethodRuns,
-  judgeOwner,
   type MethodRunOutputs,
   type OwnerLiveness,
   type TryBehaviorLock,
@@ -409,8 +411,8 @@ export type TrackedOwner =
   | { kind: "none" }
   | { kind: "stop"; pid: number }
   | { kind: "serveOwned" }
-  /** live in another container of this host: never signalled or saved over */
-  | { kind: "otherContainer"; retryInSeconds: number }
+  /** live in another container or on another host: never signalled or saved over */
+  | { kind: "elsewhere"; advice: string }
   | { kind: "mismatch" }
   | { kind: "untracked" };
 
@@ -422,34 +424,38 @@ export function trackedOwner(
   const pid = run.pid;
   if (!pid) return { kind: "none" };
   const row = runTracker.findById(run.id);
-  const placement = row?.placementFrom(liveness);
-  // a pid from another namespace can equal this process's
-  if (pid === Deno.pid && placement !== "other_namespace") {
-    return { kind: "none" };
-  }
+  const owner = row === null ? "here" : judgeOwnerForCancel(row, liveness);
+  // a pid from another process table can equal this process's
+  if (pid === Deno.pid && owner === "here") return { kind: "none" };
   if (
-    row === null || row.runKind !== "workflow" || placement === "other_host" ||
+    row === null || row.runKind !== "workflow" ||
     row.isOtherInstanceThan(liveness.instanceId)
   ) {
     return { kind: "untracked" };
   }
   const owns = row.pid === pid &&
     (row.status === "running" || row.status === "interrupted");
-  if (placement === "other_namespace" && owns) {
+  if (owner !== "here" && owns) {
     // nothing here can stop it, so once it reads as gone the record is settled
-    if (judgeOwner(row, liveness) === "gone") return { kind: "untracked" };
-    return row.isServeOwned ? { kind: "serveOwned" } : {
-      kind: "otherContainer",
-      retryInSeconds: secondsUntilOwnerExpires(row),
-    };
+    if (owner === "gone_elsewhere") return { kind: "untracked" };
+    return row.isServeOwned
+      ? { kind: "serveOwned" }
+      : { kind: "elsewhere", advice: elsewhereAdvice(row, liveness) };
+  }
+  if (row.placementFrom(liveness) === "other_host") {
+    return { kind: "untracked" };
   }
   if (row.isServeOwned) return { kind: "serveOwned" };
   return owns ? { kind: "stop", pid } : { kind: "mismatch" };
 }
 
-export function otherContainerAdvice(retryInSeconds: number): string {
-  return `the process running it is in another container on this host and reported recently. ` +
-    `Cancel it in that container or, if that container has stopped, cancel it here again in ${retryInSeconds}s.`;
+export function elsewhereAdvice(row: ActiveRun, here: ProcessHost): string {
+  const seconds = secondsUntilOwnerExpires(row);
+  return row.placementFrom(here) === "other_host"
+    ? `the process running it is on another host, ${row.hostname}, and reported recently. ` +
+      `Cancel it there or, if that host or container has stopped, cancel it here again in ${seconds}s.`
+    : `the process running it is in another container on this host and reported recently. ` +
+      `Cancel it in that container or, if that container has stopped, cancel it here again in ${seconds}s.`;
 }
 
 /** The pid cancel stops for `run`: only one the run tracker vouches for. */
@@ -554,8 +560,8 @@ async function closeStoppedOwnerRuns(
 
 /**
  * As {@link closeStoppedOwnerRuns}, for runs whose owner was in another
- * container of this host and stopped reporting: it cannot be signalled from
- * here, and nothing in it is left to settle its rows.
+ * container or on another host and stopped reporting: it cannot be signalled
+ * from here, and nothing in it is left to settle its rows.
  */
 async function closeExpiredOwnerRuns(
   runs: readonly WorkflowRun[],
@@ -571,8 +577,7 @@ async function closeExpiredOwnerRuns(
   >,
 ): Promise<void> {
   const expired = (row: ActiveRun) =>
-    row.placementFrom(liveness) === "other_namespace" &&
-    judgeOwner(row, liveness) === "gone";
+    judgeOwnerForCancel(row, liveness) === "gone_elsewhere";
   const cancelled = new Set<string>(runs.map((run) => run.id));
   const running = runTracker.findAllRunning().filter(expired);
   const owners = running.filter((row) =>
@@ -725,10 +730,10 @@ async function settleCancelledRun(
       return null;
     }
     const pid = current.pid;
-    // asked first: a pid from another container says nothing in the checks below
-    const elsewhere = current.status === "running" &&
-        runTracker.findById(current.id)?.placementFrom(liveness) ===
-          "other_namespace"
+    // asked first: a pid from elsewhere says nothing in the checks below
+    const row = runTracker.findById(current.id);
+    const elsewhere = current.status === "running" && row !== null &&
+        judgeOwnerForCancel(row, liveness) !== "here"
       ? trackedOwner(current, runTracker, liveness)
       : undefined;
     if (elsewhere?.kind === "serveOwned") {
@@ -737,11 +742,9 @@ async function settleCancelledRun(
         current.status,
       );
     }
-    if (elsewhere?.kind === "otherContainer") {
+    if (elsewhere?.kind === "elsewhere") {
       throw new RunNotCancelledError(
-        `Run ${run.id} was not cancelled: ${
-          otherContainerAdvice(elsewhere.retryInSeconds)
-        }`,
+        `Run ${run.id} was not cancelled: ${elsewhere.advice}`,
         current.status,
       );
     }
@@ -775,7 +778,7 @@ async function settleCancelledRun(
             serveTookOverMessage(run.id),
             current.status,
           );
-        case "otherContainer":
+        case "elsewhere":
         case "mismatch":
         case "untracked":
         case "none":

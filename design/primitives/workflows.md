@@ -5000,7 +5000,12 @@ this checkout's own run tracker vouches for it (`trackedOwner`,
 run, from this host, not serve's, `running` or `interrupted` under the record's
 pid. The tracker is local and never synced, and `workflow resume` hands the row
 to the resuming process, so a run this checkout started or resumed is stopped
-as before. A pid only the record names is never signalled:
+as before. A row that names another container or another host, under the
+record's pid, shows a run still going there while its heartbeat is under 90
+seconds old: cancel refuses it, and `--all` lists it under `notCancelled`, with
+where to cancel it and when to try again. Once the heartbeat has aged out the
+run and its step rows are settled without a signal (swamp-club#6648). A pid only
+the record names is never signalled:
 
 - outside serve mode the run is settled as a run whose owner is gone. Its owner
   elsewhere keeps running and may report past the cancel, so cancel a run from
@@ -5414,9 +5419,12 @@ server; a direct method run stops only from the client that started it. A step
 row sharing its pid and host with a serve-owned workflow row counts as
 serve-owned too, for rows an older serve wrote without an instance id. A
 serve-owned run whose serve is a dead process on this host is cancelled
-normally, as there is no process left to signal; a run from another host is
-always treated as live (`splitServeOwnedRuns`,
-`src/cli/commands/model_cancel.ts`).
+normally, as there is no process left to signal; one of a serve on another host
+counts as live until its heartbeat ages out, when it is reaped
+(`splitServeOwnedRuns`, `src/cli/commands/model_cancel.ts`). A run no serve owns
+that is still going in another container or on another host is refused, or
+listed under `notCancelled` by `--all`, and settled once its heartbeat has aged
+out (`splitRunsElsewhere`).
 
 ### Post-Cancellation Cleanup
 

@@ -19,7 +19,11 @@
 import { assert } from "@std/assert";
 import fc from "fast-check";
 import { ActiveRun, type ProcessHost, STALE_TTL_MS } from "./active_run.ts";
-import { judgeTrackedOwner, trackedOwnerGone } from "./tracked_owner.ts";
+import {
+  judgeOwnerForCancel,
+  judgeTrackedOwner,
+  trackedOwnerGone,
+} from "./tracked_owner.ts";
 
 const startTime = fc.option(fc.constantFrom("t1", "t2", "t3"), {
   nil: undefined,
@@ -157,5 +161,23 @@ Deno.test("judgeTrackedOwner: a row of another host is never judged", () => {
       }, NOW);
       assert(verdict === "unjudged");
     }),
+  );
+});
+
+Deno.test("judgeOwnerForCancel: an owner elsewhere is judged by its heartbeat alone, and one here is left to its process", () => {
+  fc.assert(
+    fc.property(
+      placedRow,
+      fc.constantFrom(["h", "h#pid:[2]"], ["other", "other#pid:[1]"]),
+      (r, [host, identity]) => {
+        assert(
+          judgeOwnerForCancel(rowIn(host, identity, r), HERE, NOW) ===
+            (r.ageMs > STALE_TTL_MS ? "gone_elsewhere" : "live_elsewhere"),
+        );
+        assert(
+          judgeOwnerForCancel(rowIn("h", "h#pid:[1]", r), HERE, NOW) === "here",
+        );
+      },
+    ),
   );
 });

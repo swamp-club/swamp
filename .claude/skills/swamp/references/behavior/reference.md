@@ -644,9 +644,11 @@ swamp tracks in-flight runs — both method executions and workflow runs — in 
 local SQLite database (`.swamp/run_tracker.db`). Every execution registers with
 the tracker, heartbeats every 30s, and completes on success/failure. Stale runs
 (heartbeat >90s old with a dead process) are automatically reaped on next
-invocation. A run in another container on the same host is judged by its
-heartbeat alone: cancel refuses it until the heartbeat is 90s old, and names how
-long to wait. To stop it while it is live, cancel it inside its container.
+invocation. A run in another container, or on another host sharing the
+repository directory, is judged by its heartbeat alone: cancel refuses it until
+the heartbeat is 90s old, and names how long to wait. To stop it while it is
+live, cancel it in that container or on that host. `swamp behavior cancel --all`
+cancels the rest and lists it under `notCancelled`.
 
 The central command is `swamp run`:
 

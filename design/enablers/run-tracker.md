@@ -172,8 +172,17 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    but not their pids, so a pid is looked up only for a row placed `here`
    (`ActiveRun.placementFrom`): the same hostname and the same pid namespace,
    or a row that names no namespace (an older swamp, or not Linux). Only the
-   namespace part of `host_identity` is compared, since a machine can be renamed
-   under a running process. `judgeTrackedOwner`
+   namespace part of `host_identity` is compared, so a run registered after the
+   machine was renamed is still placed `here`. One registered before the rename
+   carries the old hostname. On macOS, which can rename a machine as it changes
+   networks, it is still placed `here` when a live process has its pid and its
+   `owner_start_time`: a start in wall-clock microseconds names one process on
+   any machine (`seenHere`, `run_tracker_store.ts`). A process once proven stays
+   proven for the life of the command, so a cancel that stops it still settles
+   it. Linux records ticks after boot, which two machines can share, so there,
+   and once the process has gone, such a run is placed on another host: its
+   heartbeat then decides what serve's reaps, `LeftRunSweep` and the cancels do
+   with it, and `run doctor` leaves it alone. `judgeTrackedOwner`
    (`src/domain/models/tracked_owner.ts`) is the one judgment every reap,
    doctor, recover, resume, nested cascade and cancel uses: `here` by process,
    `other_namespace` by heartbeat age against the 90s TTL, and `other_host`
@@ -324,9 +333,11 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    from a fresh read, only while the record still names the row's pid and
    instance. An owner frozen for longer than the TTL, as by `docker pause`, reads
    as gone like one that stopped, and its run can then be done twice. The local cancels signal only a pid from a row placed `here`. They
-   refuse a run whose owner in another container still reports, saying when to
-   try again, and settle one that has aged out unless serve owned the workflow run,
-   which only serve cancels. `swamp workflow cancel` and
+   refuse a run whose owner in another container or on another host still
+   reports, saying when to try again, and settle one that has aged out unless
+   serve owned the workflow run, which only serve cancels
+   (`judgeOwnerForCancel`, swamp-club#6648). A cancel is the only local command
+   that settles a run of another host, since someone asked for it. `swamp workflow cancel` and
    `swamp behavior cancel` cancel the outputs of an owner they killed after its
    grace with `OWNER_STOPPED_STEP_ERROR`, as the step is recorded. A step
    output saved before its row was registered has no row and stays
