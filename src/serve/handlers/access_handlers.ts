@@ -186,6 +186,7 @@ import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
 import { runFileSink } from "../../infrastructure/logging/run_file_sink.ts";
 
 const rotateLogger = getSwampLogger(["serve", "access", "rotate"]);
+const revokeLogger = getSwampLogger(["serve", "access", "revoke"]);
 const runVaultLogger = getSwampLogger(["serve", "access", "run-vault"]);
 const listLogger = getSwampLogger(["serve", "access", "list"]);
 const revealLogger = getSwampLogger(["serve", "access", "reveal"]);
@@ -1482,6 +1483,26 @@ async function pullBeforeTokenWrite(ctx: ConnectionContext): Promise<void> {
   if (pulled !== 0) ctx.repoContext.catalogStore.invalidate();
 }
 
+/** undefined, which ends every session of the name, when it cannot be read */
+async function mintTimeOf(
+  ctx: ConnectionContext,
+  token: Pick<ServerTokenRevokeData, "name" | "definitionId">,
+): Promise<string | undefined> {
+  try {
+    return (await readServerTokenRecordOf(ctx.repoContext, token.definitionId))
+      ?.createdAt;
+  } catch (error) {
+    revokeLogger.warn(
+      "Could not read revoked token {name}; closing all sessions of the name: {error}",
+      {
+        name: token.name,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+    return undefined;
+  }
+}
+
 export async function handleAccessTokenRevoke(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -1535,20 +1556,14 @@ export async function handleAccessTokenRevoke(
         }
 
         if (result === undefined) return;
-        // the name's other sessions belong to the token login reaches; one
-        // opened before the revoked token was shadowed still has its mint time
-        let onlyCreatedAt: string | undefined;
-        if (result.resolution === "shadowed") {
-          onlyCreatedAt = (await readServerTokenRecordOf(
-            ctx.repoContext,
-            result.definitionId,
-          ))?.createdAt;
-          if (onlyCreatedAt === undefined) return;
-        }
+        // a shadowed token ends only the sessions of its own mint
+        const onlyCreatedAt = result.resolution === "shadowed"
+          ? await mintTimeOf(ctx, result)
+          : undefined;
 
-        // the revoke is persisted even if the request was cancelled, so every
-        // session opened with any mint of the name ends; runs after the reply
-        // so a caller revoking their own token still gets it
+        // the revoke is persisted even if the request was cancelled, so the
+        // sessions end; runs after the reply so a caller revoking their own
+        // token still gets it
         terminateTokenSessions(result.name, {
           onlyCreatedAt,
           code: 4003,
