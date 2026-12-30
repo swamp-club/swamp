@@ -105,7 +105,6 @@ const CHARACTERS: Readonly<Record<string, string>> = Object.fromEntries(
   Object.entries(LETTERS).map(([character, letter]) => [letter, character]),
 );
 
-/** the value with the escapes written in it decoded, as reading JSON would */
 export function unescapedOnce(value: string): string {
   return value.replace(
     ESCAPE,
@@ -254,7 +253,6 @@ function endAfterIndent(
   return undefined;
 }
 
-/** the end of an escape's letter or hexadecimal digits, after its backslashes */
 function endOfEscape(
   char: string,
   text: string,

@@ -150,9 +150,8 @@ export class SecretRedactor {
 
   /**
    * values under 3 characters are ignored to avoid false positives. Also
-   * registered: the CRLF-normalised form, as captured PowerShell output is
-   * normalised before redaction, and the unescaped form, as a method may decode
-   * a key kept on one line
+   * registered: the CRLF-normalised form (PowerShell output is normalised before
+   * redaction) and the unescaped form (a method may decode a one-line key)
    */
   addSecret(value: string): void {
     if (value.length < 3) return;

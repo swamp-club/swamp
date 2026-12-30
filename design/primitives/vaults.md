@@ -1573,7 +1573,8 @@ Implementation: `src/domain/vaults/run_vault_access.ts`,
 - The redactor ignores values under three characters. It finds a value however
   often the text around it was escaped, as JSON or by an inspector, so a key
   inside JSON inside JSON is masked. It does not recognise a value transformed in
-  another way, such as its base64 form.
+  another way, such as its base64 form. The redactor alone also masks a value
+  whose own written escapes a method decoded, such as a key kept on one line.
 - One matcher, `src/domain/secrets/secret_pattern.ts`, serves the redactor and
   `RunSensitiveValues`, which writes a run's placeholders.
 - When masking part of a field would leave JSON text in it that no longer

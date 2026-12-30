@@ -174,7 +174,7 @@ Deno.test("SecretPattern: reads the text once for each way a match may open, how
   ) {
     const { text, read } = counted(line.repeat(100));
     new SecretPattern(secret).replaceIn(text, "***");
-    // at most three openings, each found again, then the match itself
+    // a loose bound: searching again for each match reads far more
     assert(read() <= 10 * text.length, `${JSON.stringify(secret)}: ${read()}`);
   }
 });
