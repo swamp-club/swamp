@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { refuseRunOnlyArgs } from "../domain/models/definition_approval.ts";
 import type { DefinitionId } from "../domain/definitions/definition.ts";
 import { resolveModelType } from "../domain/extensions/extension_auto_resolver.ts";
 import { findDefinitionByIdOrNameRecovering } from "../domain/models/model_lookup.ts";
@@ -131,8 +132,12 @@ export function createDirectTypeResolver(
           creates
             ? autoDefRepo.saveCreated(type, def)
             : autoDefRepo.save(type, def),
-        getDefinitionPath: (type, id) =>
-          autoDefRepo.getPath(type, id as DefinitionId),
+        getDefinitionPath: (type, id, authored) =>
+          (authored ? repoContext.definitionRepo : autoDefRepo).getPath(
+            type,
+            id as DefinitionId,
+          ),
+        authorizeRunOnlyArgs: refuseRunOnlyArgs,
         isAutoDefinition: (definition, type) =>
           repoContext.definitionRepo.isAutoDefinition(definition, type),
         orphansReconnectable: repoContext.commitLog === undefined,
@@ -172,6 +177,7 @@ export function createDirectTypeResolver(
       modelType: result.modelType,
       created: result.created,
       unheldTags: result.unheldTags,
+      runOnlyArguments: result.runOnlyArguments,
       notice: result.broughtBack
         ? broughtBackText(result.definition.name, result.broughtBack)
         : result.refusedBefore

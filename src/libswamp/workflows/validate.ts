@@ -41,8 +41,8 @@ import type { YamlDefinitionRepository } from "../../infrastructure/persistence/
 import type { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import {
+  droppedGlobalArgs,
   globalArgsHiddenByMethod,
-  leftOutGlobalArgs,
   routeInputsBySchema,
 } from "../models/direct_execution.ts";
 import type { ModelDefinition } from "../../domain/models/model.ts";
@@ -324,8 +324,7 @@ async function resolveByType(
   };
 }
 
-// follows adoptDefinition's keep-or-replace rule on authored values, not its
-// persisted forms, so a value it could match counts as replacing, never kept
+// asks the run's own rule which stored arguments it keeps
 async function adoptedInstanceArgs(
   definitionRepo: YamlDefinitionRepository,
   { definition, type }: { definition: Definition; type: ModelType },
@@ -335,33 +334,29 @@ async function adoptedInstanceArgs(
 ): Promise<string[]> {
   const methodArgs = Object.keys(definition.getMethodArguments(methodName));
   const stored = definition.globalArguments as Record<string, unknown>;
+  const auto = await definitionRepo.isAutoDefinition(definition, type);
+  // which ones the run gives is not known: only models/ surely keeps its own
+  const surelyKept = auto
+    ? methodArgs
+    : [...methodArgs, ...Object.keys(stored)];
   let routed: Record<string, unknown>;
   let hiddenKeys: ReadonlySet<string> = new Set();
   if (step?.globalArgs !== undefined) {
-    if (step.globalArgs === "unknown") return methodArgs;
+    if (step.globalArgs === "unknown") return surelyKept;
     routed = step.globalArgs;
   } else {
-    if (step?.inputs === "unknown") return methodArgs;
+    if (step?.inputs === "unknown") return surelyKept;
     const result = routeInputsBySchema(
       step?.inputs ?? {},
       methodName,
       modelDef,
     );
-    if ("error" in result) return methodArgs;
+    if ("error" in result) return surelyKept;
     routed = result.globalArguments;
     hiddenKeys = globalArgsHiddenByMethod(modelDef, methodName);
   }
-  const valuesMatch = Object.entries(routed).every(([key, value]) =>
-    !containsExpression(JSON.stringify(value) ?? "") &&
-    JSON.stringify(stored[key]) === JSON.stringify(value)
-  );
-  const leftOut = leftOutGlobalArgs(stored, routed, hiddenKeys);
-  const keepsStored = valuesMatch &&
-    (leftOut.length === 0 ||
-      !await definitionRepo.isAutoDefinition(definition, type));
-  const kept = Object.keys(stored).filter((key) =>
-    keepsStored || !leftOut.includes(key)
-  );
+  const dropped = droppedGlobalArgs(stored, routed, hiddenKeys, auto);
+  const kept = Object.keys(stored).filter((key) => !dropped.includes(key));
   return [...methodArgs, ...kept];
 }
 

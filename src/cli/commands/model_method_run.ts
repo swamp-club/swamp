@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { refuseRunOnlyArgs } from "../../domain/models/definition_approval.ts";
+import { createDefinitionId } from "../../domain/definitions/definition.ts";
 import { runAsLocalCaller } from "../local_caller_access.ts";
 import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
 import { showNextStepOnce } from "../next_step_hints.ts";
@@ -639,7 +641,13 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               }
               : undefined,
             getDefinitionPath: isDirectExecution
-              ? (type, id) => {
+              ? (type, id, authored) => {
+                if (authored) {
+                  return repoContext.definitionRepo.getPath(
+                    type,
+                    createDefinitionId(id),
+                  );
+                }
                 return join(
                   repoContext.autoDefinitionsDir,
                   type.toDirectoryPath(),
@@ -647,6 +655,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                 );
               }
               : undefined,
+            authorizeRunOnlyArgs: refuseRunOnlyArgs,
             autoDefinitionsDir: isDirectExecution
               ? repoContext.autoDefinitionsDir
               : undefined,

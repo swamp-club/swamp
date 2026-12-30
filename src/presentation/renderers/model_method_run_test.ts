@@ -1139,3 +1139,29 @@ Deno.test("createModelMethodRunRenderer: definition tags that were not set are a
     }]);
   }
 });
+
+Deno.test("createModelMethodRunRenderer: arguments given for one run are said in log and JSON output, by name", async () => {
+  const event = {
+    kind: "global_args_run_only" as const,
+    definitionName: "job",
+    definitionPath: "/repo/models/x/job.yaml",
+    argumentNames: ["v"],
+    message: "v given for this run only",
+  };
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => lines.push(line);
+  try {
+    await createModelMethodRunRenderer("json", {
+      modelName: "job",
+      methodName: "write",
+    }).handlers().global_args_run_only(event);
+  } finally {
+    console.log = original;
+  }
+  const { kind, ...rest } = event;
+  assertEquals(lines.map((line) => JSON.parse(line)), [{
+    event: kind,
+    ...rest,
+  }]);
+});

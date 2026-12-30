@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { assertEquals } from "@std/assert";
+import { walk } from "@std/fs";
 import { z } from "zod";
 import { createDirectTypeResolver } from "../src/cli/direct_type_resolver.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
@@ -47,7 +48,9 @@ async function withFixture(
       inputs: Globals,
       globalArgs?: Globals,
       method?: string,
+      options?: { lastEvaluated?: boolean; workflow?: string },
     ) => Promise<void>;
+    author: (globalArguments: Globals) => Promise<string>;
   }) => Promise<void>,
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-left-out-globals-" });
@@ -87,9 +90,18 @@ async function withFixture(
       repo,
       type,
       ranWith,
-      runStep: async (inputs, globalArgs, method = "record") => {
+      author: async (globalArguments) => {
+        const definition = Definition.create({
+          name: NAME,
+          type: type.normalized,
+          globalArguments,
+        });
+        await repo.definitionRepo.save(type, definition);
+        return repo.definitionRepo.getPath(type, definition.id);
+      },
+      runStep: async (inputs, globalArgs, method = "record", options = {}) => {
         const workflow = Workflow.create({
-          name: `w-${crypto.randomUUID()}`,
+          name: options.workflow ?? `w-${crypto.randomUUID()}`,
           jobs: [Job.create({
             name: "main",
             steps: [Step.create({
@@ -104,7 +116,7 @@ async function withFixture(
             })],
           })],
         });
-        await repo.workflowRepo.save(workflow);
+        if (!options.lastEvaluated) await repo.workflowRepo.save(workflow);
         const run = await new WorkflowExecutionService(
           repo.workflowRepo,
           repo.workflowRunRepo,
@@ -113,7 +125,9 @@ async function withFixture(
           undefined,
           repo.catalogStore,
           createDirectTypeResolver(dir, repo),
-        ).execute(workflow.name, {});
+        ).execute(workflow.name, {
+          lastEvaluated: options.lastEvaluated,
+        });
         assertEquals(run.status, "succeeded");
       },
     });
@@ -178,5 +192,78 @@ Deno.test("workflow run: a direct step still gets a global argument it leaves ou
     );
     await runStep({ region: "us" });
     assertEquals(ranWith, [{ region: "us", force: true }]);
+  });
+});
+
+async function filesUnder(dir: string): Promise<string[]> {
+  try {
+    return (await Array.fromAsync(walk(dir, { includeDirs: false }))).map((e) =>
+      e.path
+    );
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return [];
+    throw error;
+  }
+}
+
+for (const form of ["inputs", "globalArgs"] as const) {
+  Deno.test(`workflow run: a direct step's ${form} override a definition in models/ for that step only`, async () => {
+    await withFixture(async ({ repo, type, ranWith, runStep, author }) => {
+      const path = await author({ region: "us", force: true });
+      const authored = await Deno.readTextFile(path);
+      const run = (globals: Globals) =>
+        form === "inputs" ? runStep(globals) : runStep({}, globals);
+      await run({ region: "eu" });
+      await run({});
+
+      assertEquals(ranWith, [
+        { region: "eu", force: true },
+        { region: "us", force: true },
+      ]);
+      assertEquals(await Deno.readTextFile(path), authored);
+      assertEquals(await filesUnder(repo.autoDefinitionsDir!), []);
+
+      const outputs = await repo.outputRepo.findAll(type);
+      assertEquals(
+        outputs.map((o) => o.provenance.runOnlyArguments).sort(),
+        [["region"], undefined],
+      );
+      assertEquals(
+        new Set(outputs.map((o) => o.provenance.definitionHash)).size,
+        2,
+      );
+      assertEquals(
+        JSON.stringify(outputs.map((o) => o.provenance)).includes("eu"),
+        false,
+      );
+    });
+  });
+}
+
+Deno.test("workflow run: direct steps running at once over a definition in models/ each see only their own value", async () => {
+  await withFixture(async ({ ranWith, runStep, author }) => {
+    await author({ region: "us", force: true });
+    const regions = ["a", "b", "c", "d"];
+    await Promise.all(regions.map((region) => runStep({ region })));
+    assertEquals(
+      ranWith.map((r) => r.region).sort(),
+      regions,
+    );
+    assertEquals(ranWith.every((r) => r.force === true), true);
+  });
+});
+
+Deno.test("workflow run: a replay repeats the values the last run was given", async () => {
+  await withFixture(async ({ ranWith, runStep, author }) => {
+    await author({ region: "us", force: true });
+    await runStep({ region: "eu" }, undefined, "record", { workflow: "w" });
+    await runStep({}, undefined, "record", {
+      workflow: "w",
+      lastEvaluated: true,
+    });
+    assertEquals(ranWith, [
+      { region: "eu", force: true },
+      { region: "eu", force: true },
+    ]);
   });
 });

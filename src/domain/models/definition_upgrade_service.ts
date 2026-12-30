@@ -37,6 +37,17 @@ export interface UpgradeResult {
  * corrupts them; an unparseable one raises UserError
  */
 export class DefinitionUpgradeService {
+  /** whether a run would upgrade the definition, without running the chain */
+  isPending(definition: Definition, modelDef: ModelDefinition): boolean {
+    const from = definition.typeVersion;
+    if (from === undefined || !CalVer.isValid(from)) return false;
+    const fromCv = CalVer.create(from);
+    return CalVer.compare(fromCv, CalVer.create(modelDef.version)) < 0 &&
+      (modelDef.upgrades ?? []).some((upgrade) =>
+        CalVer.compare(CalVer.create(upgrade.toVersion), fromCv) > 0
+      );
+  }
+
   upgrade(definition: Definition, modelDef: ModelDefinition): UpgradeResult {
     const fromVersion = definition.typeVersion;
     const toVersion = modelDef.version;

@@ -424,9 +424,10 @@ parsed as JSON when it holds JSON of that shape, so `--input 'tags={"k":"v"}'`
 works without the `:json` suffix. It reads the Zod schema directly and handles
 Zod v3 and v4 (`src/domain/models/zod_type_coercion.ts`).
 
-Routing happens when the definition is created. Global arguments are stored in
-the auto-created definition; method arguments go to the method's execute
-function.
+Global arguments are stored in the auto-created definition; over a definition in
+`models/` they apply to that run only (see
+[behaviors.md](../primitives/behaviors.md)). Method arguments go to the method's
+execute function.
 
 ### Explicit `globalArgs` in Workflow Steps
 

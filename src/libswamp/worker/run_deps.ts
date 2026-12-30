@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { refuseRunOnlyArgs } from "../../domain/models/definition_approval.ts";
+import { createDefinitionId } from "../../domain/definitions/definition.ts";
 import { join } from "@std/path";
 import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import type { ModelMethodRunDeps } from "../models/run.ts";
@@ -155,13 +157,17 @@ export async function createWorkerModelRunDeps(
         ? autoDefRepo.saveCreated(type, definition)
         : autoDefRepo.save(type, definition));
     },
-    getDefinitionPath: (type, id) => {
+    getDefinitionPath: (type, id, authored) => {
+      if (authored) {
+        return repoContext.definitionRepo.getPath(type, createDefinitionId(id));
+      }
       return join(
         repoContext.autoDefinitionsDir,
         type.toDirectoryPath(),
         `${id}.yaml`,
       );
     },
+    authorizeRunOnlyArgs: refuseRunOnlyArgs,
     autoDefinitionsDir: repoContext.autoDefinitionsDir,
     workflowRepo: repoContext.workflowRepo,
     workflowRunRepo: repoContext.workflowRunRepo,

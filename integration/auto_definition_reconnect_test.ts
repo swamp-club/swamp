@@ -305,6 +305,8 @@ Deno.test("auto-definition reconnect: a binding never pushed (a pruned worktree'
             saveDefinition: () => {
               throw new Error("an orphaned name must not be created");
             },
+            isAutoDefinition: () => Promise.resolve(true),
+            authorizeRunOnlyArgs: () => {},
             getDefinitionPath: (_type, id) => id,
             findOrphanedOwners: orphanedOwnersFinder(
               ctx.repoContext.definitionRepo,

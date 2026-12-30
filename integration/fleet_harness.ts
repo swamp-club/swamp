@@ -120,6 +120,7 @@ export interface ReceivedDispatch {
   workflowName?: string;
   jobName?: string;
   stepName?: string;
+  globalArgs?: Record<string, unknown>;
 }
 
 export interface FleetWorkerOptions {
@@ -274,6 +275,7 @@ export class FleetWorker {
       workflowName: step?.workflowName,
       jobName: step?.jobName,
       stepName: step?.stepName,
+      globalArgs: (frame.execution as ReceivedDispatch | undefined)?.globalArgs,
     });
     const behavior = this.behavior;
     this.#fleet.enterDispatch();

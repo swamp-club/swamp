@@ -21,6 +21,7 @@ import { assertEquals, assertExists, assertStringIncludes } from "@std/assert";
 import { z } from "zod";
 import { createDirectTypeResolver } from "../src/cli/direct_type_resolver.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
+import { Definition } from "../src/domain/definitions/definition.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { WorkflowExecutionService } from "../src/domain/workflows/execution_service.ts";
 import { Job } from "../src/domain/workflows/job.ts";
@@ -289,5 +290,30 @@ Deno.test("workflow resume --from: globalArgs that read an upstream step's outpu
 
     assertEquals(await f.storedRepoPath(), "/checkouts/a");
     assertEquals(f.ranWith, ["/checkouts/a", "/checkouts/a"]);
+  });
+});
+
+Deno.test("workflow resume --from: a direct step over a definition in models/ uses the resumed run's globalArgs and saves nothing", async () => {
+  await withFixture(async (f) => {
+    const type = ModelType.create(f.probeType);
+    await f.repo.definitionRepo.save(
+      type,
+      Definition.create({
+        name: PROBE,
+        type: type.normalized,
+        globalArguments: { repoPath: "/authored" },
+      }),
+    );
+    const workflow = failingAfter(probeStep(f.probeType, "${{ inputs.dir }}"));
+    await f.repo.workflowRepo.save(workflow);
+    const run = await f.service().execute(workflow.name, {
+      inputs: { dir: "/checkouts/a" },
+    });
+    assertEquals(run.status, "failed");
+    await collect(
+      f.service().resume(workflow.name, run.id, { fromStep: "second" }),
+    );
+    assertEquals(f.ranWith, ["/checkouts/a", "/checkouts/a"]);
+    assertEquals(await f.storedRepoPath(), "/authored");
   });
 });

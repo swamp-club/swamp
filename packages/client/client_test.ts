@@ -1380,3 +1380,20 @@ Deno.test("SwampClient - a Retry-After of 0 still waits the backoff base before 
     },
   );
 });
+
+Deno.test("SwampClient - a run finishes when serve sends an event kind the client has no handler for", async () => {
+  await withScriptedServer(
+    ({ id }) => [
+      event(id, { kind: "from_a_newer_serve", argumentNames: ["v"] }),
+      event(id, { kind: "completed", run: RUN }),
+      done(id),
+    ],
+    async (client) => {
+      const run = await client.modelMethodRun({
+        modelIdOrName: "job",
+        methodName: "go",
+      }, { completed: () => {} });
+      assertEquals(run as unknown, RUN);
+    },
+  );
+});

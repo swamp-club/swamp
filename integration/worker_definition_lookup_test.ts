@@ -93,6 +93,8 @@ Deno.test("integration: serve's worker definitions resolve through the auto-defi
       lookupDefinition: runDeps.lookupDefinition,
       getModelDef: runDeps.getModelDef,
       saveDefinition: runDeps.createAndSaveDefinition!,
+      isAutoDefinition: () => Promise.resolve(true),
+      authorizeRunOnlyArgs: () => {},
       getDefinitionPath: runDeps.getDefinitionPath!,
     };
     const resolve = (name: string): Promise<DirectExecutionResult> =>

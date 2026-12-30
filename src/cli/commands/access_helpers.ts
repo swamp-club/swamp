@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { refuseRunOnlyArgs } from "../../domain/models/definition_approval.ts";
+import { createDefinitionId } from "../../domain/definitions/definition.ts";
 import { ACTION_LIST, ActionSchema } from "../../domain/access/action.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import { resolveModelType } from "../../domain/extensions/extension_auto_resolver.ts";
@@ -227,7 +229,13 @@ export function buildModelMethodRunDeps(
       }
       : undefined,
     getDefinitionPath: isDirectExecution
-      ? (type, id) => {
+      ? (type, id, authored) => {
+        if (authored) {
+          return repoContext.definitionRepo.getPath(
+            type,
+            createDefinitionId(id),
+          );
+        }
         return join(
           repoContext.autoDefinitionsDir,
           type.toDirectoryPath(),
@@ -235,6 +243,7 @@ export function buildModelMethodRunDeps(
         );
       }
       : undefined,
+    authorizeRunOnlyArgs: refuseRunOnlyArgs,
     autoDefinitionsDir: isDirectExecution
       ? repoContext.autoDefinitionsDir
       : undefined,

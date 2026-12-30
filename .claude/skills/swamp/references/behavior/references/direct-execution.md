@@ -28,8 +28,11 @@ ambiguous keys, unknown keys are rejected.
 
 **Give every global argument each run.** Giving some replaces the whole stored
 set, so one you leave out (such as `force=true`) no longer applies. Giving none
-keeps the stored set. Values in a hand-written `models/` definition still apply
-when left out, as long as the ones you give match it.
+keeps the stored set.
+
+**A definition in `models/`** (from `behavior create`) keeps its own global
+arguments. One you give applies to that run only, and the stored ones fill in
+the rest. Use `swamp behavior edit` to change it for good.
 
 ## Storage
 

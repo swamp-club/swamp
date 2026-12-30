@@ -136,6 +136,8 @@ function serveWiring(repoDir: string, ctx: RepositoryContext) {
       type: ModelType,
       def: Parameters<typeof autoDefRepo.save>[1],
     ) => autoDefRepo.save(type, def),
+    isAutoDefinition: () => Promise.resolve(true),
+    authorizeRunOnlyArgs: () => {},
     getDefinitionPath: (type: ModelType, id: string) =>
       autoDefRepo.getPath(type, id as DefinitionId),
   };

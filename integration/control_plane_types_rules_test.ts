@@ -94,6 +94,15 @@ Deno.test("control-plane types: every registered built-in swamp/* type is in CON
   assertEquals(registeredSwampTypesOutsideTheLists(), []);
 });
 
+Deno.test("control-plane types: none has global arguments, so a run-only one never applies to them", () => {
+  assertEquals(
+    CONTROL_PLANE_MODEL_TYPES.filter((type) =>
+      modelRegistry.get(type)?.globalArguments !== undefined
+    ),
+    [],
+  );
+});
+
 Deno.test("control-plane types: models.ts registers swamp/serve-member like the other built-in types", () => {
   assertEquals(modelRegistry.has("swamp/serve-member"), true);
   assertEquals(modelRegistry.isBuiltIn("swamp/serve-member"), true);
