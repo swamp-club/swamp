@@ -95,6 +95,7 @@ export async function createWorkerTokenCreateDeps(
         : vaultService.unloadedVaultRefusal(requested),
     runMint: (input) =>
       modelMethodRun(ctx, runDeps, {
+        unmasked: true,
         modelIdOrName: input.name,
         methodName: "mint",
         inputs: {

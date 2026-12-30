@@ -34,16 +34,6 @@ import {
 } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { SHELL_MODEL_TYPE } from "../src/domain/models/command/shell/shell_model.ts";
-import {
-  type DispatchParams,
-  type DispatchResult,
-  WorkerMethod,
-} from "../src/domain/remote/protocol.ts";
-import { setRemoteStepDispatcher } from "../src/domain/remote/remote_dispatch.ts";
-import {
-  createStdioReader,
-  StdioTransport,
-} from "../src/domain/remote/stdio_transport.ts";
 import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
@@ -57,12 +47,11 @@ import {
   createModelMethodRunDeps,
   createWorkflowRunDeps,
 } from "../src/serve/deps.ts";
-import { runDispatchRunner } from "../src/worker/exec_dispatch.ts";
 import {
   BASELINE_VAULT,
   type BaselineOrchestrator,
   canary,
-  connectInMemoryWorker,
+  dispatched,
   startBaselineOrchestrator,
   withTempDir,
 } from "./remote_secrets_baseline_harness.ts";
@@ -344,55 +333,6 @@ async function runSteps(
   return reported;
 }
 
-/** a worker whose runner executes the method in this process */
-async function dispatched(
-  fx: Fixture,
-  fn: () => Promise<string>,
-): Promise<string> {
-  const workerEvents: string[] = [];
-  const worker = await connectInMemoryWorker(
-    fx.o,
-    `w-${crypto.randomUUID().slice(0, 8)}`,
-    LABELS,
-  );
-  worker.channel.register(WorkerMethod.dispatch, async (raw) => {
-    const params = raw as DispatchParams & { dispatchCredential?: string };
-    const stdin = new TransformStream<Uint8Array, Uint8Array>();
-    const input = new StdioTransport(stdin.writable);
-    input.send(JSON.stringify({
-      sessionCredential: params.dispatchCredential ?? "",
-      dataPlaneUrl: fx.o.dataPlaneUrl,
-      cacheDirPath: join(fx.dir, "worker-cache"),
-      dispatch: params,
-    }));
-    const written: Uint8Array[] = [];
-    await runDispatchRunner(
-      stdin.readable,
-      new WritableStream<Uint8Array>({ write: (c) => void written.push(c) }),
-    );
-    input.close();
-    await stdin.writable.close();
-    let result: DispatchResult | undefined;
-    await createStdioReader(
-      ReadableStream.from(written),
-      (text) => {
-        const frame = JSON.parse(text);
-        if (frame.type === "runner.result") result = frame.result;
-        if (text.includes("runner.event")) workerEvents.push(text);
-      },
-      () => {},
-    );
-    assert(result, "the runner sent a result");
-    return result;
-  });
-  setRemoteStepDispatcher(fx.o.dispatchService);
-  try {
-    return [await fn(), ...workerEvents].join("\n");
-  } finally {
-    setRemoteStepDispatcher(null);
-  }
-}
-
 async function storedBy(
   fx: Fixture,
   type: ModelType,
@@ -445,7 +385,12 @@ const RUNS: {
     how: "a dispatched step",
     target: "settings",
     run: (fx) =>
-      dispatched(fx, () => runSteps(fx, [["settings", "write"]], LABELS)),
+      dispatched(
+        fx.o,
+        fx.dir,
+        LABELS,
+        () => runSteps(fx, [["settings", "write"]], LABELS),
+      ),
   },
 ];
 
@@ -489,7 +434,9 @@ Deno.test({
   fn: () =>
     withFixture(async (fx) => {
       const reported = await dispatched(
-        fx,
+        fx.o,
+        fx.dir,
+        LABELS,
         () => runSteps(fx, [["settings", "write"]], LABELS),
       );
       const raised = reported.split("vault_value_stored_warning").length - 1;
@@ -513,7 +460,7 @@ for (const placed of [false, true]) {
           string,
         ][];
         await (placed
-          ? dispatched(fx, () => runSteps(fx, steps, LABELS))
+          ? dispatched(fx.o, fx.dir, LABELS, () => runSteps(fx, steps, LABELS))
           : runSteps(fx, steps));
         const shell = await storedBy(
           fx,

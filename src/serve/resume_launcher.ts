@@ -22,7 +22,9 @@ import type { CompletedRunSlot } from "./handlers/run_data_attributes.ts";
 import {
   deferCompletedForOutputs,
   mapWorkflowExecutionEvent,
+  withRunWarnings,
 } from "../libswamp/workflows/run.ts";
+import { RunWarnings } from "../libswamp/models/run_warnings.ts";
 import { createStepLockHook, createWorkflowRunDeps } from "./deps.ts";
 import { withRunCondition } from "../domain/access/access_resources.ts";
 import { withSharedSyncGate } from "./sync_gate.ts";
@@ -545,6 +547,7 @@ export async function startDetachedResume(
                     requireCurrentRecord: request.requireCurrentRecord,
                   }),
               );
+            const warnings = new RunWarnings();
             const doResume = async () => {
               for await (
                 const { event } of deferCompletedForOutputs(
@@ -559,7 +562,11 @@ export async function startDetachedResume(
                   parkedRun = true;
                   buffer.park();
                 }
-                const mapped = mapWorkflowExecutionEvent(event, runRepo);
+                warnings.note(event);
+                const mapped = withRunWarnings(
+                  mapWorkflowExecutionEvent(event, runRepo),
+                  warnings,
+                );
                 if (!isWireEvent(mapped)) continue;
                 const serialized = serializeEvent(
                   mapped as { kind: string; [key: string]: unknown },

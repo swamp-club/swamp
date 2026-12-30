@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { ReportResultView } from "../models/model_method_run_view.ts";
+import type {
+  ReportResultView,
+  RunWarningView,
+} from "../models/model_method_run_view.ts";
 import type { AssertSeverity } from "../../domain/workflows/step_task.ts";
 
 export interface StepArtifactsData {
@@ -223,6 +226,8 @@ export interface WorkflowRunView {
   duration?: number;
   path?: string;
   reports?: ReportResultView[];
+  /** raised by this process: a resumed run's omit the ones before its pause */
+  runWarnings?: RunWarningView[];
   workflowDataArtifacts?: DataArtifactRefData[];
   initiatedBy?: string;
   /** set when serve knew the initiator's username; initiatedBy keeps the id */

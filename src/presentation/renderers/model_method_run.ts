@@ -22,6 +22,7 @@ import {
   methodOutputLine,
 } from "../output/method_output_line.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
+import { VAULT_VALUE_STORED_WARNING } from "../../libswamp/models/model_method_run_view.ts";
 import type { ModelMethodRunEvent } from "../../libswamp/models/run.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
 import type { Renderer } from "../renderer.ts";
@@ -482,8 +483,8 @@ class JsonModelMethodRunRenderer implements ModelMethodRunRenderer {
           }));
         } else if (e.event.type === "vault_value_stored_warning") {
           unguardedConsole.error(JSON.stringify({
-            warning: "vault_value_stored",
-            modelName: e.modelName,
+            warning: VAULT_VALUE_STORED_WARNING,
+            modelName: e.event.modelName ?? e.modelName,
             message: e.event.message,
           }));
         } else if (e.event.type === "stamped_tag_ignored") {

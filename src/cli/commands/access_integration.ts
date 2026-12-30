@@ -373,6 +373,7 @@ async function runIntegrationMethod(
       run.onSending?.();
       await drain(
         modelMethodRun(libSwampContextForRepo(repoContext), deps, {
+          unmasked: true,
           modelIdOrName: run.methodName === "register"
             ? INTEGRATION_TYPE_ARG
             : definitionName,

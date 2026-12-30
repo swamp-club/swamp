@@ -43,7 +43,10 @@ import type {
 import type { ReplacedSpec } from "../data/data_kind.ts";
 import type { ModelType } from "./model_type.ts";
 import type { ResourceAttributeBudget } from "./resource_attribute_budget.ts";
-import type { MethodExecutionEvent } from "./method_events.ts";
+import type {
+  MethodExecutionEvent,
+  VaultValueStoredEvent,
+} from "./method_events.ts";
 import type {
   DataHandle,
   DataWriter,
@@ -1441,6 +1444,8 @@ export function createResourceWriter(
   sizePolicy: ResourceSizePolicySource = ResourceSizePolicy.DEFAULT,
   // a caller that builds a writer per write passes its own, to warn once
   readValueWarned: Set<string> = new Set(),
+  onVaultValueStored: ((event: VaultValueStoredEvent) => void) | undefined =
+    onEvent,
 ): {
   writeResource: (
     specName: string,
@@ -1878,9 +1883,9 @@ export function createResourceWriter(
           }${more > 0 ? ` and ${more} more` : ""}. If it is a secret, mark ` +
           `its field sensitive in the resource schema, or the argument that ` +
           `takes it sensitive in the arguments schema.`;
-        // a nested run has no event stream of its own
-        if (onEvent) onEvent({ type: "vault_value_stored_warning", message });
-        else writerLogger.warn(escapeLogTemplate(message));
+        if (onVaultValueStored) {
+          onVaultValueStored({ type: "vault_value_stored_warning", message });
+        } else writerLogger.warn(escapeLogTemplate(message));
       }
     }
     if (streamsSource) {

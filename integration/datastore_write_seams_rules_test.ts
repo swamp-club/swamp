@@ -179,7 +179,7 @@ function unitOfWorkScopes(files: readonly SourceFile[]): string[] {
 }
 
 const TRANSACTION_MODULE = "src/libswamp/unit_of_work.ts";
-const TRANSACTION_WRAP = /\b(?:return|yield\*)\s+withUnitOfWork\s*\(/g;
+const TRANSACTION_WRAP = /(?:\breturn|\byield\*|=)\s+withUnitOfWork\s*\(/g;
 const EXPORTED_FUNCTION = /^export (?:async )?function\*?\s+(\w+)/gm;
 
 function transactionalUseCases(files: readonly SourceFile[]): string[] {
@@ -1092,6 +1092,7 @@ Deno.test("datastore write seams: the transactional use-case scan counts exporte
     code: [
       "export async function* probeWrite(ctx) {",
       "export function probeReturn(ctx) {",
+      "export async function* probeAssigned(ctx) {",
       "async function* helper(ctx) {",
     ].join("\n"),
     lines: [
@@ -1101,6 +1102,9 @@ Deno.test("datastore write seams: the transactional use-case scan counts exporte
       "export function probeReturn(ctx) {",
       "  return withUnitOfWork(ctx, () => body());",
       "  // yield* withUnitOfWork(ctx, fn) in a comment does not count",
+      "}",
+      "export async function* probeAssigned(ctx) {",
+      "  const events = withUnitOfWork(ctx, () => body());",
       "}",
       "async function* helper(ctx) {",
       "  yield* withUnitOfWork(ctx, () => body());",
@@ -1114,12 +1118,16 @@ Deno.test("datastore write seams: the transactional use-case scan counts exporte
       "probeReturn",
       "probeReturn",
       "probeReturn",
+      "probeAssigned",
+      "probeAssigned",
+      "probeAssigned",
       "helper",
       "helper",
       "helper",
     ],
   };
   assertEquals(transactionalUseCases([probe]), [
+    "src/libswamp/probe.ts: probeAssigned",
     "src/libswamp/probe.ts: probeReturn",
     "src/libswamp/probe.ts: probeWrite",
   ]);

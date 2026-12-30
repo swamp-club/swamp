@@ -96,8 +96,10 @@ import {
 import {
   deferCompletedForOutputs,
   mapWorkflowExecutionEvent,
+  withRunWarnings,
   type WorkflowRunEvent,
 } from "../../libswamp/workflows/run.ts";
+import { RunWarnings } from "../../libswamp/models/run_warnings.ts";
 import { resolveRunReference } from "../../libswamp/workflows/run_reference.ts";
 import {
   workflowHistorySearch,
@@ -3293,6 +3295,7 @@ export async function handleWorkflowResume(
             run,
             resumer.vaultScope ?? undefined,
           );
+          const warnings = new RunWarnings();
           const resumeGenerator = async function* (): AsyncGenerator<
             WorkflowRunEvent
           > {
@@ -3315,7 +3318,11 @@ export async function handleWorkflowResume(
                 },
               )
             ) {
-              yield mapWorkflowExecutionEvent(event, runRepo);
+              warnings.note(event);
+              yield withRunWarnings(
+                mapWorkflowExecutionEvent(event, runRepo),
+                warnings,
+              );
             }
           };
 

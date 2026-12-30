@@ -429,6 +429,14 @@ Any other vault value, such as a region or a port, is stored as written, and
 the argument or the resource field `sensitive` in the type, run the method
 again, then delete the earlier versions and rotate the secret.
 
+A run's own output masks every vault value it read, so `***` in
+`dataArtifacts[].attributes`, a step's `outputs` or a report does not mean `***`
+was stored; `swamp data get` shows what was. A masked number becomes text. Each
+field that stored one is named in the result's `runWarnings`
+(`"warning": "vault_value_stored"`). Three places still show a stored value:
+`data get`, `workflow history get`, and steps that ran before a pause in a
+resumed run.
+
 ### Trust Boundary: Which Inputs Are Evaluated
 
 `swamp behavior run --input` (and `--input-file`, `--stdin`) values are treated

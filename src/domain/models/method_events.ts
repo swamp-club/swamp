@@ -68,6 +68,8 @@ export type MethodExecutionEvent =
     /** a plain field was stored holding a value the run read from a vault */
     type: "vault_value_stored_warning";
     message: string;
+    /** the nested behavior that stored it; absent when the run's own did */
+    modelName?: string;
   }
   | {
     /** a tag source set a key the writer stamps itself, so its value was dropped */
@@ -97,6 +99,11 @@ export type MethodExecutionEvent =
     callerModelType: string;
     callerMethod: string;
   };
+
+export type VaultValueStoredEvent = Extract<
+  MethodExecutionEvent,
+  { type: "vault_value_stored_warning" }
+>;
 
 const BACKPRESSURE = Symbol.for("swamp.outputBackpressure");
 const PENDING_BACKPRESSURE = Symbol.for("swamp.pendingOutputBackpressure");

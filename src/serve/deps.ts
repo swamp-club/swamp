@@ -640,7 +640,7 @@ export async function executeMethodRunWithLock(
   datastoreConfig: DatastoreConfig,
   syncService: DatastoreSyncService | undefined,
   model: { modelType: string; modelId: string },
-  input: ModelMethodRunInput,
+  input: Omit<ModelMethodRunInput, "unmasked">,
   signal: AbortSignal,
   onEvent: (event: ModelMethodRunEvent) => void,
   options: {

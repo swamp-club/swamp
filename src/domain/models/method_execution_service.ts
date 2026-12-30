@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { MethodExecutionEvent } from "./method_events.ts";
 import { carryApproval } from "./definition_approval.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
@@ -1929,13 +1930,11 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         onEvent: (event: RpcStreamEvent) => {
           if (event.kind === "method_event" && "event" in event) {
             logRemoteOutput(context.logger, event.event);
-            context.onEvent?.(
-              event.event as Parameters<
-                NonNullable<
-                  MethodContext["onEvent"]
-                >
-              >[0],
-            );
+            const raised = event.event as MethodExecutionEvent;
+            if (context.onEvent) context.onEvent(raised);
+            else if (raised.type === "vault_value_stored_warning") {
+              context._onVaultValueStored?.(raised);
+            }
           } else if (
             event.kind === "queued" && "requirement" in event
           ) {

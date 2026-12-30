@@ -80,6 +80,7 @@ export async function createWorkerTokenRevokeDeps(
     // the definition found above; a bare id would be matched as a name first
     runRevoke: (token) =>
       modelMethodRun(ctx, runDeps, {
+        unmasked: true,
         modelIdOrName: token.name,
         lockedDefinitionId: token.id,
         methodName: "revoke",

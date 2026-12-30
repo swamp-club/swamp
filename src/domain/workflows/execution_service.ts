@@ -3555,6 +3555,7 @@ export class DefaultStepExecutor implements StepExecutor {
         unifiedDataRepo,
         definitionRepository: definitionRepo,
         emitEvent: ctx.emitEvent,
+        redactor: ctx.secretRedactor,
         jobName: ctx.jobName,
         stepName: ctx.stepName,
       });
@@ -3690,6 +3691,7 @@ export class DefaultStepExecutor implements StepExecutor {
         unifiedDataRepo,
         definitionRepository: definitionRepo,
         emitEvent: ctx.emitEvent,
+        redactor: ctx.secretRedactor,
         jobName: ctx.jobName,
         stepName: ctx.stepName,
       });
@@ -4837,6 +4839,7 @@ export class WorkflowExecutionService {
             modelInfoByStep,
             stepStatuses,
             dataHandlesByStep,
+            secretRedactor,
             options?.reportFilterOptions,
             options?.signal,
           );
@@ -5844,6 +5847,7 @@ export class WorkflowExecutionService {
         modelInfoByStep,
         stepStatuses,
         dataHandlesByStep,
+        secretRedactor,
         options?.reportFilterOptions,
         options?.signal,
       );
@@ -10191,6 +10195,7 @@ export class WorkflowExecutionService {
       string,
       import("../models/model.ts").DataHandle[]
     >,
+    redactor: SecretRedactor,
     reportFilterOptions:
       | import("../reports/report_execution_service.ts").ReportFilterOptions
       | undefined,
@@ -10383,6 +10388,7 @@ export class WorkflowExecutionService {
         emitEvent: (event: WorkflowExecutionEvent) => {
           bufferedEvents.push(event);
         },
+        redactor,
       });
     try {
       // a swamp a report starts skips the workflow's lock this run holds

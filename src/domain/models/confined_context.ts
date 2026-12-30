@@ -83,6 +83,7 @@ const TREATMENTS: Readonly<Record<keyof MethodContext, Treatment>> = {
   approveWorkflowGate: "withheld",
   rejectWorkflowGate: "withheld",
   _invocationTracking: "kept",
+  _onVaultValueStored: "kept",
   _currentOutputId: "kept",
   _registerNestedRun: "kept",
   _invocationProvenance: "kept",

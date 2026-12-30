@@ -364,6 +364,8 @@ export class InProcessExecutor {
       outputNames,
       new ResourceAttributeBudget(this.resourceAttributeCapBytes),
       repoResourceSizePolicy(this.context.dataRepository),
+      undefined,
+      this.context._onVaultValueStored ?? writerEvents,
     );
 
     const {

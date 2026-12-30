@@ -171,6 +171,7 @@ function makeHarness(
     },
     reportGlobalArgs: {},
     reportMethodArgs: {},
+    redactor: undefined,
     // The builtin method-summary is a model-type default candidate on
     // every run; skip it by default so tests control the applicable set.
     reportFilterOptions: { skipReportNames: ["@swamp/method-summary"] },

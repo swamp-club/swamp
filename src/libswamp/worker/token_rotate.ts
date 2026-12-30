@@ -94,6 +94,7 @@ export async function createWorkerTokenRotateDeps(
     // the definition found above; a bare id would be matched as a name first
     runRotate: (token, durationMs) =>
       modelMethodRun(ctx, runDeps, {
+        unmasked: true,
         modelIdOrName: token.name,
         lockedDefinitionId: token.id,
         methodName: "rotate",

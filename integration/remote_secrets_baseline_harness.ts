@@ -22,6 +22,20 @@
  * travels; a failing test means that behavior changed
  */
 
+import { bridgeCapabilityVerbs } from "../src/worker/runner_bridge.ts";
+import { RUNNER_ARGUMENTS_VALIDATED } from "../src/worker/runner_protocol.ts";
+import { assert } from "@std/assert";
+import { join } from "@std/path";
+import { setRemoteStepDispatcher } from "../src/domain/remote/remote_dispatch.ts";
+import {
+  createStdioReader,
+  StdioTransport,
+} from "../src/domain/remote/stdio_transport.ts";
+import { runDispatchRunner } from "../src/worker/exec_dispatch.ts";
+import type {
+  DispatchParams,
+  DispatchResult,
+} from "../src/domain/remote/protocol.ts";
 import { configure, type LogRecord } from "@logtape/logtape";
 
 import { consumeStream, withDefaults } from "../src/libswamp/stream.ts";
@@ -55,9 +69,11 @@ import { sweepStaleRecords } from "../src/serve/boot_reconciliation.ts";
 import { RpcChannel } from "../src/domain/remote/rpc_channel.ts";
 import type { SessionCredentialService } from "../src/domain/remote/session_credential.ts";
 import {
+  DataPlaneCapability,
   type EnrollResult,
   REMOTE_PROTOCOL_VERSION,
   RemoteMethod,
+  WorkerMethod,
 } from "../src/domain/remote/protocol.ts";
 
 export const BASELINE_VAULT = "local";
@@ -365,4 +381,71 @@ export async function connectInMemoryWorker(
     labels,
   });
   return { channel, enrollResult, dropSocket: () => attached.closed() };
+}
+
+/** a worker whose runner executes the method in this process, its events sent on */
+export async function dispatched(
+  o: BaselineOrchestrator,
+  dir: string,
+  labels: Record<string, string>,
+  fn: () => Promise<string>,
+): Promise<string> {
+  const worker = await connectInMemoryWorker(
+    o,
+    `w-${crypto.randomUUID().slice(0, 8)}`,
+    labels,
+  );
+  worker.channel.register(WorkerMethod.dispatch, async (raw, ctx) => {
+    const params = raw as DispatchParams & { dispatchCredential?: string };
+    const stdin = new TransformStream<Uint8Array, Uint8Array>();
+    let output!: ReadableStreamDefaultController<Uint8Array>;
+    const stdout = new ReadableStream<Uint8Array>({
+      start: (controller) => void (output = controller),
+    });
+    const input = new StdioTransport(stdin.writable);
+    const runner = new RpcChannel(input);
+    bridgeCapabilityVerbs({
+      childChannel: runner,
+      orchestratorChannel: worker.channel,
+      dispatchId: params.dispatchId,
+      signal: ctx.signal,
+    });
+    runner.register("runner.event", (sent) => {
+      const { event } = sent as { event: Record<string, unknown> };
+      ctx.stream({ kind: "method_event", event });
+      return Promise.resolve({});
+    });
+    runner.register(RUNNER_ARGUMENTS_VALIDATED, () => Promise.resolve({}));
+    let result: DispatchResult | undefined;
+    const read = createStdioReader(
+      stdout,
+      (text) => {
+        const frame = JSON.parse(text);
+        if (frame.type === "runner.result") result = frame.result;
+        else runner.handleRaw(text);
+      },
+      () => runner.close("the runner ended"),
+    );
+    input.send(JSON.stringify({
+      sessionCredential: params.dispatchCredential ?? "",
+      dataPlaneUrl: o.dataPlaneUrl,
+      cacheDirPath: join(dir, "worker-cache"),
+      dataPlaneCapabilities: [DataPlaneCapability.runModel],
+      dispatch: params,
+    }));
+    await runDispatchRunner(
+      stdin.readable,
+      new WritableStream<Uint8Array>({ write: (c) => output.enqueue(c) }),
+    );
+    output.close();
+    await read;
+    assert(result, "the runner sent a result");
+    return result;
+  });
+  setRemoteStepDispatcher(o.dispatchService);
+  try {
+    return await fn();
+  } finally {
+    setRemoteStepDispatcher(null);
+  }
 }
