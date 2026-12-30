@@ -24,11 +24,21 @@ import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { modelMethodRun, type ModelMethodRunEvent } from "../models/run.ts";
 import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import { createServerTokenRunDeps } from "./run_deps.ts";
-import { findDefinitionOfTypeByIdOrName } from "../../domain/models/model_lookup.ts";
+import {
+  createServerTokenHolderDeps,
+  resolveServerToken,
+  serverTokenChangedUnderLock,
+  serverTokenNotFound,
+  type ServerTokenTarget,
+  serverTokenTargetRefusal,
+} from "./token_holders.ts";
 import { SERVER_TOKEN_MODEL_TYPE } from "../../domain/models/access/server_token_model.ts";
 
 export interface ServerTokenRevokeData {
   name: string;
+  definitionId: string;
+  /** shadowed when login with the name reaches another token */
+  resolution: "current" | "shadowed";
   state: string;
   revokedAt?: string;
   alreadyRevoked: boolean;
@@ -40,14 +50,14 @@ export type ServerTokenRevokeEvent =
   | { kind: "error"; error: SwampError };
 
 export interface ServerTokenRevokeInput {
+  /** a token name or a definition id */
   name: string;
+  /** the definition whose lock the caller holds; another one is refused */
+  lockedDefinitionId?: string;
 }
 
 export interface ServerTokenRevokeDeps {
-  /** by type as well as name or id, so another behavior with the name is never revoked */
-  findTokenDefinition: (
-    idOrName: string,
-  ) => Promise<{ id: string; name: string } | null>;
+  resolveToken: (idOrName: string) => Promise<ServerTokenTarget>;
   runRevoke: (
     token: { id: string; name: string },
   ) => AsyncIterable<ModelMethodRunEvent>;
@@ -61,21 +71,16 @@ export async function createServerTokenRevokeDeps(
   const runDeps = await createServerTokenRunDeps(repoDir, repoContext, {
     definitionType: SERVER_TOKEN_MODEL_TYPE,
   });
+  const holderDeps = createServerTokenHolderDeps(repoContext);
   return {
-    findTokenDefinition: async (idOrName) => {
-      const definition = await findDefinitionOfTypeByIdOrName(
-        repoContext.definitionRepo,
-        SERVER_TOKEN_MODEL_TYPE,
-        idOrName,
-      );
-      return definition ? { id: definition.id, name: definition.name } : null;
-    },
-    // by name through the typed lookup, refused if it no longer resolves to
-    // the definition found above; a bare id would be matched as a name first
+    resolveToken: (idOrName) => resolveServerToken(holderDeps, idOrName),
+    // by id, since another definition may have the name
     runRevoke: (token) =>
       modelMethodRun(ctx, runDeps, {
         unmasked: true,
-        modelIdOrName: token.name,
+        modelIdOrName: token.id,
+        byId: true,
+        expectedName: token.name,
         lockedDefinitionId: token.id,
         methodName: "revoke",
         inputs: {},
@@ -85,14 +90,6 @@ export async function createServerTokenRevokeDeps(
 }
 
 const TOKEN_DATA_NAME = "token-main";
-
-function notFoundError(name: string): SwampError {
-  return {
-    code: "model_not_found",
-    message: `Server token '${name}' not found. ` +
-      "Use 'swamp access token list' to see existing tokens.",
-  };
-}
 
 export async function* serverTokenRevoke(
   ctx: LibSwampContext,
@@ -106,21 +103,36 @@ export async function* serverTokenRevoke(
       (async function* () {
         yield { kind: "revoking" as const, name: input.name };
 
-        const token = await deps.findTokenDefinition(input.name);
-        if (token === null) {
+        const token = await deps.resolveToken(input.name);
+        if (token.kind !== "found") {
           yield {
             kind: "error" as const,
-            error: notFoundError(input.name),
+            error: serverTokenTargetRefusal(token, input.name),
           };
           return;
         }
+        if (
+          input.lockedDefinitionId !== undefined &&
+          token.id !== input.lockedDefinitionId
+        ) {
+          yield {
+            kind: "error" as const,
+            error: serverTokenChangedUnderLock(input.name),
+          };
+          return;
+        }
+        const revoked = {
+          name: token.name,
+          definitionId: token.id,
+          resolution: token.resolution,
+        };
 
         let tokenRecord: Record<string, unknown> | undefined;
         let completed = false;
         for await (const event of deps.runRevoke(token)) {
           if (event.kind === "error") {
             const error = event.error.code === "model_not_found"
-              ? notFoundError(input.name)
+              ? serverTokenNotFound(input.name)
               : event.error;
             yield { kind: "error" as const, error };
             return;
@@ -149,7 +161,7 @@ export async function* serverTokenRevoke(
           yield {
             kind: "completed" as const,
             data: {
-              name: input.name,
+              ...revoked,
               state: "revoked",
               alreadyRevoked: true,
             },
@@ -160,7 +172,7 @@ export async function* serverTokenRevoke(
         yield {
           kind: "completed" as const,
           data: {
-            name: input.name,
+            ...revoked,
             state: typeof tokenRecord.state === "string"
               ? tokenRecord.state
               : "revoked",

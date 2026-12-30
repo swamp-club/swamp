@@ -141,7 +141,10 @@ import {
 } from "./shared.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { isUnreadableContentError } from "../../domain/datastore/unreadable_content.ts";
-import { readServerTokenRecord } from "../token_auth.ts";
+import {
+  readServerTokenRecord,
+  readServerTokenRecordOf,
+} from "../token_auth.ts";
 
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import { explainedAccessResource } from "../../libswamp/access/explained_resource.ts";
@@ -161,10 +164,12 @@ import {
 import {
   createServerTokenRevokeDeps,
   serverTokenRevoke,
+  type ServerTokenRevokeData,
 } from "../../libswamp/access/token_revoke.ts";
 import {
   createServerTokenRotateDeps,
   serverTokenRotate,
+  type ServerTokenRotateData,
 } from "../../libswamp/access/token_rotate.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
 import {
@@ -181,6 +186,7 @@ import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
 import { runFileSink } from "../../infrastructure/logging/run_file_sink.ts";
 
 const rotateLogger = getSwampLogger(["serve", "access", "rotate"]);
+const revokeLogger = getSwampLogger(["serve", "access", "revoke"]);
 const runVaultLogger = getSwampLogger(["serve", "access", "run-vault"]);
 const listLogger = getSwampLogger(["serve", "access", "list"]);
 const revealLogger = getSwampLogger(["serve", "access", "reveal"]);
@@ -281,11 +287,10 @@ export async function handleAccessGrantList(
 
     if (unresolvedSubs.size > 0) {
       const libCtx = handlerLibSwampContext(ctx);
-      const deps = createServerTokenListDeps(
-        ctx.repoContext.dataQueryService,
-      );
+      // display names only, so tokens of every namespace count
+      const { query } = createServerTokenListDeps(ctx.repoContext);
       await consumeStream(
-        serverTokenList(libCtx, deps),
+        serverTokenList(libCtx, { query }),
         withDefaults({
           completed: (e) => {
             for (const token of e.data.tokens) {
@@ -1285,9 +1290,7 @@ export async function handleAccessTokenList(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = createServerTokenListDeps(
-      ctx.repoContext.dataQueryService,
-    );
+    const deps = createServerTokenListDeps(ctx.repoContext);
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
@@ -1340,7 +1343,7 @@ export async function handleAccessTokenReveal(
   try {
     const libCtx = handlerLibSwampContext(ctx);
     const deps = createServerTokenRevealDeps(
-      ctx.repoContext.dataQueryService,
+      ctx.repoContext,
       await VaultService.fromRepository(ctx.repoDir, {
         vaultsDir: ctx.vaultsDir,
       }),
@@ -1480,6 +1483,26 @@ async function pullBeforeTokenWrite(ctx: ConnectionContext): Promise<void> {
   if (pulled !== 0) ctx.repoContext.catalogStore.invalidate();
 }
 
+/** undefined, which ends every session of the name, when it cannot be read */
+async function mintTimeOf(
+  ctx: ConnectionContext,
+  token: Pick<ServerTokenRevokeData, "name" | "definitionId">,
+): Promise<string | undefined> {
+  try {
+    return (await readServerTokenRecordOf(ctx.repoContext, token.definitionId))
+      ?.createdAt;
+  } catch (error) {
+    revokeLogger.warn(
+      "Could not read revoked token {name}; closing all sessions of the name: {error}",
+      {
+        name: token.name,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+    return undefined;
+  }
+}
+
 export async function handleAccessTokenRevoke(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -1509,12 +1532,12 @@ export async function handleAccessTokenRevoke(
           ctx.repoContext,
         );
 
-        let result: Record<string, unknown> | undefined;
+        let result: ServerTokenRevokeData | undefined;
         await consumeStream(
           serverTokenRevoke(libCtx, deps, { name: payload.name }),
           withDefaults({
             completed: (e) => {
-              result = e.data as unknown as Record<string, unknown>;
+              result = e.data;
             },
             error: (e) => {
               throw new Error(e.error.message);
@@ -1528,14 +1551,21 @@ export async function handleAccessTokenRevoke(
           send(socket, {
             type: "access.token.revoke",
             id: requestId,
-            payload: { data: result ?? {} },
+            payload: { data: { ...result } },
           });
         }
 
-        // the revoke is persisted even if the request was cancelled, so every
-        // session opened with any mint of the name ends; runs after the reply
-        // so a caller revoking their own token still gets it
-        terminateTokenSessions(payload.name, {
+        if (result === undefined) return;
+        // a shadowed token ends only the sessions of its own mint
+        const onlyCreatedAt = result.resolution === "shadowed"
+          ? await mintTimeOf(ctx, result)
+          : undefined;
+
+        // the revoke is persisted even if the request was cancelled, so the
+        // sessions end; runs after the reply so a caller revoking their own
+        // token still gets it
+        terminateTokenSessions(result.name, {
+          onlyCreatedAt,
           code: 4003,
           reason: TOKEN_REVOKED_REASON,
           cause: "revoked",
@@ -1581,7 +1611,7 @@ export async function handleAccessTokenRotate(
           ctx.repoContext,
         );
 
-        let result: Record<string, unknown> | undefined;
+        let result: ServerTokenRotateData | undefined;
         await consumeStream(
           serverTokenRotate(libCtx, deps, {
             name: payload.name,
@@ -1589,7 +1619,7 @@ export async function handleAccessTokenRotate(
           }),
           withDefaults({
             completed: (e) => {
-              result = e.data as unknown as Record<string, unknown>;
+              result = e.data;
             },
             error: (e) => {
               throw new Error(e.error.message);
@@ -1603,13 +1633,13 @@ export async function handleAccessTokenRotate(
           send(socket, {
             type: "access.token.rotate",
             id: requestId,
-            payload: { data: result ?? {} },
+            payload: { data: { ...result } },
           });
         }
 
         // the rotation is persisted even if the request was cancelled
         await terminateRotatedSessions(
-          payload.name,
+          result?.name ?? payload.name,
           ctx,
           requestId,
           principal,

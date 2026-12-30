@@ -1098,6 +1098,8 @@ export const AccessTokenListReplySchema = dataOf(
       principalId: text,
       expiresAt: text,
       lastUsedAt: optText,
+      definitionId: optText,
+      resolution: optText,
     })),
   })),
 );
@@ -1110,7 +1112,13 @@ export const AccessTokenRevealReplySchema = dataOf(
 
 export const AccessTokenRevokeReplySchema = dataOf(
   accepting<ServerTokenRevokeData>()(
-    z.object({ name: text, alreadyRevoked: flag, revokedAt: optText }),
+    z.object({
+      name: text,
+      alreadyRevoked: flag,
+      revokedAt: optText,
+      definitionId: optText,
+      resolution: optText,
+    }),
   ),
 );
 

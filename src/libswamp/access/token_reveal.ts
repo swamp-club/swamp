@@ -20,7 +20,8 @@
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
-import type { DataQueryService } from "../../domain/data/data_query_service.ts";
+import { ownNamespaceTerm } from "../../domain/data/namespace.ts";
+import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import type { VaultService } from "../../domain/vaults/vault_service.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import {
@@ -34,10 +35,6 @@ const TOKEN_DATA_NAME = "token-main";
 
 // login tokens minted before oauthIdentity existed carry only this name
 const LOGIN_TOKEN_NAME = /^oauth-[0-9a-f]{8}$/;
-
-function escapeCelString(s: string): string {
-  return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-}
 
 export interface ServerTokenRevealData {
   name: string;
@@ -53,18 +50,28 @@ export type ServerTokenRevealEvent =
 
 export interface ServerTokenRevealDeps {
   query: (predicate: string) => Promise<DataRecord[]>;
+  /** the definition a login with the name reaches */
+  findCurrentId: (name: string) => Promise<string | null>;
   readSecret: (vaultName: string, secretKey: string) => Promise<string>;
 }
 
 export function createServerTokenRevealDeps(
-  dataQueryService: DataQueryService,
+  repoContext: Pick<
+    RepositoryContext,
+    "dataQueryService" | "definitionRepo" | "unifiedDataRepo"
+  >,
   vaultService: VaultService,
 ): ServerTokenRevealDeps {
+  const { dataQueryService, definitionRepo, unifiedDataRepo } = repoContext;
   return {
+    findCurrentId: async (name) =>
+      (await definitionRepo.findByName(SERVER_TOKEN_MODEL_TYPE, name))?.id ??
+        null,
     query: async (predicate) => {
-      const results = await dataQueryService.query(predicate, {
-        loadAttributes: true,
-      });
+      const results = await dataQueryService.query(
+        `${predicate} && ${ownNamespaceTerm(unifiedDataRepo.namespace)}`,
+        { loadAttributes: true },
+      );
       return results as DataRecord[];
     },
     readSecret: (vaultName, secretKey) =>
@@ -90,11 +97,13 @@ export async function* serverTokenReveal(
       yield { kind: "resolving" as const, name };
 
       let records: DataRecord[];
+      let currentId: string | null;
       try {
+        currentId = await deps.findCurrentId(name);
         records = await deps.query(
           `modelType == "${SERVER_TOKEN_MODEL_TYPE.normalized}" && ` +
             `name == "${TOKEN_DATA_NAME}" && ` +
-            `modelName == "${escapeCelString(name)}"`,
+            `modelName == ${JSON.stringify(name)}`,
         );
       } catch (error) {
         yield {
@@ -107,7 +116,8 @@ export async function* serverTokenReveal(
         return;
       }
 
-      if (records.length === 0) {
+      const record = records.find((r) => r.modelId === currentId);
+      if (record === undefined) {
         yield {
           kind: "error" as const,
           error: {
@@ -118,7 +128,7 @@ export async function* serverTokenReveal(
         return;
       }
 
-      const parsed = ServerTokenSchema.safeParse(records[0].attributes);
+      const parsed = ServerTokenSchema.safeParse(record.attributes);
       if (!parsed.success) {
         yield {
           kind: "error" as const,
@@ -188,7 +198,9 @@ export async function* serverTokenReveal(
           kind: "error" as const,
           error: {
             code: "token_inconsistent",
-            message: `${error.message} with: swamp access token rotate ${name}`,
+            message: `${error.message} with: swamp access token rotate ${
+              records.length > 1 ? record.modelId : name
+            }`,
           },
         };
         return;

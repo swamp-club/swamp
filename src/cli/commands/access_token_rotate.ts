@@ -34,7 +34,7 @@ import {
   withServerTokenLock,
 } from "../../infrastructure/persistence/server_token_lock.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
-import { findDefinitionOfTypeByIdOrName } from "../../domain/models/model_lookup.ts";
+import { pullServerTokenTarget } from "../server_token_target.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import {
   createServerTokenRotateDeps,
@@ -85,7 +85,7 @@ export const accessTokenRotateCommand = withRemoteOptions(
       "Rotate with custom duration",
       "swamp access token rotate sarah-token --duration 7d",
     )
-    .arguments("<name:string>")
+    .arguments("<token_id_or_name:string>")
     .option(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
@@ -209,24 +209,23 @@ export const accessTokenRotateCommand = withRemoteOptions(
   // may be a definition id, so lock the name it resolves to.
   const lockName = await serverTokenLockName(repoContext.definitionRepo, name);
   await withServerTokenLock(datastoreConfig, lockName, async () => {
-    const tokenDefinition = await findDefinitionOfTypeByIdOrName(
-      repoContext.definitionRepo,
-      SERVER_TOKEN_MODEL_TYPE,
+    const token = await pullServerTokenTarget(
+      {
+        resolveToken: deps.resolveToken,
+        syncService,
+        datastoreConfig,
+        catalogStore: repoContext.catalogStore,
+      },
       name,
+      lockName,
     );
-    if (!tokenDefinition) {
-      throw new UserError(
-        `Server token '${name}' not found. ` +
-          "Use 'swamp access token list' to see existing tokens.",
-      );
-    }
 
     const lockResult = await acquireModelLocks(
       datastoreConfig,
       [
         {
           modelType: SERVER_TOKEN_MODEL_TYPE.normalized,
-          modelId: tokenDefinition.id,
+          modelId: token.id,
         },
       ],
       repoDir,
@@ -256,6 +255,7 @@ export const accessTokenRotateCommand = withRemoteOptions(
         await consumeStream(
           serverTokenRotate(libCtx, deps, {
             name,
+            lockedDefinitionId: token.id,
             durationMs,
             vaultName: TOKEN_SECRETS_VAULT_NAME,
           }),

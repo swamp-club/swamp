@@ -128,7 +128,7 @@ export const accessTokenRevealCommand = withRemoteOptions(
     vaultsDir,
   });
   const deps = createServerTokenRevealDeps(
-    repoContext.dataQueryService,
+    repoContext,
     vaultService,
   );
 

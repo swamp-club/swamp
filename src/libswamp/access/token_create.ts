@@ -27,6 +27,10 @@ import { VaultService } from "../../domain/vaults/vault_service.ts";
 import type { VaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import { SERVER_TOKEN_MODEL_TYPE } from "../../domain/models/access/server_token_model.ts";
 import { createServerTokenRunDeps } from "./run_deps.ts";
+import {
+  createServerTokenHolderDeps,
+  findShadowedLiveToken,
+} from "./token_holders.ts";
 import { isServicePrincipal } from "../../domain/access/service_principal.ts";
 import { parsePrincipal } from "../../domain/access/principal.ts";
 
@@ -56,6 +60,8 @@ export interface ServerTokenCreateDeps {
   vaultRefusal?: (
     requested: string | undefined,
   ) => VaultUnavailableError | undefined;
+  /** the mint method itself refuses a live token under the definition it writes */
+  hasShadowedLiveToken: (name: string) => Promise<boolean>;
   runMint: (
     input: {
       name: string;
@@ -79,7 +85,10 @@ export async function createServerTokenCreateDeps(
   const vaultService = await VaultService.fromRepository(repoDir, {
     vaultsDir: options?.vaultsDir,
   });
+  const holderDeps = createServerTokenHolderDeps(repoContext);
   return {
+    hasShadowedLiveToken: async (name) =>
+      await findShadowedLiveToken(holderDeps, name) !== undefined,
     listVaultNames: () => Promise.resolve(vaultService.getVaultNames()),
     vaultRefusal: (requested) =>
       requested === undefined
@@ -193,6 +202,16 @@ export async function* serverTokenCreate(
         const vaultName = resolved.vaultName;
 
         yield { kind: "minting" as const, name: input.name, vaultName };
+
+        if (await deps.hasShadowedLiveToken(input.name)) {
+          yield {
+            kind: "error" as const,
+            error: validationFailed(
+              `Server token '${input.name}' already exists — revoke it or wait for expiry before re-minting`,
+            ),
+          };
+          return;
+        }
 
         let tokenRecord: Record<string, unknown> | undefined;
         for await (

@@ -768,6 +768,28 @@ ingress auth is read-only: no `lastUsedAt` write and no behavior run
 (`src/serve/token_auth.ts`). Explicit `redeem` stays a behavior action and still
 updates usage.
 
+A name can have more than one definition, which older versions could leave
+behind, and the one a name lookup returns may have no record. So the token
+commands do not take the first definition as the answer
+(`chooseServerTokenHolder`, `src/domain/access/server_token_holders.ts`, fed by
+`src/libswamp/access/token_holders.ts`). Each record is `current` when login
+with its name reaches it, `shadowed` when login reaches another definition, or
+`orphaned` when its definition is gone. A name means its one live record; two
+live records are refused with their ids; with none live it means the current
+one. A definition id always means that definition, and the run is addressed by
+id. The current record is read from the data repository, not the catalog, so a
+stale catalog cannot make a working token irrevocable.
+
+- `revoke` ends every session of the name when it revoked the current record,
+  and only the sessions of that mint when it revoked a shadowed one.
+- `rotate` refuses a shadowed token: the secret is stored under the name, so it
+  would replace the one the current token uses.
+- `mint` refuses while a shadowed record of the name is live. Running the `mint`
+  method directly skips this check.
+- `reveal` reads the current record.
+- `list` shows `resolution` and `definitionId`, for the repository's own
+  namespace only.
+
 Secrets live in the encrypted control-plane vault (`ControlPlaneVaultProvider`,
 `src/domain/vaults/control_plane_vault_provider.ts`), not the user's vault, so
 they replicate with the control-plane store and can be deleted immediately. At

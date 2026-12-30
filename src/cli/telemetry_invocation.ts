@@ -73,6 +73,7 @@ export const SENT_ARGUMENTS: ReadonlySet<string> = new Set([
   "slug",
   "step_name",
   "token-id",
+  "token_id_or_name",
   // `datastore quarantine accept|discard <txn_id>`: a quarantined change's
   // txnId.
   "txn_id",

@@ -131,15 +131,24 @@ export async function readServerTokenRecord(
   if (definition === null) {
     throw new ServerTokenNotFoundError(name);
   }
-  const content = await repoContext.unifiedDataRepo.getContent(
-    SERVER_TOKEN_MODEL_TYPE,
-    definition.id,
-    TOKEN_DATA_NAME,
-  );
-  if (content === null) {
+  const record = await readServerTokenRecordOf(repoContext, definition.id);
+  if (record === null) {
     throw new ServerTokenNotFoundError(name);
   }
-  return ServerTokenSchema.parse(
+  return record;
+}
+
+/** also reaches a token that login with its name does not */
+export async function readServerTokenRecordOf(
+  repoContext: RepositoryContext,
+  definitionId: string,
+): Promise<ServerToken | null> {
+  const content = await repoContext.unifiedDataRepo.getContent(
+    SERVER_TOKEN_MODEL_TYPE,
+    definitionId,
+    TOKEN_DATA_NAME,
+  );
+  return content === null ? null : ServerTokenSchema.parse(
     JSON.parse(new TextDecoder().decode(content)),
   );
 }

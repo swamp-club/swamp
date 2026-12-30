@@ -873,9 +873,21 @@ WebSocket auth rejected … "Invalid token format: expected <name>.<secret>"
 swamp access token mint <name> --principal user:<id>   # secret stored in control-plane vault
 swamp access token reveal <name> --yes                 # retrieve the full credential
 swamp access token list
-swamp access token revoke <name>
-swamp access token rotate <name>                       # revoke + mint replacement
+swamp access token revoke <name-or-id>
+swamp access token rotate <name-or-id>                 # revoke + mint replacement
 ```
+
+Two definitions can share a token name, mostly in repositories from older
+versions. `access token list` then adds `LOGIN` and `ID` columns (`resolution`
+and `definitionId` in `--json`):
+
+- `shadowed`: login with the name reaches another definition. Revoke it by its
+  ID; it cannot be rotated.
+- `orphaned`: the record has no definition, so it cannot log in or be revoked.
+  Token GC deletes it after it expires.
+
+By name, `revoke` takes the one active token, and refuses with the IDs when
+several are active. `mint` refuses while a shadowed token of the name is active.
 
 Revoking, rotating or expiring a token also ends WebSocket sessions already open
 with it, as does a token record being deleted or becoming unreadable. This is

@@ -35,7 +35,7 @@ import {
   withServerTokenLock,
 } from "../../infrastructure/persistence/server_token_lock.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
-import { findDefinitionOfTypeByIdOrName } from "../../domain/models/model_lookup.ts";
+import { pullServerTokenTarget } from "../server_token_target.ts";
 import { SERVER_TOKEN_MODEL_TYPE } from "../../domain/models/access/server_token_model.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import {
@@ -62,7 +62,11 @@ export const accessTokenRevokeCommand = withRemoteOptions(
     .name("revoke")
     .description("Invalidate a server token before it expires")
     .example("Revoke a token", "swamp access token revoke adam-token")
-    .arguments("<name:string>")
+    .example(
+      "Revoke one of several tokens with the same name",
+      "swamp access token revoke 3f1c2a4e-8b9d-4c6e-9a7f-1b2c3d4e5f60",
+    )
+    .arguments("<token_id_or_name:string>")
     .option(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
@@ -111,34 +115,35 @@ export const accessTokenRevokeCommand = withRemoteOptions(
   // may be a definition id, so lock the name it resolves to.
   const lockName = await serverTokenLockName(repoContext.definitionRepo, name);
   await withServerTokenLock(datastoreConfig, lockName, async () => {
-    const tokenDefinition = await findDefinitionOfTypeByIdOrName(
-      repoContext.definitionRepo,
-      SERVER_TOKEN_MODEL_TYPE,
-      name,
-    );
-    let modelLocks: ModelLockResult | undefined;
-    if (tokenDefinition) {
-      const lockResult = await acquireModelLocks(
-        datastoreConfig,
-        [
-          {
-            modelType: SERVER_TOKEN_MODEL_TYPE.normalized,
-            modelId: tokenDefinition.id,
-          },
-        ],
-        repoDir,
+    const token = await pullServerTokenTarget(
+      {
+        resolveToken: deps.resolveToken,
         syncService,
-        repoContext.catalogStore,
-      );
-      if (lockResult.synced) repoContext.catalogStore.invalidate();
-      modelLocks = lockResult;
-    }
+        datastoreConfig,
+        catalogStore: repoContext.catalogStore,
+      },
+      name,
+      lockName,
+    );
+    const modelLocks: ModelLockResult = await acquireModelLocks(
+      datastoreConfig,
+      [
+        {
+          modelType: SERVER_TOKEN_MODEL_TYPE.normalized,
+          modelId: token.id,
+        },
+      ],
+      repoDir,
+      syncService,
+      repoContext.catalogStore,
+    );
+    if (modelLocks.synced) repoContext.catalogStore.invalidate();
 
     await runCommandInRootUnit(
       repoContext,
       {
-        push: modelLocks?.push,
-        release: modelLocks?.release,
+        push: modelLocks.push,
+        release: modelLocks.release,
         onCleanupError: (releaseError) => {
           cliCtx.logger.warn(
             "Failed to release locks during cleanup: {error}",
@@ -153,7 +158,10 @@ export const accessTokenRevokeCommand = withRemoteOptions(
       async () => {
         let data: ServerTokenRevokeData | undefined;
         await consumeStream(
-          serverTokenRevoke(libCtx, deps, { name }),
+          serverTokenRevoke(libCtx, deps, {
+            name,
+            lockedDefinitionId: token.id,
+          }),
           withDefaults<ServerTokenRevokeEvent>({
             completed: (event) => {
               data = event.data;

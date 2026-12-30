@@ -208,7 +208,7 @@ const ROWS: AnyRow[] = [
     name: "access token revoke",
     rootUnit: { cli: true, serve: true },
     syncOrder: {
-      cli: ["pull", "prepare", "commit", "release"],
+      cli: ["pull", "pull", "prepare", "commit", "release"],
       serve: ["pull", "push", "release"],
     },
     seed: async (repos) => {
@@ -232,7 +232,7 @@ const ROWS: AnyRow[] = [
   row({
     name: "access token rotate",
     rootUnit: { cli: true },
-    syncOrder: { cli: ["pull", "prepare", "commit", "release"] },
+    syncOrder: { cli: ["pull", "pull", "prepare", "commit", "release"] },
     seed: async (repos) => {
       await runCli({
         args: [
@@ -367,6 +367,7 @@ const EXPECTED: Record<string, PinnedRow> = {
   "access token rotate": {
     cli: {
       "ops": [
+        "pull[0]",
         "pull[0]",
         "markDirty definitions-evaluated/swamp/server-token/tok1.yaml",
         "markDirty definitions-evaluated/swamp/server-token/tok1.yaml",
@@ -562,6 +563,7 @@ const EXPECTED: Record<string, PinnedRow> = {
   "access token revoke": {
     cli: {
       "ops": [
+        "pull[0]",
         "pull[0]",
         "markDirty definitions-evaluated/swamp/server-token/tok1.yaml",
         "markDirty definitions-evaluated/swamp/server-token/tok1.yaml",

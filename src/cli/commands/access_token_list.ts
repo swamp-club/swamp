@@ -35,6 +35,7 @@ import {
 } from "../../libswamp/access/token_list.ts";
 import { renderServerTokenList } from "../../presentation/output/access_token_output.ts";
 import {
+  commandTargetOf,
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
@@ -78,6 +79,7 @@ export const accessTokenListCommand = withRemoteOptions(
     renderServerTokenList(
       response.data as unknown as ServerTokenListData,
       cliCtx.outputMode,
+      commandTargetOf(options),
     );
     return;
   }
@@ -88,13 +90,17 @@ export const accessTokenListCommand = withRemoteOptions(
   });
 
   const libCtx = createLibSwampContext({ logger: cliCtx.logger });
-  const deps = createServerTokenListDeps(repoContext.dataQueryService);
+  const deps = createServerTokenListDeps(repoContext);
 
   await consumeStream(
     serverTokenList(libCtx, deps),
     withDefaults<ServerTokenListEvent>({
       completed: (event) => {
-        renderServerTokenList(event.data, cliCtx.outputMode);
+        renderServerTokenList(
+          event.data,
+          cliCtx.outputMode,
+          commandTargetOf(options),
+        );
       },
       error: (event) => {
         throw new UserError(event.error.message);

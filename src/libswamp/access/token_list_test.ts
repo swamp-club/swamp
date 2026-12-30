@@ -205,3 +205,51 @@ Deno.test("serverTokenList: empty list yields zero-count completed", async () =>
   assertEquals(completed.data.count, 0);
   assertEquals(completed.data.tokens, []);
 });
+
+Deno.test("serverTokenList: marks each record with its definition and whether login reaches it", async () => {
+  const record = (modelId: string, principalId: string): DataRecord => ({
+    ...makeRecord(
+      "my-ui",
+      "token-main",
+      tokenAttributes("my-ui", { principalId }),
+    ),
+    modelId,
+  });
+  const deps: ServerTokenListDeps = {
+    ...makeDeps([record("def-b", "user:me"), record("def-a", "user:retired")]),
+    resolutionOf: (id) =>
+      Promise.resolve(id === "def-a" ? "current" : "shadowed"),
+  };
+  const events = await collect<ServerTokenListEvent>(
+    serverTokenList(createLibSwampContext(), deps),
+  );
+  const completed = events[1] as Extract<
+    ServerTokenListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(
+    completed.data.tokens.map((t) => [
+      t.definitionId,
+      t.resolution,
+      t.principalId,
+    ]),
+    [
+      ["def-a", "current", "user:retired"],
+      ["def-b", "shadowed", "user:me"],
+    ],
+  );
+});
+
+Deno.test("serverTokenList: queries only the given namespace", async () => {
+  const predicates: string[] = [];
+  const query = (predicate: string) => {
+    predicates.push(predicate);
+    return Promise.resolve([]);
+  };
+  await collect(
+    serverTokenList(createLibSwampContext(), { query, namespace: "team-a" }),
+  );
+  await collect(serverTokenList(createLibSwampContext(), { query }));
+  assertStringIncludes(predicates[0], 'ns == "team-a"');
+  assertEquals(predicates[1].includes("ns =="), false);
+});

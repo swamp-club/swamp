@@ -246,7 +246,7 @@ Deno.test("server token fingerprint: a record beside another mint's secret is re
 
     const libCtx = createLibSwampContext();
     const revealDeps = createServerTokenRevealDeps(
-      repoContext.dataQueryService,
+      repoContext,
       vault,
     );
     const refused = await collect(serverTokenReveal(libCtx, revealDeps, name));

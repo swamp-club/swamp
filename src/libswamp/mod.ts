@@ -1003,6 +1003,11 @@ export {
 } from "./access/token_rotate.ts";
 export { createServerTokenRunDeps } from "./access/run_deps.ts";
 export {
+  serverTokenChangedUnderLock,
+  type ServerTokenTarget,
+  serverTokenTargetRefusal,
+} from "./access/token_holders.ts";
+export {
   explainedAccessResource,
   type ExplainedResourceDeps,
 } from "./access/explained_resource.ts";
