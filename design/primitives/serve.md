@@ -780,7 +780,8 @@ one. A definition id always means that definition, and the run is addressed by
 id. The current record is read from the data repository, not the catalog, so a
 stale catalog cannot make a working token irrevocable.
 
-- `revoke` closes the name's sessions only when it revoked the current record.
+- `revoke` ends every session of the name when it revoked the current record,
+  and only the sessions of that mint when it revoked a shadowed one.
 - `rotate` refuses a shadowed token: the secret is stored under the name, so it
   would replace the one the current token uses.
 - `mint` refuses while a shadowed record of the name is live. Running the `mint`

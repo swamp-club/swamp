@@ -65,7 +65,10 @@ import {
   setConnectionToken,
   terminateTokenSessions,
 } from "../src/serve/handlers/shared.ts";
-import { readServerTokenRecord } from "../src/serve/token_auth.ts";
+import {
+  readServerTokenRecord,
+  readServerTokenRecordOf,
+} from "../src/serve/token_auth.ts";
 
 await initializeLogging({});
 
@@ -311,7 +314,7 @@ Deno.test("shared token name: rotate refuses the hidden token and leaves it as i
   });
 });
 
-Deno.test("shared token name: two live tokens are told apart by id, and revoking the hidden one keeps the other's sessions", async () => {
+Deno.test("shared token name: two live tokens are told apart by id, and revoking the hidden one ends only its own sessions", async () => {
   await withServeRepo(async (f) => {
     const id = await shareName(f, FIRST);
     await mintMethod(f, FIRST);
@@ -321,6 +324,9 @@ Deno.test("shared token name: two live tokens are told apart by id, and revoking
     assertStringIncludes(refused.error?.message ?? "", FIRST);
     assertEquals((await list(f)).map((t) => t.state), ["active", "active"]);
 
+    const hidden = await readServerTokenRecordOf(f.repoContext, id);
+    assertExists(hidden);
+    const hiddenSession = openSession(hidden.createdAt);
     const session = openSession(
       (await readServerTokenRecord(f.repoContext, NAME)).createdAt,
     );
@@ -329,6 +335,7 @@ Deno.test("shared token name: two live tokens are told apart by id, and revoking
         (await revoke(f, id)).payload?.data.resolution,
         "shadowed",
       );
+      assertEquals(hiddenSession.closed(), 1);
       assertEquals(session.closed(), 0);
 
       assertEquals((await revoke(f, FIRST)).type, "access.token.revoke");

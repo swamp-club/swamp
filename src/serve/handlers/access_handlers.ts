@@ -141,7 +141,10 @@ import {
 } from "./shared.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { isUnreadableContentError } from "../../domain/datastore/unreadable_content.ts";
-import { readServerTokenRecord } from "../token_auth.ts";
+import {
+  readServerTokenRecord,
+  readServerTokenRecordOf,
+} from "../token_auth.ts";
 
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import { explainedAccessResource } from "../../libswamp/access/explained_resource.ts";
@@ -1531,13 +1534,23 @@ export async function handleAccessTokenRevoke(
           });
         }
 
-        // login never reaches it, so the open sessions of the name are another token's
-        if (result === undefined || result.resolution === "shadowed") return;
+        if (result === undefined) return;
+        // the name's other sessions belong to the token login reaches; one
+        // opened before the revoked token was shadowed still has its mint time
+        let onlyCreatedAt: string | undefined;
+        if (result.resolution === "shadowed") {
+          onlyCreatedAt = (await readServerTokenRecordOf(
+            ctx.repoContext,
+            result.definitionId,
+          ))?.createdAt;
+          if (onlyCreatedAt === undefined) return;
+        }
 
         // the revoke is persisted even if the request was cancelled, so every
         // session opened with any mint of the name ends; runs after the reply
         // so a caller revoking their own token still gets it
         terminateTokenSessions(result.name, {
+          onlyCreatedAt,
           code: 4003,
           reason: TOKEN_REVOKED_REASON,
           cause: "revoked",
