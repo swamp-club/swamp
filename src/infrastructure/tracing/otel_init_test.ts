@@ -50,6 +50,15 @@ Deno.test("initTracing: OTEL_TRACES_EXPORTER=none sends no spans to a configured
   assertEquals(await traceExportUrls("none"), []);
 });
 
+Deno.test("initTracing: OTEL_TRACES_EXPORTER ignores case and surrounding spaces", async () => {
+  for (const exporter of ["NONE", "None", " none "]) {
+    assertEquals(await traceExportUrls(exporter), [], exporter);
+  }
+  assertEquals(await traceExportUrls("OTLP"), [
+    "http://collector.test/v1/traces",
+  ]);
+});
+
 Deno.test("initTracing: exporterKind none still extracts an inbound traceparent", async () => {
   try {
     const parentCtx = await initTracing({
