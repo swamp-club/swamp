@@ -31,6 +31,10 @@ ConfigMap, GitOps), `--upgrade --output -` prints the upgraded file and
 `swamp serve reload`. Deleting the `version: 2` line returns the file to version
 1 unchanged.
 
+An environment variable beats `serve.yaml`. Set an on/off variable to `true` or
+`false`: serve refuses to start on a word it does not know, such as `yes`, and
+names the variable. A blank on/off or numeric variable counts as unset.
+
 ## Auth Modes
 
 | Mode    | Flag                | Use case                                       |

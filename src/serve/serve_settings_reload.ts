@@ -376,7 +376,7 @@ export function classifySettingValueChanges(
     if (sameValue(before[key], after[key])) continue;
     const entry: SettingCatalogueEntry = SETTING_CATALOGUE[key];
     if (entry.reloadClass === "startup-only") continue;
-    const by = overriddenBy(key, entry, input);
+    const by = overriddenBy(key, entry, input, before[key] ?? after[key]);
     if (by !== undefined) {
       overridden.push({ key, by });
     } else if (
@@ -489,15 +489,18 @@ function overriddenBy(
   key: keyof MergedServeOptions,
   entry: SettingCatalogueEntry,
   input: SettingsDiffContext,
+  value: unknown,
 ): string | undefined {
   if (entry.flag !== undefined && input.explicitFlags.has(entry.flag)) {
     return `--${entry.flag}`;
   }
   const envVar = SERVE_ENV_MAP[key];
-  if (envVar !== undefined && input.envLookup(envVar) !== undefined) {
-    return envVar;
-  }
-  return undefined;
+  if (envVar === undefined) return undefined;
+  const envValue = input.envLookup(envVar);
+  if (envValue === undefined) return undefined;
+  // startup reads a blank boolean or number as unset; a blank string is a value
+  const blankIsUnset = typeof value === "boolean" || typeof value === "number";
+  return blankIsUnset && envValue.trim() === "" ? undefined : envVar;
 }
 
 function sameValue(a: unknown, b: unknown): boolean {

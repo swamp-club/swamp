@@ -1715,6 +1715,38 @@ export function resolveServeTlsPaths(
   };
 }
 
+// the refusals leave the value out: a secret may sit in the wrong variable, and
+// an error's first line goes to telemetry
+function parseBooleanEnv(name: string, raw: string): boolean | undefined {
+  switch (raw.trim().toLowerCase()) {
+    case "":
+      return undefined;
+    case "true":
+    case "1":
+      return true;
+    case "false":
+    case "0":
+    case "no":
+    case "off":
+      return false;
+    default:
+      throw new UserError(
+        `Invalid ${name} environment variable: expected true or false`,
+      );
+  }
+}
+
+function parseNumberEnv(name: string, raw: string): number | undefined {
+  if (raw.trim() === "") return undefined;
+  const value = Number(raw);
+  if (isNaN(value)) {
+    throw new UserError(
+      `Invalid ${name} environment variable: expected a number`,
+    );
+  }
+  return value;
+}
+
 export function mergeServeOptions(
   config: ServeConfigFile | null,
   cliOptions: Record<string, unknown>,
@@ -1775,9 +1807,9 @@ export function mergeServeOptions(
     const envVarName = SERVE_ENV_MAP[kebabToCamel(flagName)];
     if (envVarName) {
       const envValue = envLookup(envVarName);
-      if (envValue !== undefined && envValue.trim() !== "") {
-        const n = Number(envValue);
-        if (!isNaN(n)) return n;
+      if (envValue !== undefined) {
+        const parsed = parseNumberEnv(envVarName, envValue);
+        if (parsed !== undefined) return parsed;
       }
     }
 
@@ -1802,7 +1834,8 @@ export function mergeServeOptions(
     if (envVarName) {
       const envValue = envLookup(envVarName);
       if (envValue !== undefined) {
-        return envValue === "true" || envValue === "1";
+        const parsed = parseBooleanEnv(envVarName, envValue);
+        if (parsed !== undefined) return parsed;
       }
     }
 
