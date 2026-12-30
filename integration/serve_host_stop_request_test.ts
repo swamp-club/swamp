@@ -119,7 +119,6 @@ async function addWorkspace(
 
 /** a host with a root and the workspaces alpha and beta */
 async function withStopHost(
-  serveViaHost: boolean,
   fn: (h: StopHost) => Promise<void>,
   before: (stateDir: string) => Promise<void> = () => Promise.resolve(),
 ): Promise<void> {
@@ -150,7 +149,6 @@ async function withStopHost(
       workspaceStore: hostWorkspaceStore({ dataDir, configDir }),
       configuredParent: hostConfiguredParent(configDir),
       rescanMs: 50,
-      serveViaHost,
     });
     let stopped = false;
     try {
@@ -183,7 +181,7 @@ async function assertStoppedWith(
 }
 
 Deno.test("host stop request: drains every child and leaves the record stopped with reason stop", async () => {
-  await withStopHost(true, async ({ stateDir, port, host }) => {
+  await withStopHost(async ({ stateDir, port, host }) => {
     await waitFor(
       () => ["root", "alpha", "beta"].every((n) => port.children.has(n)),
       "the root and both workspaces to start",
@@ -205,7 +203,7 @@ Deno.test("host stop request: drains every child and leaves the record stopped w
 });
 
 Deno.test("host stop request: a restart reason is recorded as restart", async () => {
-  await withStopHost(true, async ({ stateDir, host }) => {
+  await withStopHost(async ({ stateDir, host }) => {
     const serving = serveUntilStopped(host, NO_SIGNALS);
     await writeHostStopRequest(stateDir, "restart");
     await serving;
@@ -214,7 +212,7 @@ Deno.test("host stop request: a restart reason is recorded as restart", async ()
 });
 
 Deno.test("host stop request: an oversize request is a stop, and is removed", async () => {
-  await withStopHost(true, async ({ stateDir, host }) => {
+  await withStopHost(async ({ stateDir, host }) => {
     const serving = serveUntilStopped(host, NO_SIGNALS);
     await Deno.writeTextFile(
       hostStopRequestPath(stateDir),
@@ -228,7 +226,6 @@ Deno.test("host stop request: an oversize request is a stop, and is removed", as
 
 Deno.test("host stop request: one left from an earlier host is swept at start and stops nothing", async () => {
   await withStopHost(
-    true,
     async ({ stateDir, host }) => {
       assertEquals(await exists(hostStopRequestPath(stateDir)), false);
       const read = await readHostRecord(stateDir);
@@ -244,7 +241,7 @@ Deno.test("host stop request: one left from an earlier host is swept at start an
 });
 
 Deno.test("host stop request: a rescan that takes a stop starts no newly wanted workspace", async () => {
-  await withStopHost(true, async ({ dir, stateDir, registry, port, host }) => {
+  await withStopHost(async ({ dir, stateDir, registry, port, host }) => {
     await waitFor(
       () => port.children.has("alpha") && port.children.has("beta"),
       "both workspaces to start",
@@ -256,19 +253,4 @@ Deno.test("host stop request: a rescan that takes a stop starts no newly wanted 
     await host.shutdown("stop");
     assertEquals(port.children.has("gamma"), false);
   });
-});
-
-Deno.test("host stop request: a host without the gate ignores the file", async () => {
-  await withStopHost(
-    false,
-    async ({ dir, stateDir, registry, port, host }) => {
-      await writeHostStopRequest(stateDir, "stop");
-      // a workspace added after the request starts, so a rescan ran past it
-      await addWorkspace(dir, stateDir, registry, "gamma");
-      await waitFor(() => port.children.has("gamma"), "gamma to start");
-      assertEquals(await exists(hostStopRequestPath(stateDir)), true);
-      assertEquals((await readHostRecord(stateDir)).kind, "absent");
-      await host.shutdown();
-    },
-  );
 });

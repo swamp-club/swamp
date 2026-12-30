@@ -22,7 +22,6 @@ import { Command } from "@cliffy/command";
 import type { Logger } from "@logtape/logtape";
 import { join, resolve } from "@std/path";
 import { createContext, type GlobalOptions } from "../context.ts";
-import { isServeViaHostEnabled } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   getSwampConfigDir,
   getSwampDataDir,
@@ -55,7 +54,10 @@ import {
   startServeHost,
 } from "../../serve/host/serve_host.ts";
 import type { HostStopReason } from "../../domain/serve/host_record.ts";
-import { startedByFromEnv } from "../../serve/host/host_record_writer.ts";
+import {
+  defaultHostStartedByDeps,
+  resolveHostStartedBy,
+} from "../../serve/host/host_started_by.ts";
 import { childRootWorkspaceCreator } from "../../serve/root_workspace_process.ts";
 import {
   hostConfiguredParent,
@@ -104,9 +106,7 @@ export const serveHostCommand = new Command()
       file: layout.configFile,
       state: layout.stateDir,
     });
-    const config = HostConfig.parse(text, layout, {
-      hostRootOnly: isServeViaHostEnabled((name) => Deno.env.get(name)),
-    });
+    const config = HostConfig.parse(text, layout);
     await runServeHost(config, { renderer, logger: ctx.logger });
   });
 
@@ -134,7 +134,9 @@ export async function runServeHost(
   const configDir = resolve(getSwampConfigDir());
   const pinnedDirs = { swampHome, configDir, cwd: Deno.cwd() };
   const childEnv = hostChildEnv(hostEnv, pinnedDirs);
-  const startedBy = startedByFromEnv((name) => hostEnv[name]);
+  const startedBy = await resolveHostStartedBy(
+    defaultHostStartedByDeps((name) => hostEnv[name]),
+  );
   const workspaceStore = hostWorkspaceStore({
     dataDir: swampHome,
     configDir,
@@ -151,7 +153,6 @@ export async function runServeHost(
         stateDir: config.stateDir,
         store: workspaceStore,
         configSource: config.source,
-        hostRootOnly: config.hostRootOnly,
         location: rootWorkspaceLocation({
           dataDir: swampHome,
           configuredParent,
@@ -159,7 +160,6 @@ export async function runServeHost(
         creator: childRootWorkspaceCreator({ env: childEnv, cwd: swampHome }),
       }),
     onWorkspaceChange: (change) => renderer.workspacesChanged(change),
-    serveViaHost: config.hostRootOnly,
     pinnedDirs,
     startedBy,
     // through the launcher's allowlist, so a shell that set the started-by marker by hand keeps no credentials

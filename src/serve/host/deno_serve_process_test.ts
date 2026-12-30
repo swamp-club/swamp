@@ -210,7 +210,7 @@ Deno.test("serveChildArgs: only a spec with the host's workspaces folder is give
   assertEquals(plain.includes("--host-address"), false);
 });
 
-Deno.test("serveChildArgs: a gated host's root is given the host console after its two flags, and no other serve is", () => {
+Deno.test("serveChildArgs: a console root is given the host console after its two flags, and no other serve is", () => {
   const spec = {
     id: ROOT_SERVE,
     repoDir: "/host/root",

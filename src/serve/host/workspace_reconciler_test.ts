@@ -59,6 +59,9 @@ import type { AttachedEnvRead } from "./attached_env_file.ts";
 import type { Ownership } from "./workspace_owners.ts";
 
 const CREATOR = "user:sub-alice";
+const ADDRESS = "http://127.0.0.1:8080";
+const RESUME_MINE =
+  `swamp serve workspace resume mine --server ${ADDRESS} to run it`;
 
 class Child implements ServeChild {
   readonly listening: Promise<ListenedServe>;
@@ -214,6 +217,7 @@ async function harness(
     onUnregister: (_name: string): Promise<void> => Promise.resolve(),
   };
   const reconciler = createWorkspaceReconciler({
+    address: ADDRESS,
     workspacesDir: dir,
     supervisor,
     specOf: (name, folder, env, base) => ({
@@ -1751,6 +1755,7 @@ Deno.test("createWorkspaceReconciler: an attached workspace whose owner's enviro
   const missing = await reasonOf(h, "mine");
   assert(missing.includes(join(h.dir, "mine.env.json")), missing);
   assert(missing.includes("missing"), missing);
+  assert(missing.includes(RESUME_MINE), missing);
   assertEquals(h.causes.get("mine"), "owner_env_missing");
 
   const path = join(h.dir, "mine.env.json");
@@ -1762,6 +1767,7 @@ Deno.test("createWorkspaceReconciler: an attached workspace whose owner's enviro
   await h.rescan();
   const refused = await reasonOf(h, "mine");
   assert(refused.includes("262144 bytes"), refused);
+  assert(refused.includes(RESUME_MINE), refused);
   assertEquals(h.causes.get("mine"), "owner_env_refused");
 
   h.attachedEnvReads.set("mine", OWNER_ENV);
@@ -1769,7 +1775,7 @@ Deno.test("createWorkspaceReconciler: an attached workspace whose owner's enviro
   await waitFor(() => h.observed("mine") === "ready", "started once written");
 });
 
-Deno.test("createWorkspaceReconciler: with the gate off an attached record is held, its owner and environment file never consulted", async () => {
+Deno.test("createWorkspaceReconciler: on a host that sets root: an attached record is held, its owner and environment file never consulted", async () => {
   await using h = await harness();
   const folder = await operatorRepo(h, "mine");
   await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
@@ -1779,8 +1785,9 @@ Deno.test("createWorkspaceReconciler: with the gate off an attached record is he
   assertEquals(h.port.of("mine").length, 0);
   const reason = await reasonOf(h, "mine");
   assert(reason.includes("start: attached"), reason);
+  assert(reason.includes("sets root: in host.yaml"), reason);
   assertEquals(h.causes.get("mine"), null);
-  assert(reason.includes("swamp workspace resume mine"), reason);
+  assert(reason.includes(RESUME_MINE), reason);
 
   await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
   await h.rescan();

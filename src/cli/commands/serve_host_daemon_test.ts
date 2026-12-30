@@ -213,7 +213,7 @@ Deno.test("enableHostDaemon: creates a missing host.yaml and says so, and leaves
   });
 });
 
-Deno.test("enableHostDaemon: a user service gets the swamp dirs and the shell's PATH, and nothing else", async () => {
+Deno.test("enableHostDaemon: a user service gets the swamp dirs, the shell's PATH and the daemon marker, and nothing else", async () => {
   await withFixture(async (f) => {
     const bin = resolve("bin");
     const enabled = await f.enable({ shellPath: bin });
@@ -224,6 +224,7 @@ Deno.test("enableHostDaemon: a user service gets the swamp dirs and the shell's 
         SWAMP_HOME: resolve(f.home),
         SWAMP_CONFIG_DIR: resolve(f.configDir),
         PATH: bin,
+        [HOST_STARTED_BY_VARIABLE]: "daemon",
       },
       stopTimeoutSeconds: 180,
     });
@@ -242,6 +243,7 @@ Deno.test("enableHostDaemon: a system-wide service keeps the system's PATH and n
     assertEquals(Object.keys(f.scheduler.enabled!.env).sort(), [
       "SWAMP_CONFIG_DIR",
       "SWAMP_HOME",
+      HOST_STARTED_BY_VARIABLE,
     ]);
     assertEquals(enabled.path, null);
     assertEquals(enabled.user, "root");
@@ -514,21 +516,6 @@ Deno.test("enableHostDaemon: the API key file reaches the service by absolute pa
   });
 });
 
-Deno.test("enableHostDaemon: with the gate on, the service marks its host as started by the daemon; with it off, it does not", async () => {
-  await withFixture(async (f) => {
-    await f.enable({ hostRootOnly: true });
-    assertEquals(
-      f.scheduler.enabled!.env[HOST_STARTED_BY_VARIABLE],
-      "daemon",
-    );
-    await f.enable();
-    assertEquals(
-      f.scheduler.enabled!.env[HOST_STARTED_BY_VARIABLE],
-      undefined,
-    );
-  });
-});
-
 Deno.test("enableHostDaemon: refuses a host.yaml a start refuses, leaving the installed service alone", async () => {
   const cases: [string, string][] = [
     ["not: [valid", "not valid YAML"],
@@ -698,40 +685,17 @@ Deno.test("enableHostDaemon: on macOS says how long launchd lets a drain run", a
   });
 });
 
-Deno.test("enableHostDaemon: with the gate on, refuses a host.yaml that sets root: with the import command and the new address", async () => {
-  await withFixture(async (f) => {
-    const root = await f.repo("infra");
-    await f.writeHostYaml(
-      `address: http://127.0.0.1:8080\nroot: ${yamlPath(root)}\n`,
-    );
-    const message = await refused(f, f.enable({ hostRootOnly: true }));
-    assertStringIncludes(
-      message,
-      `swamp workspace import "${root}" --name infra`,
-    );
-    assertStringIncludes(message, "swamp serve workspace resume infra");
-    assertStringIncludes(message, "http://127.0.0.1:8080/w/infra");
-    assertEquals(f.scheduler.events, []);
-  });
-});
-
-Deno.test("enableHostDaemon: with the gate on, the service carries the gate so the installed host refuses root: too", async () => {
-  await withFixture(async (f) => {
-    await f.enable({ hostRootOnly: true });
-    assertEquals(f.scheduler.enabled?.env[SERVE_VIA_HOST_GATE_VARIABLE], "1");
-  });
-});
-
-Deno.test("enableHostDaemon: with the gate off, root: is served and the service carries no gate", async () => {
+Deno.test("enableHostDaemon: the service marks its host as started by the daemon and carries no gate, with root: set or not", async () => {
   await withFixture(async (f) => {
     const root = await f.repo("infra", "token");
-    await f.writeHostYaml(
-      `address: http://127.0.0.1:8080\nroot: ${yamlPath(root)}\n`,
-    );
-    assertEquals((await f.enable()).warnings, []);
-    assertEquals(
-      f.scheduler.enabled?.env[SERVE_VIA_HOST_GATE_VARIABLE],
-      undefined,
-    );
+    for (const line of ["", `root: ${yamlPath(root)}\n`]) {
+      await f.writeHostYaml(`address: http://127.0.0.1:8080\n${line}`);
+      const { warnings } = await f.enable();
+      const env = f.scheduler.enabled!.env;
+      assertEquals(env[HOST_STARTED_BY_VARIABLE], "daemon");
+      assertEquals(env[SERVE_VIA_HOST_GATE_VARIABLE], undefined);
+      // the root's own auth is read, so only host-root in mode none is warned about
+      assertEquals(warnings.length, line === "" ? 1 : 0);
+    }
   });
 });

@@ -22,7 +22,6 @@ import {
   HOST_STARTED_BY_VARIABLE,
   type HostStartedBy,
 } from "../../domain/serve/host_record.ts";
-import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   API_KEY_ENV,
   API_KEY_FILE_ENV,
@@ -152,7 +151,6 @@ export function detachedHostEnv(
   if (keySource.kind === "key-file") env[API_KEY_FILE_ENV] = keySource.path;
   env.SWAMP_HOME = options.swampHome;
   env.SWAMP_CONFIG_DIR = options.configDir;
-  env[SERVE_VIA_HOST_GATE_VARIABLE] = "1";
   const startedBy: HostStartedBy = "detached";
   env[HOST_STARTED_BY_VARIABLE] = startedBy;
   return env;

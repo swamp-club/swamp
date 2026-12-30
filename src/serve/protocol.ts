@@ -2538,7 +2538,7 @@ export interface HostedWorkspaceSummaryData {
   reason: string | null;
   /** host: one a request created; operator: a repo the host's user registered. An older root sends none */
   owner?: "host" | "operator";
-  /** this and the next three: sent by a gated host's root only */
+  /** this and the next three: sent by a console root only */
   start?: "attached" | null;
   heldBy?:
     | "background"
@@ -2550,13 +2550,13 @@ export interface HostedWorkspaceSummaryData {
   changedAt?: string | null;
   /** when the host last wrote its status file */
   observedAt?: string | null;
-  /** sent by a gated host's root only: when the host next starts it, set only in backoff */
+  /** sent by a console root only: when the host next starts it, set only in backoff */
   retryAt?: string | null;
-  /** sent by a gated host's root only: what its serve last reported, running or not */
+  /** sent by a console root only: what its serve last reported, running or not */
   authMode?: "none" | "token" | "oauth" | null;
-  /** sent by a gated host's root only: when the code of the OAuth approval its serve waits on expires; null when it waits on none */
+  /** sent by a console root only: when the code of the OAuth approval its serve waits on expires; null when it waits on none */
   approvalExpiresAt?: string | null;
-  /** sent by a gated host's root on list only: what this caller may do */
+  /** sent by a console root on list only: what this caller may do */
   allowed?: {
     suspend: boolean;
     resume: boolean;
@@ -2593,20 +2593,20 @@ export interface HostConsoleViews {
 
 export interface WorkspaceGetResponse {
   data: HostedWorkspaceSummaryData & {
-    /** sent by a gated host's root only; null unless a request created it */
+    /** sent by a console root only; null unless a request created it */
     creator?: string | null;
     /** sent with creator: the username the root knows for an oauth creator */
     creatorName?: string | null;
-    /** set only while it is ready; this and the next three are sent by a gated host's root only */
+    /** set only while it is ready; this and the next three are sent by a console root only */
     upSince?: string | null;
     /** code is null for a signal, or a serve that could not be started */
     lastExit?: { code: number | null; at: string } | null;
     /** why the host will not run it, as one of a fixed list of causes */
     refusal?: HostedWorkspaceRefusal | null;
     registeredAt?: string | null;
-    /** sent by a gated host's root to its admins only */
+    /** sent by a console root to its admins only */
     folder?: string | null;
-    /** sent by a gated host's root only: how its repo is set up, as its serve last reported */
+    /** sent by a console root only: how its repo is set up, as its serve last reported */
     repo?: {
       deploymentMode: string;
       datastoreKind: string;
@@ -2617,7 +2617,7 @@ export interface WorkspaceGetResponse {
       extensionsTotal: number;
       reportedAt: string;
     } | null;
-    /** sent by a gated host's root only, to a caller who may give the approval; never logged */
+    /** sent by a console root only, to a caller who may give the approval; never logged */
     approval?: {
       code: string;
       url: string;

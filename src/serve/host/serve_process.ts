@@ -62,7 +62,7 @@ export interface HostWorkspacesHandle {
   /** the state folder */
   readonly dir: string;
   readonly address: string;
-  /** a gated host's root: passed as --host-console */
+  /** the root of a host without root: in host.yaml: passed as --host-console */
   readonly console?: true;
 }
 

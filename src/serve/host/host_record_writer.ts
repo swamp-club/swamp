@@ -17,9 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
-  ATTACHED_START_CAPABILITY,
   HOST_STARTED_BY_VARIABLE,
   HostRecord,
   type HostStartedBy,
@@ -28,7 +26,6 @@ import {
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import {
   currentProcessStart,
-  hostRecordPath,
   writeHostRecord,
 } from "../../infrastructure/persistence/host_record_file.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
@@ -47,7 +44,7 @@ export type HostRecordWrite = (
   record: HostRecord,
 ) => Promise<void>;
 
-/** keeps host.record.json current; only the first write can fail a start */
+/** keeps host.record.json current; a failed write is logged and never fails a start, since the record is only a hint */
 export interface HostRecordWriter {
   /** true once listening was written; a start that failed before it writes no stop */
   readonly listened: boolean;
@@ -60,28 +57,12 @@ export async function beginHostRecord(options: {
   readonly stateDir: string;
   readonly address: string;
   readonly startedBy: HostStartedBy;
+  readonly capabilities: readonly string[];
   readonly write?: HostRecordWrite;
 }): Promise<HostRecordWriter> {
   const write = options.write ?? writeHostRecord;
   const processStart = currentProcessStart();
-  let current = HostRecord.starting({
-    pid: Deno.pid,
-    ...(processStart !== undefined ? { processStart } : {}),
-    version: VERSION,
-    capabilities: [ATTACHED_START_CAPABILITY],
-    address: options.address,
-    startedBy: options.startedBy,
-  });
-  try {
-    await write(options.stateDir, current);
-  } catch (error) {
-    const path = hostRecordPath(options.stateDir);
-    const reason = error instanceof Error ? error.message : String(error);
-    throw markErrorPaths(
-      new UserError(`The host cannot write its record ${path}: ${reason}`),
-      [path],
-    );
-  }
+  let current: HostRecord;
   let listened = false;
   const rewrite = async (next: HostRecord) => {
     current = next;
@@ -94,6 +75,14 @@ export async function beginHostRecord(options: {
       });
     }
   };
+  await rewrite(HostRecord.starting({
+    pid: Deno.pid,
+    ...(processStart !== undefined ? { processStart } : {}),
+    version: VERSION,
+    capabilities: options.capabilities,
+    address: options.address,
+    startedBy: options.startedBy,
+  }));
   return {
     get listened() {
       return listened;

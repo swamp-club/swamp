@@ -30,7 +30,12 @@ import {
   type WorkspaceRegistryRepository,
 } from "../../domain/workspace/workspace_registry.ts";
 import { HostConfig } from "./host_config.ts";
-import { refuseRootKey, ROOT_KEY_REMOVED } from "./root_key_refusal.ts";
+import { hostLayout } from "./host_layout.ts";
+import {
+  refuseRootKey,
+  refuseRootKeyIn,
+  ROOT_KEY_SET,
+} from "./root_key_refusal.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const tempDir = await Deno.makeTempDir();
@@ -83,7 +88,6 @@ function assertInOrder(message: string, parts: readonly string[]): void {
 function config(
   dir: string,
   root: string | undefined,
-  hostRootOnly = true,
   trustProxy = false,
 ): HostConfig {
   return HostConfig.fromValue(
@@ -92,7 +96,7 @@ function config(
       ...(root === undefined ? {} : { root }),
       ...(trustProxy ? { "trust-proxy": true } : {}),
     },
-    { source: "host.yaml", stateDir: join(dir, "state"), hostRootOnly },
+    { source: "host.yaml", stateDir: join(dir, "state") },
   );
 }
 
@@ -104,19 +108,9 @@ async function refusal(
     () => refuseRootKey(cfg, { registry }),
     UserError,
   );
-  assertEquals(error.code, ROOT_KEY_REMOVED);
+  assertEquals(error.code, ROOT_KEY_SET);
   return error.message;
 }
-
-Deno.test("refuseRootKey: does nothing with the gate off", async () => {
-  await withTempDir(async (dir) => {
-    const root = join(dir, "repo");
-    await Deno.mkdir(root);
-    await refuseRootKey(config(dir, root, false), {
-      registry: new MemoryRegistry(),
-    });
-  });
-});
 
 Deno.test("refuseRootKey: does nothing when host.yaml sets no root", async () => {
   await withTempDir(async (dir) => {
@@ -134,7 +128,7 @@ Deno.test("refuseRootKey: an unregistered repo gets the import command and its a
     assertStringIncludes(message, `host.yaml sets root: ${root}`);
     assertStringIncludes(
       message,
-      `host-root is now the host's only root and answers at ${ADDRESS}`,
+      "root: is supported, but a host that sets it can't take attached repos",
     );
     assertStringIncludes(
       message,
@@ -147,13 +141,14 @@ Deno.test("refuseRootKey: an unregistered repo gets the import command and its a
     assertInOrder(message, [
       "1. Register it: swamp workspace import",
       "2. Remove root: from host.yaml",
-      "3. Start the host",
+      "3. Start the host, or restart it if it is running",
       `4. Set auth.mode in that file to what ${
         join(root, ".swamp", "serve.yaml")
       } sets, then restart the host`,
       "5. Resume the workspace: swamp serve workspace resume repo",
       `6. Point its clients at ${ADDRESS}/w/repo`,
       `A client still set to ${ADDRESS} reaches host-root, not this repo`,
+      "7. Run swamp serve again.",
     ]);
     assert(!message.includes("does not exist"));
     assert(!message.includes("answers 503"));
@@ -186,7 +181,7 @@ Deno.test("refuseRootKey: a registered repo is named and resumed, not imported",
     assertInOrder(message, [
       "1. It is already registered as the workspace infra.",
       "2. Remove root: from host.yaml",
-      "3. Start the host",
+      "3. Start the host, or restart it if it is running",
       "4. Set auth.mode",
       "5. Resume the workspace",
     ]);
@@ -265,7 +260,7 @@ Deno.test("refuseRootKey: behind a proxy, says the host refuses host-root until 
     const root = join(dir, "repo");
     await Deno.mkdir(root);
     const message = await refusal(
-      config(dir, root, true, true),
+      config(dir, root, true),
       new MemoryRegistry(),
     );
     assertInOrder(message, [
@@ -273,5 +268,36 @@ Deno.test("refuseRootKey: behind a proxy, says the host refuses host-root until 
       "Until then this host refuses to run host-root, and every request through it answers 503.",
       "5. Resume the workspace",
     ]);
+  });
+});
+
+Deno.test("refuseRootKeyIn: reads host.yaml, creates none, and leaves a missing or invalid one to the host", async () => {
+  await withTempDir(async (dir) => {
+    const layout = hostLayout({
+      configDir: join(dir, "config"),
+      dataDir: join(dir, "data"),
+    });
+    await Deno.mkdir(layout.baseDir);
+    const store = { registry: new MemoryRegistry() };
+    await refuseRootKeyIn(layout, store);
+    assertEquals(await Array.fromAsync(Deno.readDir(layout.baseDir)), []);
+
+    for (
+      const text of ["not: [valid", "root: repo\n", `address: ${ADDRESS}\n`]
+    ) {
+      await Deno.writeTextFile(layout.configFile, text);
+      await refuseRootKeyIn(layout, store);
+    }
+
+    await Deno.writeTextFile(
+      layout.configFile,
+      `address: ${ADDRESS}\nroot: repo\n`,
+    );
+    const error = await assertRejects(
+      () => refuseRootKeyIn(layout, store),
+      UserError,
+    );
+    assertEquals(error.code, ROOT_KEY_SET);
+    assertStringIncludes(error.message, join(layout.baseDir, "repo"));
   });
 });

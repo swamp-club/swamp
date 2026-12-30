@@ -18,7 +18,6 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
-import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   existingVerdict,
   type FollowVerdict,
@@ -64,6 +63,8 @@ export interface AttachedStartDeps {
   readonly readHostRecord: () => Promise<HostRecordView>;
   /** one tryLock of .host-lock, released at once; true while another process holds it */
   readonly probeHostLock: () => Promise<boolean>;
+  /** throws, with the way off it, when host.yaml sets root:, whose host takes no attached repo */
+  readonly refuseHostRoot: () => Promise<void>;
   /** nothing would reap a detached host started by an init process */
   readonly pidOne: boolean;
   /** the shell signs in with SWAMP_API_KEY, which a detached host is never given */
@@ -233,6 +234,8 @@ async function* attachAndFollow(
   const folder = await deps.realPath(repoDir);
   const root = await deps.rootFolder();
   if (root !== null && root === folder) {
+    // with root: set, host-root is not what the host serves at its address
+    await deps.refuseHostRoot();
     throw markErrorPaths(
       new UserError(
         `${folder} is the serve host's own root workspace, host-root, which the host serves at its own address. Run swamp serve in another repo, or manage host-root with swamp serve host.`,
@@ -498,10 +501,13 @@ async function* findHost(
             deps.hostLogPath,
           );
         }
+        // before a host that would only be refused is left running in the background
+        await deps.refuseHostRoot();
         launched = true;
         yield* startHost(deps);
         continue;
       case "restart": {
+        await deps.refuseHostRoot();
         // refused here, before the running host is stopped
         deps.checkHostKeyFile();
         yield {
@@ -525,11 +531,21 @@ async function* findHost(
         continue;
       }
       case "refuse":
-        throw hostRefusal(verdict.why, verdict.detail, deps.stateDir);
+        throw await foundHostRefusal(deps, verdict.why, verdict.detail);
       case "probe-lock":
         throw new Error("the host lock was probed and still asked for");
     }
   }
+}
+
+/** a live host without attached-start sets root:, unless host.yaml says otherwise by now */
+async function foundHostRefusal(
+  deps: AttachedStartDeps,
+  why: Extract<HostVerdict, { kind: "refuse" }>["why"],
+  detail: string | null,
+): Promise<UserError> {
+  if (why === "old" && detail !== null) await deps.refuseHostRoot();
+  return hostRefusal(why, detail, deps.stateDir);
 }
 
 async function stopForRestart(
@@ -578,7 +594,7 @@ async function* startHost(
   yield { kind: "starting-host", logPath: deps.hostLogPath };
   const outcome = await deps.startDetachedHost();
   if (outcome.kind === "refuse") {
-    throw hostRefusal(outcome.why, outcome.detail, deps.stateDir);
+    throw await foundHostRefusal(deps, outcome.why, outcome.detail);
   }
   if (outcome.kind === "unstarted") {
     throw markErrorPaths(
@@ -764,7 +780,7 @@ function hostLost(
 }
 
 const HOST_STOP_HELP =
-  "Stop it from its own terminal with Ctrl-C, with swamp serve host daemon disable if a daemon runs it, or with swamp serve host stop, then start it again with this swamp";
+  "Stop it from its own terminal with Ctrl-C or with swamp serve host stop, or, if a daemon runs it, with swamp serve host daemon disable, adding --user if it was enabled with --user. Then start it again with this swamp";
 
 function hostStartFailed(
   why: "exited" | "timeout" | "gone",
@@ -811,13 +827,13 @@ function hostRefusal(
       return detail === null
         ? markErrorPaths(
           new UserError(
-            `A serve host holds ${stateDir} but writes no host record: it predates the attached start or was started without ${SERVE_VIA_HOST_GATE_VARIABLE}=1. ${HOST_STOP_HELP}, with ${SERVE_VIA_HOST_GATE_VARIABLE}=1 set.`,
+            `A serve host holds ${stateDir} but writes no host record, so it runs an older swamp or could not write one. Stop it with Ctrl-C in its own terminal and start it again with this swamp. If a daemon runs it, run swamp serve host daemon enable again instead, adding --user if it was enabled with --user.`,
           ),
           [stateDir],
         )
         : markErrorPaths(
           new UserError(
-            `The serve host running on ${stateDir} (version ${detail}) cannot attach a repo. ${HOST_STOP_HELP}.`,
+            `The serve host running on ${stateDir} (version ${detail}) cannot attach a repo: it runs an older swamp, or it was started while host.yaml set root:. ${HOST_STOP_HELP}.`,
           ),
           [stateDir],
         );

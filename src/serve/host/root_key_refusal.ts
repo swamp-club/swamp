@@ -29,16 +29,32 @@ import {
   importedWorkspaceName,
   realPathOrSelf,
 } from "../../libswamp/workspace/workspace_store.ts";
-import type { HostConfig } from "./host_config.ts";
+import { HostConfig } from "./host_config.ts";
+import { type HostLayout, readHostYamlFile } from "./host_layout.ts";
 import { ROOT_WORKSPACE_NAME, SERVE_CONFIG_PATH } from "./root_workspace.ts";
 
-export const ROOT_KEY_REMOVED = "root_key_removed";
+export const ROOT_KEY_SET = "root_key_set";
 
-/** refuses a root: that host-root replaces, saying where that repo is served instead */
+/** a host.yaml that is missing or invalid refuses nothing: the host creates it, or reports it */
+export async function refuseRootKeyIn(
+  layout: HostLayout,
+  store: Pick<HostedRegistryDeps, "registry">,
+): Promise<void> {
+  let config: HostConfig;
+  try {
+    const text = await readHostYamlFile(layout.configFile);
+    if (text === null) return;
+    config = HostConfig.parse(text, layout);
+  } catch {
+    return;
+  }
+  await refuseRootKey(config, store);
+}
+
+/** refuses an attach to a host that sets root:, saying how to serve that repo as a workspace instead */
 export async function refuseRootKey(
   config: Pick<
     HostConfig,
-    | "hostRootOnly"
     | "root"
     | "source"
     | "address"
@@ -48,7 +64,7 @@ export async function refuseRootKey(
   store: Pick<HostedRegistryDeps, "registry">,
 ): Promise<void> {
   const { root, source } = config;
-  if (!config.hostRootOnly || root === null) return;
+  if (root === null) return;
 
   const read = await readHostedRegistry(store);
   const registry = registryOfRead(read) ?? WorkspaceRegistry.empty();
@@ -64,11 +80,11 @@ export async function refuseRootKey(
 
   const { address } = config;
   const opening =
-    `${source} sets root: ${root}, but host-root is now the host's only root and answers at ${address}.`;
+    `${source} sets root: ${root}. root: is supported, but a host that sets it can't take attached repos.`;
   if (registered?.name === ROOT_WORKSPACE_NAME) {
     throw refusal(
       root,
-      `${opening} ${root} is host-root's own folder, which already answers there: remove root: from ${source}.`,
+      `${opening} ${root} is host-root's own folder, which the host serves at ${address} without root: too: remove root: from ${source}, restart the host, then run swamp serve again.`,
     );
   }
 
@@ -93,7 +109,7 @@ export async function refuseRootKey(
       ? `Register it: swamp workspace import "${root}" --name ${name}`
       : `It is already registered as the workspace ${name}.`,
     `Remove root: from ${source}.`,
-    "Start the host. It prints the path of host-root's .swamp/serve.yaml.",
+    "Start the host, or restart it if it is running. It prints the path of host-root's .swamp/serve.yaml.",
     `Set auth.mode in that file to what ${
       join(root, SERVE_CONFIG_PATH)
     } sets, then restart the host. host-root starts in auth mode none, and it decides who can create, resume and delete workspaces and run code as the host's user.${refusedUntilSet}`,
@@ -102,11 +118,14 @@ export async function refuseRootKey(
     `Point its clients at ${
       config.childAddress(name)
     }. A client still set to ${address} reaches host-root, not this repo.`,
+    "Run swamp serve again.",
   ];
   throw refusal(
     root,
     [
-      `${opening} To serve the repo at ${config.childAddress(name)} instead:`,
+      `${opening} To serve ${root} at ${
+        config.childAddress(name)
+      } and attach other repos:`,
       ...notes,
       ...steps.map((step, i) => `  ${i + 1}. ${step}`),
     ].join("\n"),
@@ -114,5 +133,5 @@ export async function refuseRootKey(
 }
 
 function refusal(root: string, message: string): UserError {
-  return markErrorPaths(new UserError(message, ROOT_KEY_REMOVED), [root]);
+  return markErrorPaths(new UserError(message, ROOT_KEY_SET), [root]);
 }

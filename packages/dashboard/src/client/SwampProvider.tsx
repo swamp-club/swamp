@@ -76,7 +76,7 @@ interface SwampContextValue {
   local: boolean;
   /** this page's serve is a host's root, which answers `workspace.list` */
   hostRoot: boolean;
-  /** this page's serve is a gated host's root, whose root page is the host console */
+  /** this page's serve is a console root, whose root page is the host console */
   hostConsole: boolean;
   /** Why a workspace page has no workspace to sign in to, or null. */
   workspaceAbsence: WorkspaceAbsence | null;

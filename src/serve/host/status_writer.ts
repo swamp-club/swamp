@@ -57,7 +57,7 @@ export interface StatusWriterOptions {
   readonly workspacesDir: string;
   readonly now?: () => Date;
   readonly write?: StatusFileWrite;
-  /** a gated host writes what only its console reads beside the status file: a backoff's retry time, the facts and a pending approval */
+  /** a host with a console writes what only the console reads beside the status file: a backoff's retry time, the facts and a pending approval */
   readonly consoleFiles?: boolean;
   readonly retryMs?: number;
   readonly maxConcurrentWrites?: number;

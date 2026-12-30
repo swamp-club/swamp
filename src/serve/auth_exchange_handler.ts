@@ -102,7 +102,7 @@ export function exchangeOffered(
 export interface AuthInfoRole {
   /** tells the dashboard it may ask this serve for workspace.list */
   readonly hostRoot?: boolean;
-  /** a gated host's root, whose page is the host console; never without hostRoot */
+  /** the root of a host without root:, whose page is the host console; never without hostRoot */
   readonly console?: boolean;
 }
 

@@ -17,9 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { errorPaths, UserError } from "../../domain/errors.ts";
 import {
   ATTACHED_START_CAPABILITY,
   HOST_STARTED_BY_VARIABLE,
@@ -51,6 +50,7 @@ Deno.test("beginHostRecord: writes starting with this process's pid, then listen
     stateDir: STATE,
     address: "http://127.0.0.1:8080",
     startedBy: "daemon",
+    capabilities: [ATTACHED_START_CAPABILITY],
     write,
   });
   assertEquals(writer.listened, false);
@@ -71,21 +71,18 @@ Deno.test("beginHostRecord: writes starting with this process's pid, then listen
   }
 });
 
-Deno.test("beginHostRecord: a failed first write fails the start with a UserError naming the record", async () => {
-  const { write } = recording((call) => call === 1);
-  const error = await assertRejects(
-    () =>
-      beginHostRecord({
-        stateDir: STATE,
-        address: "http://127.0.0.1:8080",
-        startedBy: "foreground",
-        write,
-      }),
-    UserError,
-  );
-  assert(error.message.includes("host.record.json"), error.message);
-  assert(error.message.includes("disk full"), error.message);
-  assertEquals(errorPaths(error), [join(STATE, "host.record.json")]);
+Deno.test("beginHostRecord: a failed first write is not thrown, and the next one still writes the record", async () => {
+  const { written, write } = recording((call) => call === 1);
+  const writer = await beginHostRecord({
+    stateDir: STATE,
+    address: "http://127.0.0.1:8080",
+    startedBy: "foreground",
+    capabilities: [ATTACHED_START_CAPABILITY],
+    write,
+  });
+  assertEquals(written, []);
+  await writer.listening();
+  assertEquals(written.map((r) => r.state), ["listening"]);
 });
 
 Deno.test("beginHostRecord: a later write that fails is not thrown, and listened still says the host listened", async () => {
@@ -94,6 +91,7 @@ Deno.test("beginHostRecord: a later write that fails is not thrown, and listened
     stateDir: STATE,
     address: "http://127.0.0.1:8080",
     startedBy: "foreground",
+    capabilities: [ATTACHED_START_CAPABILITY],
     write,
   });
   await writer.listening();

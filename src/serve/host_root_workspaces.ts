@@ -51,9 +51,9 @@ export interface HostRootWorkspaces {
   readonly rootAccess: () => HostedWorkspaceRootAccess;
   /** in this process alone: only it holds the folder, and the root's address routes here */
   readonly signInCodes: SignInCodeStore;
-  /** a gated host's root, whose page is the host console */
+  /** a console root, whose page is the host console */
   readonly console: boolean;
-  /** a console root's only: an ungated root answers no host request */
+  /** a console root's only: any other root answers no host request */
   readonly hostRecord?: () => Promise<HostGetData>;
 }
 

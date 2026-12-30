@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { UserError } from "../src/domain/errors.ts";
@@ -202,7 +207,6 @@ async function fixture(): Promise<Fixture> {
         workspaceStore: hostWorkspaceStore({ dataDir, configDir }),
         configuredParent: hostConfiguredParent(configDir),
         rescanMs: 50,
-        serveViaHost: true,
         pinnedDirs: { swampHome: dataDir, configDir, cwd: dir },
         checkEnvFilePrivate: () => Promise.resolve({ ok: true } as const),
         ...extra,
@@ -221,7 +225,6 @@ async function fixture(): Promise<Fixture> {
         workspaceStore: hostWorkspaceStore({ dataDir, configDir }),
         configuredParent: hostConfiguredParent(configDir),
         rescanMs: 50,
-        serveViaHost: true,
         startedBy: "detached",
         pinnedDirs: { swampHome: dataDir, configDir, cwd: dir },
         checkEnvFilePrivate: () => Promise.resolve({ ok: true } as const),
@@ -435,6 +438,51 @@ Deno.test("serve attach: a host whose record has no attached-start is refused, a
     "cannot attach a repo",
   );
   assertEquals(attach.events, []);
+});
+
+Deno.test("serve attach: with root: in host.yaml an attach is refused with the way off it, whether that host runs or not, and nothing is registered or started", async () => {
+  await using f = await fixture();
+  const root = await f.repo("infra");
+  const folder = await f.repo("edge-dns");
+  await Deno.writeTextFile(
+    join(f.configDir, "host.yaml"),
+    `address: http://127.0.0.1:8080\nroot: ${JSON.stringify(root)}\n`,
+  );
+  let launches = 0;
+  const refused = async () => {
+    const attach = f.attach(folder, () => ({
+      startDetachedHost: () => {
+        launches++;
+        return Promise.reject(new Error("no host is to be started"));
+      },
+    }));
+    const error = await assertRejects(
+      () => settled(attach.done, "the attach to end"),
+      UserError,
+    );
+    assertStringIncludes(error.message, `sets root: ${root}`);
+    assertStringIncludes(
+      error.message,
+      `swamp workspace import "${root}" --name infra`,
+    );
+    assertEquals(attach.events, []);
+    assertEquals(await exists(join(f.stateDir, "edge-dns.wanted.yaml")), false);
+    const registry = new WorkspaceRegistryFileRepository(f.configDir);
+    assertEquals((await registry.load())?.get("edge-dns"), undefined);
+  };
+
+  await refused();
+  await f.startHost({
+    config: HostConfig.fromValue(
+      { address: "http://127.0.0.1:8080", listen: { port: 0 }, root },
+      { source: "the test's host settings", stateDir: f.stateDir },
+    ),
+  });
+  await refused();
+  assertEquals(launches, 0);
+  const record = await readHostRecord(f.stateDir);
+  assert(record.kind === "found");
+  assertEquals(record.record.state, "listening");
 });
 
 Deno.test("serve attach: a second attach beside a live owner reports and exits 0, changing nothing", async () => {

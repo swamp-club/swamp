@@ -51,7 +51,6 @@ import { attachedEnvFile, type AttachedEnvRead } from "./attached_env_file.ts";
 import { namesNeedingOwner, type Ownership } from "./workspace_owners.ts";
 import { NO_OWNER_REASON } from "../../domain/serve/workspace_held_by.ts";
 import type { WorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
-import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 
 const logger = getSwampLogger(["serve", "host", "workspaces"]);
 
@@ -60,7 +59,7 @@ export type WantedReads = ReadonlyMap<string, WantedRead>;
 /** each listed workspace's own environment file; a name with none is absent */
 export type WorkspaceEnvReads = ReadonlyMap<string, WorkspaceEnvRead>;
 
-/** what a gated host learned at this scan of the workspaces that need an owner */
+/** what the host learned at this scan of the workspaces that need an owner */
 export interface AttachedReads {
   readonly owners: ReadonlyMap<string, Ownership>;
   readonly envReads: ReadonlyMap<string, AttachedEnvRead>;
@@ -86,11 +85,13 @@ export interface WorkspaceReconcilerOptions {
   readonly created: CreatedWorkspaceRemoval;
   /** whether a workspace's folder holds the OAuth client's secret file */
   readonly holdsOAuthSecret?: (folder: string) => boolean;
+  /** the host's own address, for the commands its refusals name */
+  readonly address: string;
   /** where the host's config came from, named in refusals; host.yaml when absent */
   readonly configSource?: string;
   /** removes a workspace's log files, with its status file */
   readonly removeLog?: (name: string) => Promise<void>;
-  /** the serve-via-host gate: off, a workspace that needs an owner is held */
+  /** off for a host that sets root:, which holds a workspace that needs an owner */
   readonly attachedStart?: boolean;
   /** an owner's environment as a child gets it */
   readonly attachedChildEnv?: (
@@ -658,6 +659,9 @@ export function createWorkspaceReconciler(
     return entry.attachedEnvSettled;
   };
 
+  const resumeCommand = (name: string): string =>
+    `swamp serve workspace resume ${name} --server ${options.address}`;
+
   const heldReason = (
     name: string,
     listing: HostedWorkspaceFolder,
@@ -671,7 +675,11 @@ export function createWorkspaceReconciler(
         return {
           cause: null,
           reason:
-            `Its wanted file says start: attached, which a host runs only with ${SERVE_VIA_HOST_GATE_VARIABLE}=1, so it is not started. Run swamp workspace resume ${name} on the host to run it without an owner`,
+            `Its wanted file says start: attached, which a host that sets root: in ${
+              options.configSource ?? HOST_CONFIG_FILE
+            } does not run, so it is not started. Run ${
+              resumeCommand(name)
+            } to run it without an owner`,
         };
       }
       if (owner.ownerless) return { cause: null, reason: NO_OWNER_REASON };
@@ -724,14 +732,18 @@ export function createWorkspaceReconciler(
           cause: "owner_env_missing",
           reason: `Its owner's environment file ${
             attachedEnvFile(workspacesDir, name)
-          } is missing, so it is not started. Attach it again, or run swamp workspace resume ${name} on the host to run it without an owner`,
+          } is missing, so it is not started. Attach it again, or run ${
+            resumeCommand(name)
+          } to run it without an owner`,
         };
       }
       if (owner.envRead.kind === "refused") {
         return {
           cause: "owner_env_refused",
           reason:
-            `Its owner's environment file ${owner.envRead.path} is refused: ${owner.envRead.reason}, so it is not started. Attach it again to write a new one, or run swamp workspace resume ${name} on the host to run it without an owner`,
+            `Its owner's environment file ${owner.envRead.path} is refused: ${owner.envRead.reason}, so it is not started. Attach it again to write a new one, or run ${
+              resumeCommand(name)
+            } to run it without an owner`,
         };
       }
     }

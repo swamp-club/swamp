@@ -158,6 +158,7 @@ async function host(
     stateDir: dir,
   });
   const reconciler = createWorkspaceReconciler({
+    address: "http://127.0.0.1:8080",
     workspacesDir: dir,
     created: created?.(removal) ?? removal,
     supervisor,

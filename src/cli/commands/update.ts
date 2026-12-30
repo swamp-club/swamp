@@ -416,7 +416,7 @@ async function orNotInstalled<T>(
   }
 }
 
-/** fires on a live record that says startedBy detached, not on the gate, which a background update runs without */
+/** fires on a live record that says startedBy detached */
 export function detachedHostRestartTarget(
   execPath: string,
   version: string,

@@ -115,7 +115,6 @@ interface EdgeHost {
 
 /** a host with a root and one registered workspace, edge, whose child prints one line */
 async function withEdgeHost(
-  serveViaHost: boolean,
   fn: (edge: EdgeHost) => Promise<void>,
   before: (stateDir: string) => Promise<void> = () => Promise.resolve(),
 ): Promise<void> {
@@ -162,7 +161,6 @@ async function withEdgeHost(
       workspaceStore: hostWorkspaceStore({ dataDir, configDir }),
       configuredParent: hostConfiguredParent(configDir),
       rescanMs: 50,
-      serveViaHost,
     });
     await fn({ stateDir, dataDir, configDir, dir, registry, port, host });
   } finally {
@@ -175,7 +173,7 @@ async function withEdgeHost(
 }
 
 Deno.test("workspace log: a workspace's output lands in logs/workspaces/<name>.log, private, the root's never does, and the log goes when the workspace leaves the registry", async () => {
-  await withEdgeHost(true, async ({ stateDir, registry, port, host }) => {
+  await withEdgeHost(async ({ stateDir, registry, port, host }) => {
     const log = workspaceLogFile(stateDir, "edge");
     try {
       await waitFor(
@@ -216,26 +214,10 @@ Deno.test("workspace log: a workspace's output lands in logs/workspaces/<name>.l
   });
 });
 
-Deno.test("workspace log: without the serve-via-host gate no workspace gets a log", async () => {
-  await withEdgeHost(false, async ({ stateDir, port, host }) => {
-    try {
-      await waitFor(
-        () => port.specs.some((spec) => spec.id.kind === "workspace"),
-        "the workspace's serve to start",
-      );
-      for (const spec of port.specs) assertEquals(spec.openOutput, undefined);
-    } finally {
-      await host.shutdown();
-    }
-    assertEquals(await exists(join(stateDir, "logs")), false);
-  });
-});
-
 Deno.test("workspace log: a host start removes the log a removal left behind, so a later workspace of that name never reads it", async () => {
   let stale = "";
   let owner = "";
   await withEdgeHost(
-    true,
     async ({ host }) => {
       try {
         for (const path of [stale, `${stale}.1`, owner]) {
@@ -293,7 +275,7 @@ async function readLog(
 }
 
 Deno.test("workspace log: the root reads and follows what the host wrote, and a follow ends when the name passes to another folder", async () => {
-  await withEdgeHost(true, async (edge) => {
+  await withEdgeHost(async (edge) => {
     const log = workspaceLogFile(edge.stateDir, "edge");
     try {
       await waitFor(
@@ -369,7 +351,7 @@ Deno.test("workspace log: the root reads and follows what the host wrote, and a 
 });
 
 Deno.test("workspace log: a follow ends when its workspace leaves the registry, and the root then finds no such workspace", async () => {
-  await withEdgeHost(true, async (edge) => {
+  await withEdgeHost(async (edge) => {
     const log = workspaceLogFile(edge.stateDir, "edge");
     try {
       await waitFor(
