@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { z } from "zod";
 import { ProvenanceMap } from "../../domain/expressions/provenance_map.ts";
 import { literalOccurrence } from "../../domain/expressions/cel_grammar.ts";
@@ -2533,7 +2538,7 @@ Deno.test("resolveOrCreateDefinition: an existing definition is adopted without 
   assertEquals(asked, false);
 });
 
-Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, the orphan refusal names only data prune", async () => {
+Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, the orphan refusal warns off data prune", async () => {
   const modelDef = createTestModelDef(undefined, { run: z.object({}) });
   const result = await resolveOrCreateDefinition(
     {
@@ -2560,7 +2565,10 @@ Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, th
   if (!result.ok) {
     assertEquals(result.error.code, "behavior_orphaned");
     assertEquals(result.error.message.includes("reconnect"), false);
-    assertStringIncludes(result.error.message, "'swamp data prune'");
+    assertStringIncludes(
+      result.error.message,
+      "Do not run 'swamp data prune' until you know whose data this is.",
+    );
   }
 });
 
@@ -2715,4 +2723,77 @@ Deno.test("resolveOrCreateDefinition: the orphan refusal names the definition fi
     assertStringIncludes(result.error.message, "models/item-1.yaml (empty)");
     assertEquals(result.error.message.includes("prune"), false);
   }
+});
+
+/** a run of a name whose create was refused after its data landed */
+async function runRefused(
+  options: {
+    readonly save?: () => Promise<void>;
+    readonly saved?: boolean;
+    readonly liveAfterRefresh?: boolean;
+  },
+) {
+  const type = ModelType.create("test/model");
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const definition = Definition.create({ name: "job", type: type.normalized });
+  let refreshed = false;
+  const creates: boolean[] = [];
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () =>
+        Promise.resolve(
+          refreshed && options.liveAfterRefresh ? { definition, type } : null,
+        ),
+      getModelDef: () => modelDef,
+      saveDefinition: (_type, _definition, created) => {
+        creates.push(created);
+        return options.save?.() ?? Promise.resolve();
+      },
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      findOrphanedOwners: () =>
+        Promise.resolve([{
+          modelType: type.normalized,
+          modelId: definition.id,
+          modelName: "job",
+        }]),
+      refusedCreates: {
+        find: () => Promise.resolve({ kind: "ready", definition, type }),
+        refusedBefore: () => Promise.resolve(false),
+        saved: () => Promise.resolve(options.saved ?? true),
+        refresh: () => {
+          refreshed = true;
+          return Promise.resolve();
+        },
+      },
+    },
+    "test/model",
+    "job",
+    "run",
+    {},
+    type,
+    modelDef,
+  );
+  return { result, creates, id: definition.id };
+}
+
+Deno.test("resolveOrCreateDefinition: brings a refused create back under its own id, as a create (swamp-club#6615)", async () => {
+  const { result, creates, id } = await runRefused({});
+  assert(result.ok);
+  assertEquals(result.definition.id, id);
+  assertEquals(result.broughtBack, { id });
+  assertEquals(creates, [true]);
+});
+
+Deno.test("resolveOrCreateDefinition: a refused create that was only queued again runs nothing (swamp-club#6615)", async () => {
+  const { result } = await runRefused({ saved: false });
+  assert(!result.ok);
+  assertStringIncludes(result.error.message, "once serve is reachable");
+});
+
+Deno.test("resolveOrCreateDefinition: a refused create whose save finds the definition landed uses that one, and fails when it did not (swamp-club#6615)", async () => {
+  const save = () => Promise.reject(new Error("the head moved"));
+  const { result, id } = await runRefused({ save, liveAfterRefresh: true });
+  assert(result.ok);
+  assertEquals([result.definition.id, result.broughtBack], [id, undefined]);
+  await assertRejects(() => runRefused({ save }), Error, "the head moved");
 });

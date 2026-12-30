@@ -156,6 +156,10 @@ a file), then garbage-collect the old versions. `.swamp.yaml`
 | GC workflow runs/outputs | `swamp run gc --dry-run`                              |
 | GC runs (force)          | `swamp run gc --force`                                |
 
+Where a team shares the datastore, a prune leaves out data others recorded, or
+may have, and lists it under `leftOut` (exit 0). `--include-others` deletes it
+too, for everyone: use it only when whoever recorded it agrees.
+
 `swamp data gc` and `swamp data prune` operate on `.swamp/data/` (the data
 catalog). `swamp run gc` operates on `.swamp/outputs/` (workflow-run history and
 method outputs). Use both to reclaim full `.swamp/` storage.

@@ -25,6 +25,8 @@ import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
   type BehaviorNamesFinding,
+  behaviorNamesFindingMessage,
+  behaviorNamesPassed,
   cacheWipeRefusal,
   type CatalogCompletenessSummary,
   checksNotRun,
@@ -3500,4 +3502,28 @@ Deno.test("doctorDatastores: the orphaned_logs check names a log whose output is
   assertEquals(finding.passed, false);
   assertStringIncludes(finding.message, "my-shell/log v3");
   assertStringIncludes(finding.message, "swamp data delete");
+});
+
+Deno.test("behaviorNamesFindingMessage: data under a create that never landed says who can bring it back and from where (swamp-club#6615)", () => {
+  const finding = (here: boolean): BehaviorNamesFinding => ({
+    shared: [],
+    twoNames: [],
+    heldFiles: [],
+    orphaned: [{
+      id: "id-1",
+      type: "command/shell",
+      name: "job",
+      recordedBy: ["user:alice"],
+      here,
+    }],
+  });
+  assertEquals(behaviorNamesPassed(finding(true)), false);
+  const elsewhere = behaviorNamesFindingMessage(finding(false));
+  assertStringIncludes(elsewhere, "job (id-1, command/shell)");
+  assertStringIncludes(elsewhere, "ask user:alice to repeat");
+  assertStringIncludes(elsewhere, "from the checkout they used");
+  assertStringIncludes(
+    behaviorNamesFindingMessage(finding(true)),
+    "from this checkout",
+  );
 });

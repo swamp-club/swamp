@@ -25,6 +25,7 @@
 
 import type { Commit, CommitWriter } from "./commit.ts";
 import type { ProcessIdentity } from "./process_liveness.ts";
+import type { RefusedCreate } from "./refused_create.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -378,6 +379,11 @@ export function sweepMayOverlap(
   return before.active || after.active || before.epoch !== after.epoch;
 }
 
+export interface OutboxRefusal {
+  readonly reason: string;
+  readonly code?: string;
+}
+
 export interface OutboxListing {
   readonly entries: readonly OutboxEntry[];
   /**
@@ -401,9 +407,20 @@ export interface CommitOutbox {
   settle(keys: readonly OutboxKey[]): Promise<void>;
   /**
    * the outcome was reported, so a discard survives a power cut; an entry back
-   * from one could be landed by the next recovery
+   * from one could be landed by the next recovery. A `refusal` says why serve or
+   * another holder refused it, so a create among them is remembered as refused
    */
-  discard(keys: readonly OutboxKey[]): Promise<void>;
+  discard(
+    keys: readonly OutboxKey[],
+    refusal?: OutboxRefusal,
+  ): Promise<void>;
+  /** the creates of the namespace that will never land, by definition id */
+  refusedCreates(namespace: string): Promise<readonly RefusedCreate[]>;
+  /** the log has had these definitions, so none is refused any more, for good */
+  forgetRefusedCreates(
+    namespace: string,
+    ids: readonly string[],
+  ): Promise<void>;
   /**
    * marked durably before discarding: recovery drops a marked entry, so a
    * failed discard cannot let a reported failure land; a later prepare clears

@@ -1546,6 +1546,8 @@ export interface DirectTypeResolveResult {
   modelType: ModelType;
   created: boolean;
   unheldTags?: string[];
+  /** said in the run's log */
+  notice?: string;
   routedMethodInputs: Record<string, unknown>;
   authoredExpressions?: ReadonlySet<string>;
 }
@@ -1654,6 +1656,8 @@ export interface StepExecutorDeps {
     definition: Definition,
     type: ModelType,
   ) => Promise<boolean>;
+  /** why nothing may run under a definition, by its id */
+  runRefusal?: (id: string) => Error | undefined;
 }
 
 export class DefaultStepExecutor implements StepExecutor {
@@ -1823,6 +1827,7 @@ export class DefaultStepExecutor implements StepExecutor {
       // It must be injected via the WorkflowExecutionService constructor.
       isAutoDefinition: (definition, type) =>
         definitionRepo.isAutoDefinition(definition, type),
+      runRefusal: (id) => definitionRepo.runRefusal?.(id),
     };
   }
 
@@ -2194,6 +2199,7 @@ export class DefaultStepExecutor implements StepExecutor {
     // real values direct execution resolved.
     let storedDefinition = false;
     let unheldTags: readonly string[] = [];
+    let notice: string | undefined;
     const isAutoDefinition = (definition: Definition, type: ModelType) =>
       allDeps.isAutoDefinition?.(definition, type) ?? Promise.resolve(false);
     if (task.modelType && task.modelName) {
@@ -2305,6 +2311,7 @@ export class DefaultStepExecutor implements StepExecutor {
         },
       );
       unheldTags = result.unheldTags ?? [];
+      notice = result.notice;
 
       originalDefinition = result.definition;
       modelType = result.modelType;
@@ -2420,6 +2427,8 @@ export class DefaultStepExecutor implements StepExecutor {
       originalDefinition = lookupResult.definition;
       modelType = lookupResult.type;
       storedDefinition = true;
+      const refusal = allDeps.runRefusal?.(originalDefinition.id);
+      if (refusal !== undefined) throw refusal;
       await checkStepAccess(() => ({
         kind: "behavior",
         name: lookupResult.definition.name,
@@ -2452,6 +2461,7 @@ export class DefaultStepExecutor implements StepExecutor {
       name: originalDefinition.name,
       type: modelType.normalized,
     });
+    if (notice !== undefined) runLogger.warn("{notice}", { notice });
     if (unheldTags.length > 0) {
       const message =
         unheldCreationTagsText(originalDefinition.name, unheldTags).text;

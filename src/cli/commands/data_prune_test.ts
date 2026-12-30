@@ -74,3 +74,14 @@ Deno.test("data command registers the prune subcommand", async () => {
   const prune = dataCommand.getCommand("prune");
   assertEquals(prune !== undefined, true);
 });
+
+Deno.test("dataPruneCommand - --include-others says it takes only data in the datastore (swamp-club#6615)", async () => {
+  const { dataPruneCommand } = await import("./data_prune.ts");
+  const option = dataPruneCommand.getOptions().find(({ name }) =>
+    name === "include-others"
+  );
+  assertStringIncludes(
+    option!.description,
+    "data in the datastore whose behavior this checkout had refused",
+  );
+});

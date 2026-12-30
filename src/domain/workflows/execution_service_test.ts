@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { setRefusedDefinitions } from "../../infrastructure/persistence/refused_definitions.ts";
 import { YamlWorkflowRunRepository } from "../../infrastructure/persistence/yaml_workflow_run_repository.ts";
 import { EventBus } from "../events/event_bus.ts";
 import type { ModelDataWritten } from "../events/types.ts";
@@ -10467,6 +10468,65 @@ async function runWithCapturedContext(
   assertEquals(run.status, "succeeded");
   return executor;
 }
+
+Deno.test("run: a step naming a behavior whose create the datastore refused for good fails before its method runs (swamp-club#6615)", async () => {
+  await withTempDir(async (tempDir) => {
+    const definition = Definition.create({
+      name: "refused",
+      methods: { execute: { arguments: { run: "echo hi" } } },
+    });
+    await new YamlDefinitionRepository(tempDir).save(
+      ModelType.create("command/shell"),
+      definition,
+    );
+    const workflow = Workflow.create({
+      name: "names-refused",
+      jobs: [
+        Job.create({
+          name: "job1",
+          steps: [
+            Step.create({
+              name: "step1",
+              task: StepTask.model("refused", "execute"),
+            }),
+          ],
+        }),
+      ],
+    });
+    const workflowRepo = new InMemoryWorkflowRepository();
+    await workflowRepo.save(workflow);
+    const service = new WorkflowExecutionService(
+      workflowRepo,
+      new InMemoryWorkflowRunRepository(),
+      tempDir,
+      undefined,
+      undefined,
+      new CatalogStore(join(tempDir, "_catalog.db")),
+    );
+    setRefusedDefinitions(tempDir, "", {
+      ids: new Set(),
+      withoutData: new Set(),
+      stopped: new Map([[definition.id, {
+        name: "refused",
+        reason: "Not authorized",
+      }]]),
+    });
+    try {
+      const run = await service.execute(workflow.name);
+      assertEquals(run.status, "failed");
+      assertStringIncludes(
+        run.jobs[0].steps[0].error ?? "",
+        "exists only in this checkout",
+      );
+    } finally {
+      setRefusedDefinitions(tempDir, "", {
+        ids: new Set(),
+        withoutData: new Set(),
+        stopped: new Map(),
+      });
+    }
+  });
+});
 
 Deno.test("run builds a light context when no expression needs the model namespace", async () => {
   await withTempDir(async (tempDir) => {

@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type {
+  RefusedCreateFound,
+  RefusedCreateRecovery,
+} from "../../domain/definitions/refused_create_recovery.ts";
 import {
   type RunSensitiveValues,
   toPersistedForm,
@@ -136,6 +140,10 @@ export interface DirectExecutionDeps {
     name: string,
     type: ModelType,
   ) => Promise<readonly RecordedDataOwner[]>;
+  /** absent where no create is ever refused after its data landed */
+  refusedCreates?: RefusedCreateRecovery;
+  /** why nothing may run under a definition, by its id */
+  runRefusal?: (id: string) => Error | undefined;
 }
 
 export interface RoutedInputs {
@@ -154,6 +162,10 @@ export type DirectExecutionResult =
     routedInputs: RoutedInputs;
     globalArgsUpdated?: boolean;
     unheldTags?: string[];
+    /** set when this run saved a definition whose create was refused before */
+    broughtBack?: BroughtBack;
+    /** created offline, under a name this checkout had refused before */
+    refusedBefore?: boolean;
     /**
      * Raw text of every expression in the definition as it was stored on
      * disk, before any caller-supplied global arguments were applied. Empty
@@ -162,6 +174,27 @@ export type DirectExecutionResult =
     authoredExpressions: ReadonlySet<string>;
   }
   | { ok: false; error: SwampError };
+
+export interface BroughtBack {
+  readonly id: string;
+  readonly recordedAt?: string;
+}
+
+export function refusedBeforeText(name: string, id: string): string {
+  return `Created ${name} (${id}) in this checkout only: serve is out of ` +
+    `reach, and it refused an earlier ${name} created here while offline. If ` +
+    `the name is still taken, this one and its data are refused too`;
+}
+
+export function broughtBackText(
+  name: string,
+  { id, recordedAt }: BroughtBack,
+): string {
+  return `Brought back ${name} (${id})` +
+    (recordedAt === undefined
+      ? ", which has data recorded earlier"
+      : ` with data recorded ${recordedAt}`);
+}
 
 /** method arguments take precedence over global arguments on ambiguous keys */
 export function routeInputsBySchema(
@@ -364,6 +397,29 @@ export function globalArgsHiddenByMethod(
 ): ReadonlySet<string> {
   const shape = getObjectShape(modelDef.methods[methodName].arguments);
   return new Set(Object.keys(shape ?? {}));
+}
+
+type RefusedCreateReady = Extract<RefusedCreateFound, { kind: "ready" }>;
+
+function refusedCreateKept(
+  name: string,
+  { modelType, modelId }: { modelType: string; modelId: string },
+  found: Extract<RefusedCreateFound, { kind: "offline" | "edited" }>,
+): SwampError {
+  return wordedSwampError(
+    "behavior_orphaned",
+    wordedText((w) =>
+      `The ${w.noun} ${name} (${modelId}) has data recorded, but its ` +
+      `definition was refused when this checkout sent it, so nothing was run. ` +
+      (found.kind === "offline"
+        ? `Run the command again once serve is reachable: it then saves the ` +
+          `definition first.`
+        : `swamp would save the definition again, but its file was changed ` +
+          `since: ${found.path}. Move that file away and run the command again ` +
+          `to save it as swamp recorded it, with the arguments you pass.`)
+    ),
+    { idOrName: name, owners: [{ modelType, modelId, modelName: name }] },
+  );
 }
 
 /**
@@ -609,6 +665,9 @@ export async function resolveOrCreateDefinition(
   );
 
   if (existing) {
+    // before anything is saved to it
+    const refusal = deps.runRefusal?.(existing.definition.id);
+    if (refusal !== undefined) throw refusal;
     return await adoptExistingDefinition(
       deps,
       existing,
@@ -627,6 +686,7 @@ export async function resolveOrCreateDefinition(
 
   // data recorded under the name with no definition is a run whose binding
   // was lost: a new id would leave it orphaned for good
+  let refused: RefusedCreateReady | undefined;
   if (
     deps.findOrphanedOwners &&
     !isIntegrationModelType(resolvedType.normalized)
@@ -635,7 +695,19 @@ export async function resolveOrCreateDefinition(
       definitionName,
       resolvedType,
     );
-    if (orphaned.length > 0) {
+    const found = orphaned.length === 1
+      ? await deps.refusedCreates?.find(
+        orphaned[0].modelType,
+        orphaned[0].modelId,
+      )
+      : undefined;
+    if (found?.kind === "ready") refused = found;
+    else if (found?.kind === "offline" || found?.kind === "edited") {
+      return {
+        ok: false,
+        error: refusedCreateKept(definitionName, orphaned[0], found),
+      };
+    } else if (orphaned.length > 0) {
       return {
         ok: false,
         error: behaviorOrphaned(
@@ -761,7 +833,12 @@ export async function resolveOrCreateDefinition(
     await observeDiagnosticPhase("definition_save", {
       "swamp.diagnostic.definition_outcome": "created",
     }, () => deps.saveDefinition(resolvedType, definition, true));
+    const refusedBefore = await deps.refusedCreates?.refusedBefore(
+      resolvedType.normalized,
+      definitionName,
+    );
     return {
+      ...(refusedBefore ? { refusedBefore } : {}),
       ok: true,
       definition: withRealGlobals(definition, routed.globalArguments),
       modelType: resolvedType,
@@ -770,6 +847,54 @@ export async function resolveOrCreateDefinition(
       definitionPath: deps.getDefinitionPath(resolvedType, definition.id),
       routedInputs: routed,
       authoredExpressions: new Set(),
+    };
+  };
+
+  const bringBack = async (
+    { definition, type, recordedAt }: RefusedCreateReady,
+  ): Promise<DirectExecutionResult> => {
+    let saved = false;
+    const create = async (saveType: ModelType, changed: Definition) => {
+      await deps.saveDefinition(saveType, changed, true);
+      saved = true;
+    };
+    const adopted = await adoptExistingDefinition(
+      {
+        ...deps,
+        saveDefinition: create,
+        isAutoDefinition: () => Promise.resolve(true),
+      },
+      { definition, type },
+      typeArg,
+      definitionName,
+      resolvedType,
+      modelDef,
+      routed,
+      hiddenKeys,
+      vouched,
+      persistedGlobal,
+      dataRangeCheck,
+      creation,
+    );
+    if (!adopted.ok) return adopted;
+    if (!saved) await create(type, definition);
+    // serve can go out of reach during the save, which then only queues it
+    if (await deps.refusedCreates?.saved(definition.id) !== true) {
+      return {
+        ok: false,
+        error: refusedCreateKept(
+          definitionName,
+          { modelType: type.normalized, modelId: definition.id },
+          { kind: "offline" },
+        ),
+      };
+    }
+    return {
+      ...adopted,
+      broughtBack: {
+        id: definition.id,
+        ...(recordedAt === undefined ? {} : { recordedAt }),
+      },
     };
   };
 
@@ -811,9 +936,18 @@ export async function resolveOrCreateDefinition(
       const adopted = await adoptRaceWinner();
       if (adopted !== null) return adopted;
       try {
-        return await createResult();
+        return await (refused === undefined
+          ? createResult()
+          : bringBack(refused));
       } catch (error) {
-        if (!(error instanceof DefinitionNameTakenError)) throw error;
+        if (!(error instanceof DefinitionNameTakenError)) {
+          if (refused === undefined) throw error;
+          // the definition may have landed since, from here or elsewhere
+          await deps.refusedCreates?.refresh();
+          const live = await adoptRaceWinner();
+          if (live === null) throw error;
+          return live;
+        }
         if (attempt === MAX_CREATE_ATTEMPTS) {
           return {
             ok: false,

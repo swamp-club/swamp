@@ -108,6 +108,20 @@ class ConsoleModelMethodRunRenderer implements ModelMethodRunRenderer {
           dim(`at ${escapeControlCharacters(e.definitionPath)}`),
         );
       },
+      definition_brought_back: (e) => {
+        writeGutterLine(
+          "Restored",
+          STATUS_COLORS.info,
+          escapeControlCharacters(e.message),
+        );
+      },
+      definition_refused_before: (e) => {
+        writeGutterLine(
+          "Warning",
+          STATUS_COLORS.warn,
+          escapeControlCharacters(e.message),
+        );
+      },
       global_args_updated: (e) => {
         writeGutterLine(
           "Updated",
@@ -376,6 +390,23 @@ class JsonModelMethodRunRenderer implements ModelMethodRunRenderer {
           modelType: e.modelType,
           definitionName: e.definitionName,
           definitionPath: e.definitionPath,
+        }));
+      },
+      definition_brought_back: (e) => {
+        console.log(JSON.stringify({
+          event: "definition_brought_back",
+          definitionName: e.definitionName,
+          modelId: e.modelId,
+          ...(e.recordedAt === undefined ? {} : { recordedAt: e.recordedAt }),
+          message: e.message,
+        }));
+      },
+      definition_refused_before: (e) => {
+        console.log(JSON.stringify({
+          event: "definition_refused_before",
+          definitionName: e.definitionName,
+          modelId: e.modelId,
+          message: e.message,
         }));
       },
       global_args_updated: (e) => {

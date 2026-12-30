@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { principalToString } from "../../domain/access/principal.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { ambiguousBehavior } from "../../libswamp/errors.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
@@ -1695,11 +1696,19 @@ export async function handleDataPrune(
           ctx.datastoreResolver,
           ctx.repoContext.unifiedDataRepo,
           ctx.repoContext.definitionRepo,
+          ctx.repoContext.dataRecorders?.(
+            principal === null
+              ? {}
+              : { throughServe: true, principal: principalToString(principal) },
+          ),
         );
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(
-          dataPrune(libCtx, deps, { dryRun: payload?.dryRun ?? false }),
+          dataPrune(libCtx, deps, {
+            dryRun: payload?.dryRun ?? false,
+            includeOthers: payload?.includeOthers ?? false,
+          }),
           {
             collecting: () => {},
             completed: (e) => {

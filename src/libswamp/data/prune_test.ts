@@ -42,6 +42,7 @@ function emptyResult(
     bytesReclaimed: 0,
     dryRun: false,
     reclaimedModels: [],
+    leftOut: [],
     ...overrides,
   };
 }

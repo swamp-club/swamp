@@ -23,6 +23,11 @@
  * operations
  */
 
+import type {
+  RecordersCaller,
+  RecordersOf,
+} from "../../domain/data/data_lifecycle_service.ts";
+import type { RefusedCreateRecovery } from "../../domain/definitions/refused_create_recovery.ts";
 import type { AutoDefinitionRecovery } from "../../domain/models/model_lookup.ts";
 import type { RetentionWatermarkRepository } from "../../domain/retention/retention_watermark.ts";
 import type { EvaluationTrust } from "../datastore_v3/trusted_evaluations.ts";
@@ -129,6 +134,7 @@ export function createCatalogStore(
   datastoreResolver?: DatastorePathResolver,
 ): CatalogStore {
   const store = new CatalogStore(catalogDbPath(repoDir, datastoreResolver), {
+    repoDir,
     writeTracker: sharedDatastoreWriteTracker(datastoreResolver),
   });
   if (
@@ -338,7 +344,13 @@ export interface RepositoryFactoryConfig {
    * the query service never backfills it from disk
    */
   catalogStore?: CatalogStore;
+  /** set only for v3, where a create can be refused after its data landed */
+  refusedCreates?: RefusedCreateRecovery;
+  /** set only for v3, whose log says who recorded what */
+  dataRecorders?: DataRecorders;
 }
+
+type DataRecorders = (caller?: RecordersCaller) => RecordersOf;
 
 export interface RepositoryContext {
   eventBus: EventBus;
@@ -362,6 +374,8 @@ export interface RepositoryContext {
   hydrateFile?: HydrateFileHook;
   unreadableContent?: UnreadableContentLookup;
   commitLog?: CommitLogEngine;
+  refusedCreates?: RefusedCreateRecovery;
+  dataRecorders?: DataRecorders;
   autoDefinitionsDir: string;
   /** set only on a v2 datastore that syncs a local cache */
   recoverAutoDefinition?: AutoDefinitionRecovery;
@@ -566,6 +580,12 @@ export function createRepositoryContext(
     hydrateFile,
     ...(unreadableContent !== undefined ? { unreadableContent } : {}),
     ...(commitLog !== undefined ? { commitLog } : {}),
+    ...(config.refusedCreates !== undefined
+      ? { refusedCreates: config.refusedCreates }
+      : {}),
+    ...(config.dataRecorders !== undefined
+      ? { dataRecorders: config.dataRecorders }
+      : {}),
     autoDefinitionsDir: autoDefDir,
     autoGc: config.autoGc ?? false,
   };

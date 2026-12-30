@@ -66,7 +66,17 @@ swamp behavior reconnect item-1 --id <id> --yes # --id when several ids hold dat
 swamp data prune --dry-run                      # the shadow's data, now orphaned
 ```
 
-Not available on a format 3 (v3) datastore, which never creates shadows.
+Not available on a format 3 (v3) datastore, which never creates shadows. There
+the cause is usually an offline run whose create serve refused:
+
+- Your own work: run the same command again from the checkout you used, with
+  serve in reach. It prints `Brought back <name> (<id>)` and keeps the data.
+- A teammate's: `swamp doctor datastores` says who recorded it. They run it once
+  from the checkout they used.
+- `definition_create_refused`: serve refused the behavior for another reason,
+  which the message gives. Ask an admin, or run under another name.
+
+Do not prune first: that deletes the data a run would bring back.
 
 **If the message names a file that could not be read** (empty, or with merge
 conflict markers): the definition is probably in it, and its data is intact.

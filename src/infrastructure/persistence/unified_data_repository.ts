@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { refusedDefinitionsOf } from "./refused_definitions.ts";
 import { alreadyRenamedError } from "../../domain/data/already_renamed_error.ts";
 import { createHash } from "node:crypto";
 import { yieldToEventLoop } from "../stream/async_queue.ts";
@@ -345,6 +346,11 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   private resourceSizePolicy?: Promise<ResourceSizePolicy>;
+
+  /** ids whose data here never reached the datastore, as catalog reads hide them */
+  #hiddenModels(): ReadonlySet<string> | undefined {
+    return refusedDefinitionsOf(this.repoDir, this.namespace)?.withoutData;
+  }
 
   /**
    * read from this repo's .swamp.yaml on first use, so every writer of the repo
@@ -798,7 +804,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     > = [];
 
     try {
+      const hidden = this.#hiddenModels();
       for (const modelId of await listSubdirectories(typeDir)) {
+        if (hidden?.has(modelId)) continue;
         try {
           const unreadable = options?.unreadable;
           const dataItems = unreadable
@@ -854,9 +862,12 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   ): Promise<void> {
     try {
       const entries = await listSubdirectories(currentDir);
+      // a scan that records renames rebuilds the catalog, which keeps every row
+      const hidden = renames === undefined ? this.#hiddenModels() : undefined;
 
       for (const name of entries) {
         signal?.throwIfAborted();
+        if (pathSegments.length > 0 && hidden?.has(name)) continue;
         const childPath = join(currentDir, name);
         const childSegments = [...pathSegments, name];
 
@@ -3287,12 +3298,13 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   ): Promise<void> {
     try {
       const entries = await listSubdirectories(currentDir);
+      const hidden = this.#hiddenModels();
 
       for (const name of entries) {
         const childPath = join(currentDir, name);
 
         if (looksLikeModelId(name)) {
-          if (pathSegments.length < 1) continue;
+          if (pathSegments.length < 1 || hidden?.has(name)) continue;
           const dataNameDir = join(childPath, targetDataName);
           try {
             const stat = await Deno.stat(dataNameDir);
@@ -3343,8 +3355,11 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   ): void {
     try {
       const entries = listSubdirectoriesSync(currentDir);
+      // as collectAllData
+      const hidden = renames === undefined ? this.#hiddenModels() : undefined;
 
       for (const name of entries) {
+        if (pathSegments.length > 0 && hidden?.has(name)) continue;
         const childPath = join(currentDir, name);
         const childSegments = [...pathSegments, name];
 

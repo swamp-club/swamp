@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { setRefusedDefinitions } from "./refused_definitions.ts";
 import {
   assert,
   assertEquals,
@@ -4678,4 +4679,97 @@ Deno.test("CatalogStore.hasSettledVersion: true only for a settled row of that v
     store.hasSettledVersion("", "test-model", "model-001", "my-data", version);
   assertEquals([settled(1), settled(2), settled(3)], [true, false, false]);
   store.close();
+});
+
+Deno.test("CatalogStore: reads that answer a user leave out the data of a refused create, those that keep the catalog do not, and it is back once the refusal is gone (swamp-club#6615)", async () => {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp-catalog-refused-" });
+  const store = new CatalogStore(join(repoDir, "_catalog.db"), { repoDir });
+  try {
+    const refused = "46407732-d828-4573-a35b-d95c86faa7ef";
+    // the refused one is written last, so a read that takes the newest meets it
+    store.upsert(makeRow({ model_id: "kept", data_type: "kept" }));
+    store.upsert(makeRow({ model_id: refused, data_type: "refused" }));
+    const reads = async (): Promise<Record<string, string[]>> => {
+      const name = "test-model-name";
+      const order = { direction: "desc", tagKey: null } as const;
+      const ids = (rows: Iterable<{ model_id: string }>) =>
+        [...rows].map((row) => row.model_id).sort();
+      using snapshot = await store.acquireReadSnapshot();
+      const sorted = (source: CatalogStore | NonNullable<typeof snapshot>) =>
+        ids([...source.iterateSorted("", [], order)].map(({ row }) => row));
+      return {
+        iterate: ids(store.iterate()),
+        filtered: ids(store.iterateFiltered("version = ?", [1])),
+        sorted: sorted(store),
+        snapshotIterate: ids(snapshot!.iterate()),
+        snapshotFiltered: ids(snapshot!.iterateFiltered("version = ?", [1])),
+        snapshotSorted: sorted(snapshot!),
+        owners: ids(store.recordedOwners(name, "")),
+        ownersById: ids(store.recordedOwners(refused, "")),
+        byModelName: ids(store.ownersByModelName(name, "my-data", "")),
+        bySpec: ids(store.findLatestRowsBySpecName(name, "result")),
+        bySpecInNamespace: ids(
+          store.findLatestRowsBySpecName(name, "result", ""),
+        ),
+        latest: [store.findLatestRow(name, "my-data")?.model_id ?? "none"],
+        distinct: store.distinctValues("data_type"),
+      };
+    };
+    const maintained = () =>
+      [...store.iterateNamespace("")].map((row) => row.model_id).sort();
+    const before = await reads();
+    assertEquals(before.latest, [refused]);
+    assertEquals(before.iterate, [refused, "kept"]);
+
+    const ids = new Set([refused]);
+    setRefusedDefinitions(repoDir, "", { ids, withoutData: ids });
+    const hidden = await reads();
+    for (const [read, answer] of Object.entries(hidden)) {
+      assertEquals(answer, read === "ownersById" ? [] : ["kept"], read);
+    }
+    assertEquals(maintained(), [refused, "kept"]);
+
+    // its data landed, so it is everyone's: only its definition is refused
+    setRefusedDefinitions(repoDir, "", { ids, withoutData: new Set() });
+    assertEquals(await reads(), before);
+  } finally {
+    setRefusedDefinitions(repoDir, "", {
+      ids: new Set(),
+      withoutData: new Set(),
+    });
+    store.close();
+    await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("CatalogStore: data of a refused create is left out in its own namespace only (swamp-club#6615)", async () => {
+  const repoDir = await Deno.makeTempDir();
+  const store = new CatalogStore(join(repoDir, "catalog.db"), { repoDir });
+  const none = { ids: new Set<string>(), withoutData: new Set<string>() };
+  try {
+    for (const namespace of ["infra", "apps"]) {
+      store.upsert(
+        makeRow({ namespace, model_id: "same", data_type: namespace }),
+      );
+    }
+    const ids = new Set(["same"]);
+    setRefusedDefinitions(repoDir, "infra", { ids, withoutData: ids });
+    setRefusedDefinitions(repoDir, "apps", none);
+    const name = "test-model-name";
+    assertEquals([...store.iterate()].map((row) => row.namespace), ["apps"]);
+    assertEquals(store.distinctValues("data_type"), ["apps"]);
+    assertEquals(store.findLatestRow(name, "my-data", "infra"), null);
+    assertEquals(
+      store.findLatestRow(name, "my-data", "apps")?.namespace,
+      "apps",
+    );
+    assertEquals(store.recordedOwners(name, "infra"), []);
+    assertEquals(store.recordedOwners(name, "apps").length, 1);
+    assertEquals(store.ownersByModelName(name, "my-data", "infra"), []);
+    assertEquals(store.ownersByModelName(name, "my-data", "apps").length, 1);
+  } finally {
+    setRefusedDefinitions(repoDir, "infra", none);
+    store.close();
+    await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+  }
 });

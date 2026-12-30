@@ -90,7 +90,8 @@ export function createOutboxCommitSink(
         await outbox.prepare(preparation);
       },
       settle: (keys) => removeOwing(keys, (owing) => outbox.settle(owing)),
-      discard: (keys) => removeOwing(keys, (owing) => outbox.discard(owing)),
+      discard: (keys, refusal) =>
+        removeOwing(keys, (owing) => outbox.discard(owing, refusal)),
       abandon: (keys) => outbox.abandon(keys),
       queue: (keys) => outbox.markState(keys, "offline"),
       landedSeq: (namespace, partition, txnId) =>

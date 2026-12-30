@@ -83,6 +83,7 @@ import {
   OUTBOX_RETRY_BOUND_MS,
   type OutboxKey,
   type OutboxPreparation,
+  type OutboxRefusal,
   sweepMayOverlap,
   type SweepState,
 } from "../../domain/datastore_v3/commit_outbox.ts";
@@ -257,7 +258,10 @@ export interface SinkOutbox {
   /** Removes the entries of commits that landed; need not be fsynced. */
   settle(keys: readonly OutboxKey[]): Promise<void>;
   /** Removes entries the unit gave up; fsynced, since the failure was reported. */
-  discard(keys: readonly OutboxKey[]): Promise<void>;
+  discard(
+    keys: readonly OutboxKey[],
+    refusal?: OutboxRefusal,
+  ): Promise<void>;
   /**
    * marks entries the unit gave up, fsynced, before they are discarded:
    * recovery never lands a marked entry
@@ -312,6 +316,8 @@ export interface CommitLogUnitOptions {
   readonly fenceNow?: () => number | undefined;
   /** absent only where no unit creates an auto-definition */
   readonly definitionNames?: DefinitionNames;
+  /** why no data may be recorded under a behavior, by its id */
+  readonly dataRefusal?: (modelId: string) => Error | undefined;
   /**
    * a forwarded section's keys: its append runs under them rather than queueing
    * behind itself on a lock it holds
@@ -1039,6 +1045,7 @@ export function createCommitLogUnitOfWork(
             options,
             outbox,
             [...dropped, ...pending.filter((other) => runRank(other) === 1)],
+            error,
           );
           if (lost !== undefined && unconfirmed === undefined) {
             unconfirmed = {
@@ -1390,7 +1397,7 @@ export function createCommitLogUnitOfWork(
           error instanceof CommitRejectedError ||
           (putsDefinition(group) && isNameRefusal(error))
         ) {
-          await discardEntries(options, own, [group]);
+          await discardEntries(options, own, [group], error);
         }
         throw error;
       }
@@ -1909,6 +1916,14 @@ async function appendGroupIn(
         `than ${OUTBOX_RETRY_BOUND_DAYS} days; it was dropped`,
     );
   }
+  const { identity } = group.partition;
+  const refusal = identity.kind === "model" &&
+      group.changes.some((change) =>
+        "op" in change && change.op.kind === "data-version"
+      )
+    ? options.dataRefusal?.(identity.id)
+    : undefined;
+  if (refusal !== undefined) throw refusal;
   const outbox = options.sink.outbox;
   // Read before any content is stored or refreshed: a sweep that starts,
   // deletes and ends before the entry is prepared moves the epoch.
@@ -2697,6 +2712,14 @@ export function failedReachingStorage(error: unknown): boolean {
     storagePhaseErrors.has(error) && isNetworkFailure(error);
 }
 
+/** kept with a discarded create, so what it left is not found by its name */
+function nameRefusalOf(error: unknown): OutboxRefusal | undefined {
+  if (!(error instanceof CommitRejectedError) || !isNameRefusal(error)) {
+    return undefined;
+  }
+  return { reason: error.message, code: error.reason };
+}
+
 /**
  * each entry is marked abandoned, fsynced, then removed; a failed removal is
  * retried at close and recovery drops a marked entry meanwhile; resolves with
@@ -2706,6 +2729,7 @@ async function discardEntries(
   options: CommitLogUnitOptions,
   unitOutbox: UnitOutbox,
   groups: readonly Group[],
+  refusedBy?: unknown,
 ): Promise<
   { readonly reason: unknown; readonly groups: readonly Group[] } | undefined
 > {
@@ -2732,7 +2756,7 @@ async function discardEntries(
     }
   }
   try {
-    await outbox.discard(keys);
+    await outbox.discard(keys, nameRefusalOf(refusedBy));
     return undefined;
   } catch (error) {
     if (marked) {

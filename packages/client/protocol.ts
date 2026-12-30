@@ -1493,6 +1493,21 @@ export type ModelMethodRunEvent =
     definitionName: string;
     definitionPath: string;
   }
+  | {
+    /** a definition the datastore had refused is sent again, under its own id */
+    kind: "definition_brought_back";
+    definitionName: string;
+    modelId: string;
+    recordedAt?: string;
+    message: string;
+  }
+  | {
+    /** created offline under a name whose earlier create was refused */
+    kind: "definition_refused_before";
+    definitionName: string;
+    modelId: string;
+    message: string;
+  }
   | { kind: "global_args_updated"; definitionName: string }
   | {
     kind: "definition_tags_not_applied";

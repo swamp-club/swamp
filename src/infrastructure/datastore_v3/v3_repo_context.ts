@@ -23,6 +23,8 @@
  * the process's hold on the writer lock
  */
 
+import { dataRecordersOf } from "./data_recorders.ts";
+import { refusedCreateRecovery } from "./refused_create_recovery.ts";
 import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
 import { clearServeUnreachableLatches } from "./serve_datastore_client.ts";
 import { bindRenewalUnanswered } from "./explicit_model_leases.ts";
@@ -135,6 +137,7 @@ import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import { catalogNamesOfCommit } from "../../domain/datastore_v3/name_history_replay.ts";
 import { OpenWorkElsewhereError } from "../../domain/datastore/datastore_sync_service.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
+import { refreshRefusedDefinitions } from "./refused_definitions_refresh.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import type { DirtyNamePin } from "./v3_catalog.ts";
 import {
@@ -2859,6 +2862,7 @@ async function recoverV3Outbox(
     throw error;
   }
   repoState().outboxRecoveredAt.set(store, fence);
+  await refreshRefusedDefinitions(handle);
 }
 
 function errorMessage(error: unknown): string {
@@ -3084,6 +3088,8 @@ export async function v3RepositoryFactoryConfig(
     | "unreadableContent"
     | "fetchForeignContent"
     | "hydrateFile"
+    | "refusedCreates"
+    | "dataRecorders"
   >
 > {
   if (
@@ -3205,6 +3211,8 @@ export async function v3RepositoryFactoryConfig(
       otherWriter.pid,
     );
   }
+  // after the recovery and catch-up, which change what is refused and what landed
+  await refreshRefusedDefinitions(handle);
   const unreadableContent = unreadableContentLookup(repoDir, handle.readModel);
   const lazy = repoState().lazyCheckouts.get(handleKey(repoDir, config))?.lazy;
   const hydrateOwed = lazy !== undefined ? v3OwedFileHook(lazy) : undefined;
@@ -3217,6 +3225,11 @@ export async function v3RepositoryFactoryConfig(
         heldByServe: () => repoState().serveHolds.has(resolve(config.path)),
       }),
     catalogStore: handle.catalogStore,
+    dataRecorders: dataRecordersOf(handle),
+    refusedCreates: refusedCreateRecovery(handle, {
+      offline: () => serveOfflineAt(config.path) !== undefined,
+      refresh: () => refreshRefusedDefinitions(handle),
+    }),
     // a read of a record the read model could not materialise fails loudly
     unreadableContent,
     // another namespace's row is read from its own cache root in this checkout,

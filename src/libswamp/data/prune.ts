@@ -21,7 +21,10 @@ import {
   DefaultDataLifecycleService,
   type IsModelLive,
   type OrphanedDataInfo,
+  type OrphanLeftOut,
   type OrphanReclamationResult,
+  type RecordersOf,
+  splitByRecorder,
 } from "../../domain/data/data_lifecycle_service.ts";
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
 import { resolveDurableWrites } from "../../domain/datastore/datastore_config.ts";
@@ -64,10 +67,12 @@ export interface DataPrunePreviewItem {
   dataNames: string[];
   versionCount: number;
   bytesReclaimed: number;
+  recordedBy?: string[];
 }
 
 export interface DataPrunePreview {
   items: DataPrunePreviewItem[];
+  leftOut: OrphanLeftOut[];
 }
 
 export interface DataPruneData {
@@ -83,7 +88,10 @@ export interface DataPruneData {
     dataNames: string[];
     versionCount: number;
     bytesReclaimed: number;
+    recordedBy?: string[];
   }>;
+  /** absent from a serve that does not tell whose data it is */
+  leftOut?: OrphanLeftOut[];
   walPagesTotal: number;
   walPagesCheckpointed: number;
 }
@@ -95,13 +103,17 @@ export type DataPruneEvent =
 
 export interface DataPruneInput {
   dryRun: boolean;
+  /** also data others recorded, or may have, and what is kept of refused work */
+  includeOthers?: boolean;
 }
 
 export interface DataPruneDeps {
   findOrphanedData: () => Promise<OrphanedDataInfo[]>;
   deleteOrphanedData: (opts: {
     dryRun: boolean;
+    includeOthers?: boolean;
   }) => Promise<OrphanReclamationResult>;
+  recordersOf?: RecordersOf;
   compactCatalog?: () => {
     walPagesTotal: number;
     walPagesCheckpointed: number;
@@ -114,6 +126,7 @@ export function createDataPruneDeps(
   datastoreResolver?: DatastorePathResolver,
   injectedDataRepo?: FileSystemUnifiedDataRepository,
   injectedDefinitionRepo?: YamlDefinitionRepository,
+  recordersOf?: RecordersOf,
 ): DataPruneDeps {
   const dsPath = (subdir: string): string | undefined =>
     datastoreResolver?.resolvePath(subdir);
@@ -264,7 +277,10 @@ export function createDataPruneDeps(
       service.deleteOrphanedData({
         isModelLive: isModelLive(),
         dryRun: opts.dryRun,
+        recordersOf,
+        includeOthers: opts.includeOthers,
       }),
+    recordersOf,
     compactCatalog: () => catalogStore.checkpoint(),
   };
 }
@@ -272,17 +288,24 @@ export function createDataPruneDeps(
 export async function dataPrunePreview(
   ctx: LibSwampContext,
   deps: DataPruneDeps,
+  includeOthers = false,
 ): Promise<DataPrunePreview> {
   ctx.logger.debug`Finding orphaned data`;
-  const orphans = await deps.findOrphanedData();
+  const { taken, leftOut } = await splitByRecorder(
+    await deps.findOrphanedData(),
+    deps.recordersOf,
+    includeOthers,
+  );
   return {
-    items: orphans.map((item) => ({
+    leftOut,
+    items: taken.map((item) => ({
       type: item.type.toDirectoryPath(),
       modelId: item.modelId,
       modelName: item.modelName,
       dataNames: item.dataNames,
       versionCount: item.versionCount,
       bytesReclaimed: item.bytesReclaimed,
+      ...(item.recordedBy === undefined ? {} : { recordedBy: item.recordedBy }),
     })),
   };
 }
@@ -299,7 +322,10 @@ export async function* dataPrune(
       (async function* () {
         yield { kind: "collecting" } as const;
 
-        const result = await deps.deleteOrphanedData({ dryRun: input.dryRun });
+        const result = await deps.deleteOrphanedData({
+          dryRun: input.dryRun,
+          includeOthers: input.includeOthers ?? false,
+        });
 
         const compact = !input.dryRun ? deps.compactCatalog?.() : undefined;
 
@@ -312,6 +338,7 @@ export async function* dataPrune(
             bytesReclaimed: result.bytesReclaimed,
             dryRun: result.dryRun,
             reclaimedModels: result.reclaimedModels,
+            leftOut: result.leftOut,
             walPagesTotal: compact?.walPagesTotal ?? 0,
             walPagesCheckpointed: compact?.walPagesCheckpointed ?? 0,
           },

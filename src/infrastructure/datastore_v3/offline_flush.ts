@@ -48,6 +48,7 @@ import {
   UNREADABLE_DEFINITION_CODE,
   UNREADABLE_MOVED_CODE,
 } from "../../domain/datastore_v3/rejected_write.ts";
+import { isNameRefusal } from "../../domain/definitions/definition_name_taken.ts";
 import type { DataMetadata } from "../../domain/data/data_metadata.ts";
 import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import {
@@ -1075,6 +1076,9 @@ async function flushEntryIn(
           reason: error.message,
           ...(error.reason === RUN_INITIATOR_MISMATCH_REASON
             ? { code: RUN_INITIATOR_MISMATCH_CODE }
+            // what tells a create whose name is taken from one stopped otherwise
+            : isNameRefusal(error)
+            ? { code: error.reason }
             : {}),
         };
       }

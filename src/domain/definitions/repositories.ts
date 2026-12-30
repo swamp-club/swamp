@@ -147,6 +147,9 @@ export interface DefinitionRepository {
    */
   saveCreated?(type: ModelType, definition: Definition): Promise<void>;
 
+  /** why nothing may run under the definition with this id */
+  runRefusal?(id: string): Error | undefined;
+
   /**
    * a name the definition does not have yet is committed before its file is
    * written: DefinitionNameTakenError when another definition holds it, and no

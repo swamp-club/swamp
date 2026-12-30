@@ -183,6 +183,12 @@ export function partitionOf(identity: AggregateIdentity): PartitionKey {
 /** every run partition key sorts at or after `from` and before `to` */
 export const RUN_PARTITION_RANGE = { from: "run--", to: "run-." } as const;
 
+/** every partition key of a behavior's data, sorted as the runs' are */
+export const MODEL_PARTITION_RANGE = {
+  from: "model--",
+  to: "model-.",
+} as const;
+
 /** every auto-definition partition key, sorted as the runs' are */
 export const DEFINITION_PARTITION_RANGE = {
   from: "definition--",

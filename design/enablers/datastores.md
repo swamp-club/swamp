@@ -750,6 +750,24 @@ wrote.
 Groups with no live definition are removed by the definition-free `delete(type, modelId,
 dataName)`, which deletes all versions on disk and their catalog rows.
 
+**Where a team shares the datastore, a prune leaves out others' data**
+(swamp-club#6615) and lists it under `leftOut`, with the exit code still 0. The
+log knows which member forwarded each record (`dataRecordersOf`):
+
+- A member takes what only they recorded, whether the prune runs in their
+  checkout or on serve. On serve's own host, that is what serve recorded itself.
+- An unknown writer counts as someone else.
+- Data under a create this checkout had refused is left out too, on any v3
+  datastore: a later run may bring it back.
+- `--include-others` takes all of it, for everyone. Data of a refused create
+  that never reached the datastore is not orphaned but hidden, so no prune takes
+  it: its files stay until a full rebuild of the read model.
+
+A team means the checkout writes through serve, serve answers the request, or
+the datastore is claimed. Without one nothing is left out, and an older serve
+prunes as it did before; the CLI warns when a serve does not say what it left
+out.
+
 Reclamation is irreversible and based on inference: a definition can be briefly
 absent during a branch switch or migration. So prune runs only when invoked,
 asks for confirmation by default, and offers `--dry-run` for a preview on the
@@ -1100,9 +1118,10 @@ that reads only the cache would treat the name as new.
   behavior keeps its id and is no orphan. `behavior get` reports the same
   error for a missed name or id. The catalog is local, so this sees only data
   the checkout has pulled; recovery is the primary path. On v3, where
-  `reconnect` refuses, the message names only `swamp data prune`
-  (`orphansReconnectable`). While a definition file cannot be read, the
-  definition may be in it, so the message names the files and suggests neither
+  `reconnect` refuses (`orphansReconnectable`), the message warns against
+  `swamp data prune` until the reader knows whose data it is, and points at the
+  dry run, which names who recorded it. While a definition file cannot be read,
+  the definition may be in it, so the message names the files and suggests neither
   (`unreadableDefinitions`).
 - **A first run locks what it created**: a direct run whose definition did not
   exist creates it, or adopts the one another run just created, under the
@@ -4080,6 +4099,58 @@ under the member's name, a user's behavior may already be called `leases` or
 `pending`, and recovery after a crash must not drop a grant because a behavior
 has its name. Any other type, one added later included, is judged against every
 type. A rules test ties the list to the lookups in the source.
+
+**What a refused create leaves** (swamp-club#6615). A create that a run queued,
+offline or before a crash, can be refused for good after its files are in the
+checkout. The outbox records each one in `outbox_refused_creates`, in the
+transaction that rejects or discards the entry:
+
+- **Refused**: another behavior has the name, or an admin discarded it.
+- **Stopped**: rejected for any other reason that is not retried.
+- A moved head or a sequence gap records nothing: the definition is in the log.
+
+`refreshRefusedDefinitions` reads the set after every outbox recovery and
+catch-up, from the outbox and this checkout's copy of the log, never from
+storage or serve. Without refusals it is one lookup in the outbox. What each id
+gets:
+
+| The id | In lookups | A run by its name |
+|---|---|---|
+| Refused, no data in the log | Hidden: definition file, data, runs | Uses the holder of the name, or makes a new behavior |
+| Refused, data in the log, name free | The data is shown, the definition is not | Online: saves the definition first, then runs, and says `Brought back`. Offline: refused |
+| Refused, data in the log, name taken | The data is shown, the definition is not | Uses the holder of the name |
+| Stopped | Shown | Refused (`definition_create_refused`), with the reason and the way out |
+
+- **Bringing back** uses the content swamp last queued for that id, with the
+  run's arguments on top, never the file as it stands. A file that matches
+  nothing queued was edited, so the run is refused and names the file.
+- A definition the log has ever had is not brought back: it was deleted.
+- **No data without a definition.** A data commit under a refused or stopped id
+  is refused before it is written or queued, whatever asked for it.
+- An offline create of a name this checkout had refused before still runs, with a
+  warning that it may be refused too.
+- The hidden data is left out of catalog reads, of the walks over data files and
+  of the lists of runs. Upkeep still sees it: rebuilds, and the reaper by run id.
+- The set is kept per checkout and namespace: one namespace's refresh says
+  nothing of another's.
+- `catalog_refused_reads_rules_test.ts` lists every catalog query, every caller
+  of a shared one and every definition read, and whether it leaves these out.
+
+Limits:
+
+- The leftover files stay on disk, hidden. Nothing deletes them on purpose: the
+  lookups do not need it, and it would be the one step that deletes a member's
+  files. A full rebuild of the read model removes them, as it does any file no
+  commit owns.
+- That rebuild also removes a leftover someone edited by hand. The edit is lost;
+  the content swamp queued stays in the outbox.
+- An older swamp in the same checkout sees the leftovers, and can still record
+  data under them.
+- `doctor datastores` lists data a member recorded under an id whose definition
+  never landed, and who can bring it back. Where `models/` is not in the
+  datastore, it lists only what this checkout had refused, since another
+  checkout's `models/` may hold the id.
+- Lookups on serve are unchanged: only a member's checkout holds refused creates.
 
 A definition whose name cannot be a file name is stored under its id, so only
 its content says the name. The check reads the newest committed content of all of

@@ -325,6 +325,31 @@ Deno.test("modelMethodRun: a name that now resolves to another definition than t
   assertEquals(locked.at(-1)?.kind, "completed");
 });
 
+Deno.test("modelMethodRun: a behavior named whose create the datastore refused for good does not run (swamp-club#6615)", async () => {
+  const definition = createTestDefinition("test-model", "run");
+  const deps = createTestDeps(definition, createTestModelDef("run"));
+  let executed = false;
+  deps.createExecutionService = () => {
+    executed = true;
+    return createFakeExecutionService();
+  };
+  deps.definitionRepo.runRefusal = (id) =>
+    id === definition.id ? new UserError("refused for good") : undefined;
+  await assertRejects(
+    () =>
+      collect(
+        modelMethodRun(
+          createLibSwampContext(),
+          deps,
+          createTestInput("test-model", "run"),
+        ),
+      ),
+    UserError,
+    "refused for good",
+  );
+  assertEquals(executed, false);
+});
+
 Deno.test("modelMethodRun yields error for unknown model type", async () => {
   const definition = createTestDefinition("test-model", "run");
   const deps = createTestDeps(definition, undefined);

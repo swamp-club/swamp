@@ -87,6 +87,7 @@ import {
   requireInitializedRepoReadOnly,
   requireInitializedRepoUnlocked,
   resolveDatastoreForRepo,
+  v3LocationOf,
   waitForPerModelLocks,
 } from "../repo_context.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
@@ -465,6 +466,9 @@ async function createDoctorDatastoresDeps(
           return await inspectBehaviorNames({
             repoDir,
             datastoreConfig: config,
+            location: await v3LocationOf(
+              await resolveDatastoreForRepo(repoDir),
+            ),
           });
         },
         // the checkout's own copy only.

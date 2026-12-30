@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type {
+  DataPruneData,
   DataPruneEvent,
   DataPrunePreview,
 } from "../../libswamp/data/prune.ts";
@@ -36,6 +37,7 @@ class LogDataPruneRenderer implements Renderer<DataPruneEvent> {
         logger.info`Looking for orphaned data to reclaim`;
       },
       completed: (e) => {
+        renderDataPruneLeftOut(e.data.leftOut ?? []);
         if (e.data.dryRun) {
           logger
             .info`Prune dry run: would reclaim ${e.data.modelsReclaimed} orphaned behavior(s), ${e.data.dataEntriesReclaimed} data entries, ${e.data.versionsDeleted} versions (${e.data.bytesReclaimed} bytes)`;
@@ -73,6 +75,8 @@ class JsonDataPruneRenderer implements Renderer<DataPruneEvent> {
             bytesReclaimed: e.data.bytesReclaimed,
             dryRun: e.data.dryRun,
             reclaimedModels: e.data.reclaimedModels,
+            // absent, not empty, from a serve that never asked whose data it is
+            leftOut: e.data.leftOut,
             walPagesTotal: e.data.walPagesTotal,
             walPagesCheckpointed: e.data.walPagesCheckpointed,
           },
@@ -117,6 +121,7 @@ export function renderDataPrunePreview(
         orphanedVersionCount: totalVersions,
         orphanedBytes: totalBytes,
         orphanedModels: preview.items,
+        leftOut: preview.leftOut,
       },
       null,
       2,
@@ -127,8 +132,48 @@ export function renderDataPrunePreview(
       .info`Prune preview: ${preview.items.length} orphaned behavior(s) with no live definition`;
     for (const item of preview.items) {
       const name = item.modelName ? `${item.modelName} ` : "";
+      if (item.recordedBy === undefined) {
+        logger
+          .info`  ${name}(${item.type}/${item.modelId}): ${item.dataNames.length} data entries, ${item.versionCount} versions, ${item.bytesReclaimed} bytes`;
+      } else {
+        logger
+          .info`  ${name}(${item.type}/${item.modelId}): ${item.dataNames.length} data entries, ${item.versionCount} versions, ${item.bytesReclaimed} bytes, recorded by ${
+          item.recordedBy.join(", ")
+        }`;
+      }
+    }
+    renderDataPruneLeftOut(preview.leftOut);
+  }
+}
+
+/** a serve that says nothing of what it left out never asked whose data it was */
+export function prunedByOlderServe(
+  data: Partial<DataPruneData>,
+): string | undefined {
+  if (data.leftOut !== undefined || !data.modelsReclaimed) return undefined;
+  return `The server does not tell whose data it prunes, so this ` +
+    (data.dryRun ? "would include" : "may have included") +
+    ` data others recorded. Upgrade the server to leave that out.`;
+}
+
+export function renderDataPruneLeftOut(
+  leftOut: DataPrunePreview["leftOut"],
+): void {
+  if (leftOut.length === 0) return;
+  const logger = getSwampLogger(["data", "prune"]);
+  logger
+    .warn`Left out ${leftOut.length} orphaned behavior(s) with data in the datastore that others recorded, or whose behavior this checkout had refused. Ask whoever recorded it before you reclaim it with --include-others:`;
+  for (const item of leftOut) {
+    const at = `${item.type}/${item.modelId}`;
+    const which = item.modelName ? `${item.modelName} (${at})` : at;
+    if (item.reason === "refused_create") {
       logger
-        .info`  ${name}(${item.type}/${item.modelId}): ${item.dataNames.length} data entries, ${item.versionCount} versions, ${item.bytesReclaimed} bytes`;
+        .warn`  ${which}: ${item.versionCount} versions. Its behavior was refused from this checkout, and running its name here may bring it back`;
+    } else {
+      logger
+        .warn`  ${which}: ${item.versionCount} versions, recorded by ${
+        item.recordedBy.join(", ")
+      }`;
     }
   }
 }

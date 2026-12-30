@@ -73,6 +73,8 @@ export interface DirectRunIndexDeps {
   ): Promise<ReadonlyMap<string, OutputSummary>>;
   /** moves when records may have been rewound under the names they had */
   generation(): Promise<string | undefined>;
+  /** definitions whose runs are never shown, asked at every read */
+  hidden?(): ReadonlySet<string> | undefined;
   now?: () => number;
   waitMs?: number;
 }
@@ -154,8 +156,11 @@ export class DirectRunIndex {
   ): Promise<DirectRuns> {
     signal?.throwIfAborted();
     const done = await this.#within(this.refresh(), sinceMs, signal);
+    const hidden = this.#deps.hidden?.();
     return {
-      runs: this.#newest,
+      runs: hidden === undefined
+        ? this.#newest
+        : this.#newest.filter(({ group }) => !hidden.has(group.definitionId)),
       state: done
         ? "current"
         : this.#completeSinceMs <= sinceMs

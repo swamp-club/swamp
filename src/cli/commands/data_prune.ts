@@ -28,7 +28,9 @@ import {
 } from "../../libswamp/data/prune.ts";
 import {
   createDataPruneRenderer,
+  prunedByOlderServe,
   renderDataPruneCancelled,
+  renderDataPruneLeftOut,
   renderDataPrunePreview,
 } from "../../presentation/renderers/data_prune.ts";
 import {
@@ -66,6 +68,8 @@ export const dataPruneCommand = withRemoteOptions(
         "Unlike `data gc` (which enforces each behavior's declared lifetime and\n" +
         "version-cap), prune removes data left behind when a behavior definition is\n" +
         "deleted or migrated away. Deletion is irreversible; use --dry-run first.\n\n" +
+        "Where a team shares the datastore, data that others recorded, or may have, is\n" +
+        "left out and listed. --include-others reclaims it too, for everyone.\n\n" +
         "Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes\n" +
         'this command reports (match on "code", not the message):\n\n' +
         "    definitions_unreadable  A definition or workflow file that may own the data is empty, missing from an installed extension, has lost its jobs section or cannot be read; nothing was deleted",
@@ -84,6 +88,10 @@ export const dataPruneCommand = withRemoteOptions(
       "Repository directory (env: SWAMP_REPO_DIR)",
     )
     .option("--dry-run", "Show what would be reclaimed without deleting")
+    .option(
+      "--include-others",
+      "Also reclaim data others recorded, or may have, and data in the datastore whose behavior this checkout had refused",
+    )
     .option("-y, --yes", "Skip confirmation prompt")
     .option("-f, --force", "Skip confirmation prompt (alias for --yes)"),
 ).action(async function (options: AnyOptions) {
@@ -99,7 +107,10 @@ export const dataPruneCommand = withRemoteOptions(
       { server, token },
       {
         type: "data.prune",
-        payload: { dryRun: !!options.dryRun },
+        payload: {
+          dryRun: !!options.dryRun,
+          ...(options.includeOthers ? { includeOthers: true } : {}),
+        },
       },
       DataPruneReplySchema,
     );
@@ -108,6 +119,8 @@ export const dataPruneCommand = withRemoteOptions(
       kind: "completed",
       data: response.data as unknown as DataPruneData,
     });
+    const warning = prunedByOlderServe(response.data as Partial<DataPruneData>);
+    if (warning !== undefined) cliCtx.logger.warn(warning);
     return;
   }
 
@@ -137,15 +150,18 @@ export const dataPruneCommand = withRemoteOptions(
         datastoreResolver,
         repoContext.unifiedDataRepo,
         repoContext.definitionRepo,
+        repoContext.dataRecorders?.(),
       );
+      const includeOthers = !!options.includeOthers;
 
       if (
         cliCtx.outputMode === "log" && !options.yes && !options.force &&
         !options.dryRun
       ) {
-        const preview = await dataPrunePreview(ctx, deps);
+        const preview = await dataPrunePreview(ctx, deps, includeOthers);
         if (preview.items.length === 0) {
           beginOutcome();
+          renderDataPruneLeftOut(preview.leftOut);
           console.log("No orphaned data to reclaim.");
           return;
         }
@@ -163,7 +179,7 @@ export const dataPruneCommand = withRemoteOptions(
 
       const renderer = createDataPruneRenderer(cliCtx.outputMode);
       await consumeStream(
-        dataPrune(ctx, deps, { dryRun: !!options.dryRun }),
+        dataPrune(ctx, deps, { dryRun: !!options.dryRun, includeOthers }),
         holdFromOutcome(renderer.handlers()),
       );
     },

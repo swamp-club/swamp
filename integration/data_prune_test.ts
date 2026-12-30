@@ -23,6 +23,12 @@
  * model search
  */
 
+import { Command } from "@cliffy/command";
+import { configure } from "@logtape/logtape";
+import { textFormatter } from "../src/infrastructure/logging/log_format.ts";
+import { renderDataPruneLeftOut } from "../src/presentation/renderers/data_prune.ts";
+import { dataPruneCommand } from "../src/cli/commands/data_prune.ts";
+import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { dirname, join, relative } from "@std/path";
 import { ensureDir } from "@std/fs";
@@ -1370,4 +1376,108 @@ Deno.test("Data Prune: in a source loaded whole, a file without jobs in a dot-fo
 
     assertEquals(await deps.findOrphanedData(), []);
   });
+});
+
+Deno.test("data prune: a server that does not say what it left out is warned about, one that does is not (swamp-club#6615)", async () => {
+  const pruneAgainst = async (reply: Record<string, unknown>) => {
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) => {
+        const { socket, response } = Deno.upgradeWebSocket(req);
+        socket.onmessage = (event) => {
+          const { type, id } = JSON.parse(event.data as string);
+          const payload = {
+            data: {
+              modelsReclaimed: 1,
+              dataEntriesReclaimed: 1,
+              versionsDeleted: 1,
+              bytesReclaimed: 1,
+              dryRun: false,
+              reclaimedModels: [],
+              walPagesTotal: 0,
+              walPagesCheckpointed: 0,
+              ...reply,
+            },
+          };
+          socket.send(JSON.stringify({ type, id, payload }));
+        };
+        return response;
+      },
+    );
+    const logs: string[] = [];
+    await configure({
+      sinks: { capture: ({ message }) => logs.push(message.join("")) },
+      loggers: [
+        { category: [], lowestLevel: "warning", sinks: ["capture"] },
+        { category: ["logtape", "meta"], lowestLevel: "fatal", sinks: [] },
+      ],
+      reset: true,
+    });
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await new Command()
+        .globalOption("--json", "JSON output")
+        .command("prune", dataPruneCommand)
+        .parse([
+          "prune",
+          "--json",
+          "--server",
+          `ws://127.0.0.1:${server.addr.port}`,
+          "--token",
+          "test.token",
+        ]);
+    } finally {
+      console.log = originalLog;
+      await initializeLogging({ _reset: true });
+      await server.shutdown();
+    }
+    return logs.join("\n").includes("does not tell whose data it prunes");
+  };
+  assertEquals(await pruneAgainst({}), true);
+  assertEquals(await pruneAgainst({ leftOut: [] }), false);
+});
+
+Deno.test("data prune: each thing it leaves out is one line saying whose it is, without quoted prose (swamp-club#6615)", async () => {
+  const logs: string[] = [];
+  const format = textFormatter();
+  await configure({
+    sinks: { capture: (record) => logs.push(format(record).trimEnd()) },
+    loggers: [
+      { category: [], lowestLevel: "info", sinks: ["capture"] },
+      { category: ["logtape", "meta"], lowestLevel: "fatal", sinks: [] },
+    ],
+    reset: true,
+  });
+  const item = {
+    type: ModelType.create("test/left"),
+    modelName: "job",
+    dataNames: ["out"],
+    versionCount: 2,
+    bytesReclaimed: 1,
+  };
+  try {
+    renderDataPruneLeftOut(
+      [
+        {
+          ...item,
+          modelId: "a",
+          reason: "recorded_by_others",
+          recordedBy: ["user:bob"],
+        },
+        {
+          ...item,
+          modelId: "b",
+          reason: "refused_create",
+          recordedBy: ["user:ann"],
+        },
+      ] as unknown as Parameters<typeof renderDataPruneLeftOut>[0],
+    );
+  } finally {
+    await initializeLogging({ _reset: true });
+  }
+  assertEquals(logs.length, 3);
+  assertStringIncludes(logs[0], "Left out 2 orphaned behavior(s)");
+  assertStringIncludes(logs[1], 'versions, recorded by "user:bob"');
+  assertStringIncludes(logs[2], "2 versions. Its behavior was refused");
 });

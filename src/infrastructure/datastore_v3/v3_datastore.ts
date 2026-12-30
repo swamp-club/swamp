@@ -18,6 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  refusedDefinitionsOf,
+  runRefusalOf,
+} from "../persistence/refused_definitions.ts";
+import { refreshRefusedDefinitions } from "./refused_definitions_refresh.ts";
+import {
   type FinishedName,
   finishedNameChanges,
   finishedNames,
@@ -784,6 +789,8 @@ function randomShardPrefix(): string {
 }
 
 export interface V3Datastore {
+  /** the checkout, by its real path */
+  readonly repoDir: string;
   readonly datastorePath: string;
   readonly commitsDbPath: string;
   readonly commitStore: SqliteCommitStore;
@@ -1367,7 +1374,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   const catalogStore = withSyncSpan(
     "swamp.datastore.v3.open.catalog",
     {},
-    () => new CatalogStore(v3CatalogPath(repoDir)),
+    () => new CatalogStore(v3CatalogPath(repoDir), { repoDir }),
   );
   const readModel = withSyncSpan(
     "swamp.datastore.v3.open.read_model",
@@ -1486,15 +1493,31 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         resendOutbox: async (signal) => {
           const fence = v3WriterFence(dirname(commitsDbPath));
           if (serveSink === undefined || fence === undefined) return;
-          await recoverCommitOutbox({
-            outbox,
-            commitStore: serveSink.upstream,
-            chunkStore,
-            definitionNames,
-            ...(offlineFlushPort !== undefined
-              ? { offline: offlineFlushPort }
-              : {}),
-          }, { fence, writer, forwarded: true, signal });
+          try {
+            await recoverCommitOutbox({
+              outbox,
+              commitStore: serveSink.upstream,
+              chunkStore,
+              definitionNames,
+              ...(offlineFlushPort !== undefined
+                ? { offline: offlineFlushPort }
+                : {}),
+            }, { fence, writer, forwarded: true, signal });
+          } finally {
+            // also after a resend cut short, which may have refused some; its
+            // own error is the one to report
+            try {
+              await refreshRefusedDefinitions({
+                repoDir,
+                namespace,
+                commitStore,
+                outbox,
+              });
+            } catch (refreshError) {
+              logger
+                .debug`Could not read which creates were refused after a resend: ${refreshError}`;
+            }
+          }
         },
         rebuildReadModel: async (since, signal) => {
           definitionNames.forget();
@@ -1867,6 +1890,17 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     }
     if (readModel.cursor() > before) tellOutcome({ kind: "applied" });
     return result;
+  };
+  // data of a refused create may have landed since; nothing is refused in
+  // nearly every checkout, which then reads nothing
+  const refusedAfterCatchUp = async (): Promise<void> => {
+    if (refusedDefinitionsOf(repoDir, namespace) === undefined) return;
+    await refreshRefusedDefinitions({
+      repoDir,
+      namespace,
+      commitStore,
+      outbox,
+    });
   };
   /**
    * a read that cannot reach serve goes on with what the copy holds and says
@@ -2397,6 +2431,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   return {
     // The path as configured: the writer lock and callers key on it.
     datastorePath: options.datastorePath,
+    repoDir,
     commitsDbPath,
     commitStore,
     outbox,
@@ -2445,6 +2480,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           readModel.catchUp(catchUpSignal(signal, catchUpOptions))
         )
       );
+      await refusedAfterCatchUp();
     },
     async replayEveryCommit(signal) {
       const shown = readModel.shownOutputs();
@@ -2509,6 +2545,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               readModel.catchUp(catchUpSignal(signal, catchUpOptions))
             )
           );
+          await refusedAfterCatchUp();
         },
       }
       : {}),
@@ -2984,6 +3021,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         writer,
         signal: lifetime.signal,
         definitionNames,
+        dataRefusal: (id: string) => runRefusalOf(repoDir, namespace, id),
         tracker,
         configEditBases,
         lastChangeOf: (partition: PartitionKey, key: string) =>

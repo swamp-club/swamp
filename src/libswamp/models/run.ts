@@ -171,7 +171,9 @@ import {
   withGeneratorTraceContext,
 } from "../../infrastructure/tracing/mod.ts";
 import {
+  broughtBackText,
   type DirectExecutionDeps,
+  refusedBeforeText,
   resolveOrCreateDefinition,
 } from "./direct_execution.ts";
 import { autoGc, type AutoGcLifecycleDeps } from "../data/gc.ts";
@@ -205,6 +207,21 @@ export type ModelMethodRunEvent =
     modelType: string;
     definitionName: string;
     definitionPath: string;
+  }
+  | {
+    /** its create was refused before, and its data had landed */
+    kind: "definition_brought_back";
+    definitionName: string;
+    modelId: string;
+    recordedAt?: string;
+    message: string;
+  }
+  | {
+    /** created offline under a name whose earlier create was refused */
+    kind: "definition_refused_before";
+    definitionName: string;
+    modelId: string;
+    message: string;
   }
   | {
     kind: "global_args_updated";
@@ -393,6 +410,7 @@ export interface ModelMethodRunDeps {
   autoDefinitionsDir?: string;
   /** a create of a name whose data has no definition is refused */
   findOrphanedOwners?: DirectExecutionDeps["findOrphanedOwners"];
+  refusedCreates?: DirectExecutionDeps["refusedCreates"];
   orphansReconnectable?: boolean;
   datastoreUnchecked?: DirectExecutionDeps["datastoreUnchecked"];
   unreadableDefinitions?: DirectExecutionDeps["unreadableDefinitions"];
@@ -705,6 +723,8 @@ export async function* modelMethodRun(
                     isAutoDefinition: (definition, type) =>
                       deps.definitionRepo.isAutoDefinition(definition, type),
                     findOrphanedOwners: deps.findOrphanedOwners,
+                    refusedCreates: deps.refusedCreates,
+                    runRefusal: (id) => deps.definitionRepo.runRefusal?.(id),
                     orphansReconnectable: deps.orphansReconnectable,
                     datastoreUnchecked: deps.datastoreUnchecked,
                     unreadableDefinitions: deps.unreadableDefinitions,
@@ -760,6 +780,30 @@ export async function* modelMethodRun(
                   modelType: resolvedType.normalized,
                   definitionName: result.definition.name,
                   definitionPath: result.definitionPath,
+                };
+              }
+
+              if (result.refusedBefore) {
+                const { name, id } = result.definition;
+                yield {
+                  kind: "definition_refused_before",
+                  definitionName: name,
+                  modelId: id,
+                  message: refusedBeforeText(name, id),
+                };
+              }
+
+              if (result.broughtBack) {
+                const { id, recordedAt } = result.broughtBack;
+                yield {
+                  kind: "definition_brought_back",
+                  definitionName: result.definition.name,
+                  modelId: id,
+                  ...(recordedAt === undefined ? {} : { recordedAt }),
+                  message: broughtBackText(
+                    result.definition.name,
+                    result.broughtBack,
+                  ),
                 };
               }
 
@@ -840,6 +884,8 @@ export async function* modelMethodRun(
               }
               definition = lookupResult.definition;
               modelType = lookupResult.type;
+              const refusal = deps.definitionRepo.runRefusal?.(definition.id);
+              if (refusal !== undefined) throw refusal;
               if (
                 input.lockedDefinitionId !== undefined &&
                 definition.id !== input.lockedDefinitionId

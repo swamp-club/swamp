@@ -238,7 +238,7 @@ Deno.test("datastoreOutageOf: undefined without an outage in the chain", () => {
   assertEquals(datastoreOutageOf(undefined), undefined);
 });
 
-Deno.test("behaviorOrphaned: names reconnect where it works, only data prune where it refuses", () => {
+Deno.test("behaviorOrphaned: names reconnect where it works, and warns off data prune where it refuses", () => {
   const one = [{
     modelType: "command/shell",
     modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
@@ -271,10 +271,21 @@ Deno.test("behaviorOrphaned: names reconnect where it works, only data prune whe
     assertEquals(v3.message.includes("reconnect"), false);
     assertEquals(
       v3.message.endsWith(
-        "Run 'swamp data prune' to delete that data and start afresh.",
+        "Do not run 'swamp data prune' until you know whose data this is. " +
+          "With --include-others, or without a team, it deletes data that " +
+          "has no definition, for everyone, and this may be a teammate's " +
+          "work or your own whose definition was refused. " +
+          "'swamp datastore status' lists offline work still kept in this " +
+          "checkout, but not a definition refused while online, and " +
+          "'swamp data prune --dry-run --json' lists what a prune would " +
+          "delete, what it would leave out, and who recorded it where a team " +
+          "shares the datastore. If it is a teammate's, ask whoever ran it: they may be " +
+          "able to bring the behavior back. To start afresh without " +
+          "deleting it, use another name.",
       ),
       true,
     );
+    assertEquals(v3.message.includes("Run 'swamp data prune'"), false);
   }
   const byId = behaviorOrphaned(one[0].modelId, one, false);
   assertEquals(
