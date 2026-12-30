@@ -584,10 +584,12 @@ with a dead pid. `swamp run doctor --fix` or
 `swamp workflow recover <workflow> --run <id>` marks it `interrupted`, with the
 in-flight step `unknown`, and marks the step's method run `cancelled` in
 `swamp behavior history`. Then resume it with `swamp workflow resume`. If a
-running serve holds the repository, add `--server <url>` to both commands. A run
-`swamp serve` drove is continued by serve itself when that is safe (see
-Auto-continue); `swamp run history` shows `[CONTINUED]` beside it, and an
-interrupted run's reason beside its status.
+running serve holds the repository, add `--server <url>` to both commands. If
+the run was in another container on the same host, both leave it alone until its
+heartbeat is 90s old; serve then settles it by itself. A run `swamp serve` drove
+is continued by serve itself when that is safe (see Auto-continue);
+`swamp run history` shows `[CONTINUED]` beside it, and an interrupted run's
+reason beside its status.
 
 The history output shows the `KIND` column as `workflow` or `method`, with the
 workflow name or behavior/method name respectively.

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { processHostIdentity } from "../infrastructure/runtime/process.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { entryRunRecorded, PendingRunEntries } from "./pending_run_entries.ts";
 import {
@@ -1466,6 +1467,7 @@ function yamlRunRepo(
 const DEAD_PID = 999_999;
 const deadPidLiveness = {
   hostname: "this-host",
+  hostIdentity: processHostIdentity(),
   isDead: (pid: number) => pid === DEAD_PID,
 };
 

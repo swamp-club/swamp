@@ -101,7 +101,10 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
 
 1. **Register**: on start, INSERT with `pid`, `hostname`,
    `heartbeat_at = now`, `status = 'running'`.
-2. **Heartbeat**: every 30s, `UPDATE heartbeat_at = now WHERE id = ?`.
+2. **Heartbeat**: every 30s, `UPDATE heartbeat_at = now WHERE id = ?`, for a
+   `running` row and for an `interrupted` one with no reason yet: an owner whose
+   row was reaped while it still ran keeps beating, so the checks that go by
+   heartbeat do not read it as gone. A serve boot still trusts the reaped row.
 3. **Complete**: on success, failure, cancel or suspend, UPDATE status, guarded
    by `AND status IN ('running', 'suspended')` against TOCTOU races. A
    cancelled method run's owner completes its own row with the cause of the
@@ -131,8 +134,9 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    A run a planned restart parked at a step boundary instead completes its
    row as `interrupted` with reason `server_restart`, written by the engine as
    it parks the run (swamp-club#4737).
-4. **Reap**: find rows with a heartbeat older than 90s. On the same machine,
-   check `isProcessDead(pid)` first; across machines, use the TTL alone. Reaped
+4. **Reap**: find rows with a heartbeat older than 90s. Where the row's pid can be
+   checked (see Placement below), check the process first; elsewhere, use the
+   TTL alone. Reaped
    runs become `interrupted`, not `failed`, so they are eligible for checkpoint
    recovery. Reaping runs at `swamp serve` boot, `swamp behavior run`,
    `swamp behavior cancel`, and `swamp run doctor --fix` (local or via the
@@ -162,9 +166,20 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    instance id is new each start, so without it a serve restarted after
    `kill -9` would trust its own killed row as still running until the TTL
    passed. On Linux a row is stamped only when the pid namespace can be
-   read, since a bare hostname is shared by sibling containers. A row from
-   another pid namespace or with no host identity keeps the instance-id
-   rule, and the TTL reap is unchanged.
+   read, since a bare hostname is shared by sibling containers. A row
+   with no host identity keeps the instance-id rule.
+   **Placement.** Containers can share a hostname and the repository directory
+   but not their pids, so a pid is looked up only for a row placed `here`
+   (`ActiveRun.placementFrom`): the same hostname and the same pid namespace,
+   or a row that names no namespace (an older swamp, or not Linux). Only the
+   namespace part of `host_identity` is compared, since a machine can be renamed
+   under a running process. `judgeTrackedOwner`
+   (`src/domain/models/tracked_owner.ts`) is the one judgment every reap,
+   doctor, recover, resume, nested cascade and cancel uses: `here` by process,
+   `other_namespace` by heartbeat age against the 90s TTL, and `other_host`
+   not at all, which leaves it to that host and to serve's reaps
+   (swamp-club#6628). Two machines given the same fixed hostname that both run
+   swamp outside a container have the same identity and are not told apart.
    A pid alone does not name a process: a serve restarted in a container
    with an init process is given its predecessor's pid again. Every check
    that judges a row's owner on this host therefore also compares the
@@ -292,8 +307,26 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    workflow runs; `workflow cancel` and `behavior cancel` still settle their
    runs and leave a row whose output failed `interrupted` for
    `run doctor --fix`. Serve
-   boot judges these rows on host and pid, not instance id, since its own
-   instance id is new each start. `swamp workflow cancel` and
+   boot judges these rows by placement, not instance id, since its own
+   instance id is new each start, and settles steps with their run: where it
+   settled run records without checking a pid (rows it reaped on age, and on v3
+   every other instance's), it settles their method runs on the same grounds
+   (`settleMethodRunsLeftAtBoot`, `src/serve/left_run_sweep.ts`).
+   An owner elsewhere that stopped less than 90s before boot still reads as
+   live then. `LeftRunSweep`, a pass of serve's 5s pending-replay sweep on the
+   leader, settles it once it ages out, on every datastore and without another
+   restart. Serve continues a run it interrupts, so settling a live one would do
+   its work twice, and the sweep is stricter than the one-shot checks: every row
+   of the owner must stay still for the TTL while the sweep watches, counted in
+   passes, so a machine waking from sleep adds nothing; an instance with a live
+   control-plane heartbeat is skipped; `interruptUnmoved` takes the owner's rows
+   only if none has beaten since; and each run is settled under its run claim
+   from a fresh read, only while the record still names the row's pid and
+   instance. An owner frozen for longer than the TTL, as by `docker pause`, reads
+   as gone like one that stopped, and its run can then be done twice. The local cancels signal only a pid from a row placed `here`. They
+   refuse a run whose owner in another container still reports, saying when to
+   try again, and settle one that has aged out unless serve owned the workflow run,
+   which only serve cancels. `swamp workflow cancel` and
    `swamp behavior cancel` cancel the outputs of an owner they killed after its
    grace with `OWNER_STOPPED_STEP_ERROR`, as the step is recorded. A step
    output saved before its row was registered has no row and stays

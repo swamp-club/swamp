@@ -975,7 +975,10 @@ export interface ReconcileRemoteInterruptedRunsDeps {
    * the pass runs every tick against pids that may have been reused, so the
    * probe must not disturb the process
    */
-  ownerLiveness?: Pick<OwnerLiveness, "hostname" | "isDead" | "ownerGone">;
+  ownerLiveness?: Pick<
+    OwnerLiveness,
+    "hostname" | "hostIdentity" | "isDead" | "ownerGone"
+  >;
   selfPid?: number;
   resolveWorkflowId?: (name: string) => Promise<string | undefined>;
   /**

@@ -169,6 +169,7 @@ import {
   cacheRelativeMarkPath,
   continuationClaimsOver,
   createModelLock,
+  createWorkflowRunClaims,
   createWorkflowRunLock,
   libSwampContextForRepo,
   refreshExtensionWorkflowDirs,
@@ -726,6 +727,12 @@ import {
   PendingReplaySweep,
   withStoreDeadline,
 } from "../../serve/pending_run_owner.ts";
+import {
+  instanceHeartbeatAlive,
+  LeftRunSweep,
+  settleLeftWorkflowRun,
+  settleMethodRunsLeftAtBoot,
+} from "../../serve/left_run_sweep.ts";
 import type { PendingRunOwner } from "../../infrastructure/persistence/run_tracker_store.ts";
 import type { OrchestratorOwner } from "../../domain/models/worker/orchestrator_owner.ts";
 import { RunMetricsTracker } from "../../serve/run_metrics_tracker.ts";
@@ -934,8 +941,8 @@ import {
 import {
   reapOrphanedWorkflowRuns,
   runRecordFinder,
-  settleDeadOwnerMethodRuns,
   settleInterruptedWorkflowRows,
+  settleMethodRunRows,
 } from "../../domain/workflows/orphaned_run_reaper.ts";
 import { requireAuthenticated, requireScope } from "../auth_context.ts";
 import {
@@ -5183,6 +5190,7 @@ export const serveCommand = new Command()
     // owners whose leases, queued dispatches and worker records the sweep left
     // to them; the replay pass settles each one's records once it is gone
     const deferredRecordOwners = new Map<string, OrchestratorOwner>();
+    const reapedAtBoot = new Set(reapedRuns.map((run) => run.id));
     // the boot reap and method-run settle run in root units so saves stage into
     // a root, not signalChange's fallback; only the leader settles at boot, and
     // a new leader settles what others left
@@ -5267,11 +5275,13 @@ export const serveCommand = new Command()
           repoContext,
           { flush: undefined },
           () =>
-            settleDeadOwnerMethodRuns(
-              repoContext.outputRepo,
+            settleMethodRunsLeftAtBoot({
+              outputRepo: repoContext.outputRepo,
               runTracker,
-              localOwnerLiveness(instanceId),
-            ),
+              instanceId,
+              reapedAtBoot,
+              judgeForeignRows: v3Location !== undefined,
+            }),
         );
         if (settledMethodRuns.length > 0) {
           logger.warn(
@@ -10206,7 +10216,52 @@ export const serveCommand = new Command()
         );
       }
     };
+    const leftRunClaims = createWorkflowRunClaims(datastoreConfig);
+    const leftRunSweep = new LeftRunSweep({
+      instanceId,
+      here: localOwnerLiveness,
+      runTracker,
+      settleRun: (row) =>
+        settleLeftWorkflowRun({
+          repoContext,
+          runTracker,
+          runClaims: leftRunClaims,
+          findRecord: findRunRecord,
+        }, row),
+      settleMethodRuns: async (rows) => {
+        await runInRootUnitOfWork(
+          repoContext,
+          { flush: undefined },
+          () => settleMethodRunRows(repoContext.outputRepo, runTracker, rows),
+        );
+      },
+      ...(hasRemoteControlPlane && sweepStore !== undefined
+        ? { instanceAlive: instanceHeartbeatAlive(sweepStore, staleTtlMs) }
+        : {}),
+    });
+    const settleRunsLeftSinceBoot = async (): Promise<void> => {
+      if (
+        shuttingDown || isFollowing() ||
+        (v3Location !== undefined &&
+          !holdsCurrentV3WriterLease(v3Location.path))
+      ) return;
+      const settled = await leftRunSweep.pass();
+      if (settled.length === 0) return;
+      logger.warn(
+        "Interrupted {count} workflow run(s) whose process, in another container or on another host, stopped reporting",
+        { count: settled.length },
+      );
+      await pushSettledRuns?.().catch((error: unknown) => {
+        logger
+          .warn`Pushing the interrupted workflow run(s) failed; the next push carries them: ${error}`;
+      });
+      await continueInterruptedAtLead("sweep", settled);
+    };
     const replayLeftByPeers = async (): Promise<void> => {
+      await settleRunsLeftSinceBoot().catch((error) => {
+        logger
+          .warn`Settling the runs a stopped process left failed; retrying on a later pass: ${error}`;
+      });
       await settleRecordsOfGoneOwners().catch((error) => {
         logger
           .warn`Settling the records a stopped serve process left failed; retrying on the next pass: ${error}`;

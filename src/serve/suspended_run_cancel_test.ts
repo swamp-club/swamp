@@ -931,3 +931,34 @@ Deno.test("cancelSuspendedRunAndPush: a nested run this instance is running is a
   assertEquals(active.controller.signal.aborted, true);
   assertEquals(h.saved.map((r) => r.id), [chain[0].id]);
 });
+
+function inOtherContainer(row: TrackedRun, ageMs = 0): TrackedRun {
+  return TrackedRun.fromData({
+    ...row.toData(),
+    heartbeatAt: new Date(Date.now() - ageMs).toISOString(),
+    hostIdentity: `${hostname()}#pid:[other]`,
+  });
+}
+
+Deno.test("ownerGoneDecider: a run live in another container that shares the hostname is refused, and the reply says when to try again", async () => {
+  // a pid both containers use, and one that is absent here
+  for (const pid of [Deno.pid, DEAD_PID]) {
+    const run = runningRun(makeWorkflow("deploy"), pid, "other-serve");
+    const row = trackerRow(run, pid, "other-serve");
+    const decide = (tracked: TrackedRun) =>
+      ownerGoneDecider({
+        activeRunRegistry: new ActiveRunRegistry(),
+        runTracker: { findById: () => tracked } as unknown as RunTrackerStore,
+        instanceId: "this-serve",
+      })(run);
+
+    const live = await decide(inOtherContainer(row, 30_000));
+    assert(!live.gone);
+    assertStringIncludes(live.why, "in another container on the serve host");
+    const seconds = Number(live.why.match(/again in (\d+)s/)?.[1]);
+    assert(seconds > 50 && seconds <= 60, live.why);
+    assert(!live.why.includes(hostname()) && !live.why.includes("other-serve"));
+
+    assertEquals(await decide(inOtherContainer(row, 91_000)), { gone: true });
+  }
+});

@@ -320,6 +320,9 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   // lock, at serve boot and in CLI token commands before or after their own
   // root, never inside one
   "src/serve/token_secret_migration.ts: createTokenMigrationLockDeps",
+  // the left-run sweep: one root with no push per run, opened under that run's
+  // claim from the sweep's own timer, never inside another root
+  "src/serve/left_run_sweep.ts: settleLeftWorkflowRun",
 ];
 
 const sources = await serveSources();

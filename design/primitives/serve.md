@@ -2121,7 +2121,9 @@ as its instance id. The coordination records:
    written, a tracker row of one instance is not trusted for a record another
    instance now owns, as after a peer resumed the run; that run is judged by
    its owner's heartbeat. The push's 30 s deadline covers the wait for the
-   shared sync gate too.
+   shared sync gate too. A run whose owner, in another container or on another
+   host, stopped too recently to read as gone is settled after boot by
+   `LeftRunSweep` (see [run tracker](../enablers/run-tracker.md)).
 5. Runs one `reconcileRemoteInterruptedRuns` pass if a remote control plane
    exists.
 6. Replays pending runs whose trigger is still configured.

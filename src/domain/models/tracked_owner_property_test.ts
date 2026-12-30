@@ -18,7 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { assert } from "@std/assert";
 import fc from "fast-check";
-import { trackedOwnerGone } from "./tracked_owner.ts";
+import { ActiveRun, type ProcessHost, STALE_TTL_MS } from "./active_run.ts";
+import { judgeTrackedOwner, trackedOwnerGone } from "./tracked_owner.ts";
 
 const startTime = fc.option(fc.constantFrom("t1", "t2", "t3"), {
   nil: undefined,
@@ -84,6 +85,77 @@ Deno.test("trackedOwnerGone: a pid that is absent or a zombie is always gone", (
     fc.property(scenario, (s) => {
       fc.pre(s.rowPid !== 2 && (!s.present || s.zombie));
       assert(judge(s));
+    }),
+  );
+});
+
+const HERE: ProcessHost = { hostname: "h", hostIdentity: "h#pid:[1]" };
+const NOW = Date.UTC(2026, 0, 1);
+
+const placedRow = fc.record({
+  pid,
+  ownerStartTime: startTime,
+  instanceId,
+  status: fc.constantFrom("running" as const, "interrupted" as const),
+  ageMs: fc.integer({ min: 0, max: 3 * STALE_TTL_MS }),
+});
+
+function rowIn(
+  hostname: string,
+  hostIdentity: string,
+  r: typeof placedRow extends fc.Arbitrary<infer T> ? T : never,
+): ActiveRun {
+  return ActiveRun.fromData({
+    id: "r",
+    runKind: "workflow",
+    modelType: null,
+    methodName: null,
+    workflowName: "wf",
+    pid: r.pid,
+    hostname,
+    hostIdentity,
+    ownerStartTime: r.ownerStartTime ?? null,
+    instanceId: r.instanceId,
+    startedAt: new Date(NOW - r.ageMs).toISOString(),
+    heartbeatAt: new Date(NOW - r.ageMs).toISOString(),
+    status: r.status,
+  });
+}
+
+Deno.test("judgeTrackedOwner: an owner in another pid namespace is judged by its heartbeat alone, and its pid is never looked up", () => {
+  fc.assert(
+    fc.property(placedRow, (r) => {
+      const verdict = judgeTrackedOwner(rowIn("h", "h#pid:[2]", r), {
+        ...HERE,
+        ownerGone: () => {
+          throw new Error("looked up a pid of another namespace");
+        },
+      }, NOW);
+      assert(verdict === (r.ageMs > STALE_TTL_MS ? "gone" : "live"));
+    }),
+  );
+});
+
+Deno.test("judgeTrackedOwner: an owner in this pid namespace is judged by its process, whatever its heartbeat", () => {
+  fc.assert(
+    fc.property(placedRow, fc.boolean(), (r, gone) => {
+      const verdict = judgeTrackedOwner(rowIn("h", "h#pid:[1]", r), {
+        ...HERE,
+        ownerGone: () => gone,
+      }, NOW);
+      assert(verdict === (gone ? "gone" : "live"));
+    }),
+  );
+});
+
+Deno.test("judgeTrackedOwner: a row of another host is never judged", () => {
+  fc.assert(
+    fc.property(placedRow, (r) => {
+      const verdict = judgeTrackedOwner(rowIn("other", "other#pid:[1]", r), {
+        ...HERE,
+        ownerGone: () => true,
+      }, NOW);
+      assert(verdict === "unjudged");
     }),
   );
 });

@@ -43,7 +43,9 @@ import { YamlEvaluatedWorkflowRepository } from "../infrastructure/persistence/y
 import { SWAMP_SUBDIRS } from "../infrastructure/persistence/paths.ts";
 import { runInRootUnitOfWork } from "../infrastructure/persistence/repo_unit_of_work.ts";
 import { localOwnerLiveness } from "../infrastructure/persistence/run_tracker_store.ts";
+import { secondsUntilOwnerExpires } from "../domain/models/tracked_owner.ts";
 import {
+  judgeOwner,
   rowOwnerGone,
   runHasDeadOwner,
   settleDeadOwnerMethodRuns,
@@ -85,9 +87,9 @@ function suspendedRunNotFound(runId: string): SuspendedRunCancelResult {
 }
 
 /**
- * judged on this host's tracker row alone, by host and pid; with no such row,
- * gone only when the control plane has no heartbeat for that instance but has
- * this one's. Anything else is not shown gone
+ * judged on this host's tracker row alone, by pid in this pid namespace and by
+ * heartbeat in another; with no such row, gone only when the control plane has
+ * no heartbeat for that instance but has this one's
  */
 export function ownerGoneDecider(
   ctx:
@@ -103,7 +105,20 @@ export function ownerGoneDecider(
     const tracked = ctx.runTracker?.findById(run.id);
     // A row another host wrote says nothing here: its pid is not ours to
     // check. The run is then judged like one with no row.
-    if (ctx.runTracker && tracked?.isLocalTo(liveness.hostname)) {
+    const placement = tracked?.placementFrom(liveness);
+    if (ctx.runTracker && tracked && placement === "other_namespace") {
+      if (runHasDeadOwner(run, ctx.runTracker, liveness)) {
+        onDeadPid?.(tracked.pid);
+        return { gone: true };
+      }
+      return {
+        gone: false,
+        why: judgeOwner(tracked, liveness) === "gone"
+          ? OWNER_ROW_UNCLEAR
+          : ownerInOtherContainer(secondsUntilOwnerExpires(tracked)),
+      };
+    }
+    if (ctx.runTracker && tracked && placement === "here") {
       // this process drives the run but no registry holds it by this id (a
       // nested run, or one not yet recorded). A row a previous process left
       // under a reused pid is judged gone, not this one.
@@ -156,6 +171,8 @@ const OWNER_IS_THIS_PROCESS =
   "this serve instance is running it, but not as a run it can cancel by this id. Cancel the run that started it, or cancel this one again once it has started";
 const OWNER_PROCESS_ALIVE =
   "the process running it on the serve host is still alive. Stop that process, then cancel the run again";
+const ownerInOtherContainer = (seconds: number) =>
+  `the process running it is in another container on the serve host and reported recently. Cancel the run there or, if that container has stopped, cancel it here again in ${seconds}s`;
 const OWNER_INSTANCE_ALIVE =
   "the serve instance running it still reports a heartbeat. Cancel the run through that instance, or again here once that instance has stopped and its heartbeat has expired";
 const OWNER_ROW_UNCLEAR =

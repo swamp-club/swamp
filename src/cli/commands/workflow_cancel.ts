@@ -79,8 +79,11 @@ import {
   RunTrackerStore,
 } from "../../infrastructure/persistence/run_tracker_store.ts";
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
+import type { ActiveRun } from "../../domain/models/active_run.ts";
+import { secondsUntilOwnerExpires } from "../../domain/models/tracked_owner.ts";
 import {
   cancelOrphanedMethodRuns,
+  judgeOwner,
   type MethodRunOutputs,
   type OwnerLiveness,
   type TryBehaviorLock,
@@ -406,38 +409,54 @@ export type TrackedOwner =
   | { kind: "none" }
   | { kind: "stop"; pid: number }
   | { kind: "serveOwned" }
+  /** live in another container of this host: never signalled or saved over */
+  | { kind: "otherContainer"; retryInSeconds: number }
   | { kind: "mismatch" }
   | { kind: "untracked" };
 
 export function trackedOwner(
   run: Pick<WorkflowRun, "id" | "pid">,
   runTracker: Pick<RunTrackerRepository, "findById">,
-  liveness: Pick<OwnerLiveness, "hostname" | "instanceId">,
+  liveness: OwnerLiveness,
 ): TrackedOwner {
   const pid = run.pid;
-  if (!pid || pid === Deno.pid) return { kind: "none" };
+  if (!pid) return { kind: "none" };
   const row = runTracker.findById(run.id);
+  const placement = row?.placementFrom(liveness);
+  // a pid from another namespace can equal this process's
+  if (pid === Deno.pid && placement !== "other_namespace") {
+    return { kind: "none" };
+  }
   if (
-    row === null || row.runKind !== "workflow" ||
-    !row.isLocalTo(liveness.hostname, liveness.instanceId)
+    row === null || row.runKind !== "workflow" || placement === "other_host" ||
+    row.isOtherInstanceThan(liveness.instanceId)
   ) {
     return { kind: "untracked" };
   }
-  if (row.isServeOwned) return { kind: "serveOwned" };
-  if (
-    row.pid === pid &&
-    (row.status === "running" || row.status === "interrupted")
-  ) {
-    return { kind: "stop", pid };
+  const owns = row.pid === pid &&
+    (row.status === "running" || row.status === "interrupted");
+  if (placement === "other_namespace" && owns) {
+    // nothing here can stop it, so once it reads as gone the record is settled
+    if (judgeOwner(row, liveness) === "gone") return { kind: "untracked" };
+    return row.isServeOwned ? { kind: "serveOwned" } : {
+      kind: "otherContainer",
+      retryInSeconds: secondsUntilOwnerExpires(row),
+    };
   }
-  return { kind: "mismatch" };
+  if (row.isServeOwned) return { kind: "serveOwned" };
+  return owns ? { kind: "stop", pid } : { kind: "mismatch" };
+}
+
+export function otherContainerAdvice(retryInSeconds: number): string {
+  return `the process running it is in another container on this host and reported recently. ` +
+    `Cancel it in that container or, if that container has stopped, cancel it here again in ${retryInSeconds}s.`;
 }
 
 /** The pid cancel stops for `run`: only one the run tracker vouches for. */
 function ownerPidToStop(
   run: WorkflowRun,
   runTracker: Pick<RunTrackerRepository, "findById">,
-  liveness: Pick<OwnerLiveness, "hostname" | "instanceId">,
+  liveness: OwnerLiveness,
 ): number | undefined {
   const owner = trackedOwner(run, runTracker, liveness);
   return owner.kind === "stop" ? owner.pid : undefined;
@@ -471,7 +490,7 @@ const ROW_HAND_OVER_POLL_MS = 25;
 async function awaitRowHandOver(
   run: Pick<WorkflowRun, "id" | "pid">,
   runTracker: Pick<RunTrackerRepository, "findById">,
-  liveness: Pick<OwnerLiveness, "hostname" | "instanceId">,
+  liveness: OwnerLiveness,
 ): Promise<TrackedOwner> {
   const deadline = Date.now() + ROW_HAND_OVER_WAIT_MS;
   for (;;) {
@@ -522,10 +541,63 @@ async function closeStoppedOwnerRuns(
 ): Promise<void> {
   if (!liveness.isDead(pid)) return;
   const rows = runTracker.findAllRunning().filter((row) =>
-    row.pid === pid &&
-    row.isLocalTo(liveness.hostname, liveness.instanceId) &&
+    row.pid === pid && row.placementFrom(liveness) === "here" &&
+    !row.isOtherInstanceThan(liveness.instanceId) &&
     (row.runKind === "model_method" || cancelled.has(row.id))
   );
+  await closeOwnerRows(rows, reason, {
+    runTracker,
+    outputRepo,
+    tryBehaviorLock,
+  });
+}
+
+/**
+ * As {@link closeStoppedOwnerRuns}, for runs whose owner was in another
+ * container of this host and stopped reporting: it cannot be signalled from
+ * here, and nothing in it is left to settle its rows.
+ */
+async function closeExpiredOwnerRuns(
+  runs: readonly WorkflowRun[],
+  reason: string,
+  {
+    runTracker,
+    outputRepo,
+    tryBehaviorLock,
+    liveness = localOwnerLiveness(),
+  }: Pick<
+    CancelLocalRunDeps,
+    "runTracker" | "outputRepo" | "tryBehaviorLock" | "liveness"
+  >,
+): Promise<void> {
+  const expired = (row: ActiveRun) =>
+    row.placementFrom(liveness) === "other_namespace" &&
+    judgeOwner(row, liveness) === "gone";
+  const cancelled = new Set<string>(runs.map((run) => run.id));
+  const running = runTracker.findAllRunning().filter(expired);
+  const owners = running.filter((row) =>
+    cancelled.has(row.id) && !row.isServeOwned
+  );
+  if (owners.length === 0) return;
+  await closeOwnerRows(
+    running.filter((row) =>
+      cancelled.has(row.id) ||
+      (row.runKind === "model_method" &&
+        owners.some((owner) => owner.sharesOwnerWith(row)))
+    ),
+    reason,
+    { runTracker, outputRepo, tryBehaviorLock },
+  );
+}
+
+async function closeOwnerRows(
+  rows: readonly ActiveRun[],
+  reason: string,
+  { runTracker, outputRepo, tryBehaviorLock }: Pick<
+    CancelLocalRunDeps,
+    "runTracker" | "outputRepo" | "tryBehaviorLock"
+  >,
+): Promise<void> {
   const { failed, errors, deferred } = await cancelOrphanedMethodRuns(
     outputRepo,
     rows.filter((row) => row.runKind === "model_method"),
@@ -653,6 +725,26 @@ async function settleCancelledRun(
       return null;
     }
     const pid = current.pid;
+    // asked first: a pid from another container says nothing in the checks below
+    const elsewhere = current.status === "running" &&
+        runTracker.findById(current.id)?.placementFrom(liveness) ===
+          "other_namespace"
+      ? trackedOwner(current, runTracker, liveness)
+      : undefined;
+    if (elsewhere?.kind === "serveOwned") {
+      throw new RunNotCancelledError(
+        serveTookOverMessage(run.id),
+        current.status,
+      );
+    }
+    if (elsewhere?.kind === "otherContainer") {
+      throw new RunNotCancelledError(
+        `Run ${run.id} was not cancelled: ${
+          otherContainerAdvice(elsewhere.retryInSeconds)
+        }`,
+        current.status,
+      );
+    }
     if (
       current.status === "running" && pid && pid !== Deno.pid &&
       !stopped.has(pid) && !liveness.isDead(pid)
@@ -683,6 +775,7 @@ async function settleCancelledRun(
             serveTookOverMessage(run.id),
             current.status,
           );
+        case "otherContainer":
         case "mismatch":
         case "untracked":
         case "none":
@@ -740,6 +833,7 @@ export async function cancelLocalRun(
   for (const pid of stopped) {
     await closeStoppedOwnerRuns(pid, new Set([run.id]), reason, deps);
   }
+  await closeExpiredOwnerRuns([run], reason, deps);
   return await settleStoppingNewOwners(
     run,
     workflow,
@@ -931,6 +1025,7 @@ export async function cancelAllLocalRuns(
   for (const pid of pids) {
     await closeStoppedOwnerRuns(pid, cancelled, reason, deps);
   }
+  await closeExpiredOwnerRuns(runs.map(({ run }) => run), reason, deps);
 
   const result: CancelAllResult = {
     cancelled: [],

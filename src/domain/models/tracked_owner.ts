@@ -17,6 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  type ActiveRun,
+  type ProcessHost,
+  STALE_TTL_MS,
+} from "./active_run.ts";
+
 export interface TrackedOwnerRow {
   readonly pid: number;
   readonly ownerStartTime: string | null;
@@ -57,4 +63,43 @@ export function trackedOwnerGone(
   if (!probe.present || probe.zombie) return true;
   return row.ownerStartTime !== null && probe.startTime !== undefined &&
     row.ownerStartTime !== probe.startTime;
+}
+
+/** never 0, since a cancel tells its caller to wait this long */
+export function secondsUntilOwnerExpires(
+  row: ActiveRun,
+  now: number = Date.now(),
+): number {
+  const left = row.heartbeatAt.getTime() + STALE_TTL_MS - now;
+  return Math.max(1, Math.ceil(left / 1000));
+}
+
+export type OwnerVerdict = "gone" | "live" | "unjudged";
+
+export interface OwnerJudge extends ProcessHost {
+  readonly instanceId?: string;
+  /** asked only about a row whose pid can be looked up here */
+  ownerGone(row: TrackedOwnerRow): boolean;
+}
+
+/**
+ * a pid from another pid namespace names nothing here, so that owner is judged
+ * by its last heartbeat; a row from another host is left to that host
+ */
+export function judgeTrackedOwner(
+  row: ActiveRun,
+  judge: OwnerJudge,
+  now: number = Date.now(),
+): OwnerVerdict {
+  if (row.isOtherInstanceThan(judge.instanceId)) return "unjudged";
+  const ownInstance = judge.instanceId !== undefined &&
+    row.instanceId === judge.instanceId;
+  switch (ownInstance ? "here" : row.placementFrom(judge)) {
+    case "here":
+      return judge.ownerGone(row) ? "gone" : "live";
+    case "other_namespace":
+      return row.heartbeatExpired(STALE_TTL_MS, now) ? "gone" : "live";
+    case "other_host":
+      return "unjudged";
+  }
 }

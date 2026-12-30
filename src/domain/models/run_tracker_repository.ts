@@ -103,11 +103,25 @@ export interface RunTrackerRepository {
 
   findStaleRuns(ttlMs: number): ActiveRun[];
 
+  /** running, or interrupted with no reason: its record may still say running */
+  findUnsettled(): ActiveRun[];
+
+  /**
+   * interrupts every row or none: false when one has beaten, ended or changed
+   * hands since the caller read it
+   */
+  interruptUnmoved(rows: readonly ActiveRun[]): boolean;
+
   findAll(): ActiveRun[];
 
   findRecent(hours?: number): ActiveRun[];
 
-  reapStaleRuns(ttlMs: number, instanceId?: string): ActiveRun[];
+  /** keep names stale rows the caller settles itself */
+  reapStaleRuns(
+    ttlMs: number,
+    instanceId?: string,
+    keep?: (run: ActiveRun) => boolean,
+  ): ActiveRun[];
 
   close(): void;
 }

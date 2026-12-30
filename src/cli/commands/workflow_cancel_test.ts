@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { processHostIdentity } from "../../infrastructure/runtime/process.ts";
 import {
   assertEquals,
   assertRejects,
@@ -714,6 +715,7 @@ Deno.test("cancelLocalRun: stops a process that took the run over before the cla
         ...ownedBy(() => RESUMER_PID),
         liveness: {
           hostname: hostname(),
+          hostIdentity: processHostIdentity(),
           isDead: (pid) => killed.includes(pid),
         },
         killProcess: async (pid) => {
@@ -761,6 +763,7 @@ Deno.test("cancelLocalRun: keeps the record a taken-over run's process saved whe
         ...ownedBy(() => RESUMER_PID),
         liveness: {
           hostname: hostname(),
+          hostIdentity: processHostIdentity(),
           isDead: (pid) => killed.includes(pid),
         },
         // The resumer saves its own cancelled record while handling SIGTERM.
@@ -804,6 +807,7 @@ Deno.test("cancelLocalRun: gives up, saving nothing, when the run keeps being ta
           ...ownedBy(() => nextPid),
           liveness: {
             hostname: hostname(),
+            hostIdentity: processHostIdentity(),
             isDead: (pid) => killed.includes(pid),
           },
           // Each stop is followed by another process taking the run over.
@@ -852,6 +856,7 @@ Deno.test("cancelAllLocalRuns: stops a process that took a listed run over befor
         ...ownedBy(() => RESUMER_PID),
         liveness: {
           hostname: hostname(),
+          hostIdentity: processHostIdentity(),
           isDead: (pid) => killed.includes(pid),
         },
         killProcess: (pid) => {
@@ -890,7 +895,11 @@ Deno.test("cancelLocalRun: refuses, without a kill or a save, a run a serve inst
           findEvaluatedWorkflow: noSnapshot,
           runClaims: unclaimedRuns,
           ...untracked,
-          liveness: { hostname: hostname(), isDead: () => false },
+          liveness: {
+            hostname: hostname(),
+            hostIdentity: processHostIdentity(),
+            isDead: () => false,
+          },
           killProcess: (pid) => {
             killed.push(pid);
             return Promise.resolve(true);
@@ -942,7 +951,11 @@ Deno.test("cancelAllLocalRuns: reports a run serve took over as not cancelled an
         findEvaluatedWorkflow: noSnapshot,
         runClaims: unclaimedRuns,
         ...untracked,
-        liveness: { hostname: hostname(), isDead: () => false },
+        liveness: {
+          hostname: hostname(),
+          hostIdentity: processHostIdentity(),
+          isDead: () => false,
+        },
         killProcess: (pid) => {
           killed.push(pid);
           return Promise.resolve(true);
@@ -1586,6 +1599,7 @@ async function withKilledOwner(
 /** OWNER_PID and its neighbour are gone; anything else is alive. */
 const ownerGone = {
   hostname: hostname(),
+  hostIdentity: processHostIdentity(),
   isDead: (pid: number) => pid === OWNER_PID || pid === OWNER_PID + 1,
 };
 
@@ -1630,7 +1644,11 @@ Deno.test("cancelLocalRun: leaves the rows and method runs of an owner that is s
         runClaims: unclaimedRuns,
         runTracker: tracker,
         outputRepo,
-        liveness: { hostname: hostname(), isDead: () => false },
+        liveness: {
+          hostname: hostname(),
+          hostIdentity: processHostIdentity(),
+          isDead: () => false,
+        },
         killProcess: () => Promise.resolve(true),
       });
 
@@ -2446,7 +2464,11 @@ Deno.test("foreignRunServer: a run this checkout does not drive goes to serve; i
 // members and a team-mode checkout takes from serve's feed, so cancel stops
 // only a process this checkout's own run tracker names.
 
-const HERE = { hostname: hostname() };
+const HERE = {
+  hostname: hostname(),
+  hostIdentity: processHostIdentity(),
+  isDead: () => false,
+};
 
 /** Runs `fn` with a real run tracker in a fresh temp dir. */
 async function withTracker(
@@ -2538,7 +2560,11 @@ Deno.test("cancelLocalRun and cancelAllLocalRuns: never kill a pid only a run re
           ...untracked,
           // A live forged pid also covers the take-over check under the
           // claim, which re-reads the record and finds it still running.
-          liveness: { hostname: hostname(), isDead: () => !ownerAlive },
+          liveness: {
+            hostname: hostname(),
+            hostIdentity: processHostIdentity(),
+            isDead: () => !ownerAlive,
+          },
           killProcess: (pid: number) => {
             killed.push(pid);
             return Promise.resolve(true);
@@ -2593,7 +2619,11 @@ Deno.test("cancelLocalRun: a row from another host, or under another pid that ne
         findEvaluatedWorkflow: noSnapshot,
         runClaims: unclaimedRuns,
         ...deps,
-        liveness: { hostname: hostname(), isDead: () => false },
+        liveness: {
+          hostname: hostname(),
+          hostIdentity: processHostIdentity(),
+          isDead: () => false,
+        },
         killProcess: (pid) => {
           killed.push(pid);
           return Promise.resolve(true);
@@ -2632,6 +2662,7 @@ Deno.test("cancelLocalRun: stops a local resume whose row is handed over while c
         ...ownedBy(() => (++reads > 2 ? RESUMER_PID : OWNER_PID)),
         liveness: {
           hostname: hostname(),
+          hostIdentity: processHostIdentity(),
           isDead: (pid) => killed.includes(pid),
         },
         killProcess: (pid) => {
@@ -2665,7 +2696,11 @@ Deno.test("cancelLocalRun: a forged record stripped of its instance id never rea
           runClaims: unclaimedRuns,
           // A local serve drives the run: its row carries serve's instance.
           ...ownedBy(() => SERVE_PID, { instanceId: "serve-1" }),
-          liveness: { hostname: hostname(), isDead: () => false },
+          liveness: {
+            hostname: hostname(),
+            hostIdentity: processHostIdentity(),
+            isDead: () => false,
+          },
           killProcess: (pid) => {
             killed.push(pid);
             return Promise.resolve(true);
@@ -2830,4 +2865,126 @@ Deno.test("openCancelWriter: answers a busy v3 writer with the cancel's own erro
 Deno.test("ownerHoldsWriterOf: on v3 the owner may hold the writer, bound directly or as a team member's checkout of serve's datastore", () => {
   assertEquals(ownerHoldsWriterOf({ engine: "v3" }), true);
   assertEquals(ownerHoldsWriterOf({ engine: "v2" }), false);
+});
+
+/** Rows a process in another container of this host registered. */
+async function withOtherContainer(
+  fn: (
+    tracker: RunTrackerStore,
+    register: (row: ActiveRun, ageMs?: number) => void,
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-other-container-" });
+  const dbPath = join(dir, "run_tracker.db");
+  const stores: RunTrackerStore[] = [];
+  try {
+    const other = new RunTrackerStore(dbPath, {
+      process: {
+        pid: OWNER_PID,
+        hostIdentity: `${hostname()}#pid:[other]`,
+        probe: () => ({ present: true, zombie: false }),
+      },
+    });
+    stores.push(other);
+    const tracker = new RunTrackerStore(dbPath);
+    stores.push(tracker);
+    const register = (row: ActiveRun, ageMs = 0) =>
+      other.register(ActiveRun.fromData({
+        ...row.toData(),
+        heartbeatAt: new Date(Date.now() - ageMs).toISOString(),
+      }));
+    await fn(tracker, register);
+  } finally {
+    for (const store of stores) store.close();
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("cancelLocalRun: a run live in another container is refused, never signalled and never saved over", async () => {
+  // the owner's pid is absent here, this process's own, and a live one
+  for (const pid of [OWNER_PID, Deno.pid, Deno.ppid]) {
+    for (const mode of ["single", "all"] as const) {
+      await withOtherContainer(async (tracker, register) => {
+        const run = makeRun({ pid });
+        register(workflowRow(run.id, pid));
+        const killed: number[] = [];
+        const deps = {
+          ...untracked,
+          runTracker: tracker,
+          runRepo: {
+            findById: () => Promise.resolve(run),
+            findStepStarts: () => Promise.resolve([]),
+            save: () => Promise.reject(new Error("saved over a live run")),
+          },
+          findEvaluatedWorkflow: noSnapshot,
+          runClaims: unclaimedRuns,
+          killProcess: (target: number) => {
+            killed.push(target);
+            return Promise.resolve(true);
+          },
+        };
+        if (mode === "single") {
+          await assertRejects(
+            () => cancelLocalRun(run, WORKFLOW, "stop", deps),
+            RunNotCancelledError,
+            "in another container on this host",
+          );
+        } else {
+          const result = await cancelAllLocalRuns(
+            [{ run, workflow: WORKFLOW }],
+            "stop",
+            deps,
+          );
+          assertEquals(result.cancelled, []);
+          assertEquals(result.notCancelled.map((r) => r.runId), [run.id]);
+        }
+        assertEquals(killed, []);
+        assertEquals(tracker.findById(run.id)?.status, "running");
+      });
+    }
+  }
+});
+
+Deno.test("cancelLocalRun: a run whose container stopped reporting is settled with its step rows, without a signal", async () => {
+  for (const pid of [OWNER_PID, Deno.pid, Deno.ppid]) {
+    await withOtherContainer(async (tracker, register) => {
+      const run = makeRun({ pid });
+      const stepRow = ActiveRun.createModelMethodRun({
+        id: crypto.randomUUID(),
+        modelType: "command/shell",
+        definitionId: "def-1",
+        methodName: "execute",
+        pid,
+        hostname: hostname(),
+      });
+      register(workflowRow(run.id, pid), 100_000);
+      register(stepRow, 100_000);
+      let saved = 0;
+
+      const result = await cancelLocalRun(run, WORKFLOW, "stop", {
+        ...untracked,
+        runTracker: tracker,
+        runRepo: {
+          findById: () => Promise.resolve(run),
+          findStepStarts: () => Promise.resolve([]),
+          save: () => {
+            saved++;
+            return Promise.resolve();
+          },
+        },
+        findEvaluatedWorkflow: noSnapshot,
+        runClaims: unclaimedRuns,
+        killProcess: () => Promise.reject(new Error("signalled")),
+      });
+
+      assertEquals(result?.status, "cancelled");
+      assertEquals(saved, 1);
+      assertEquals(tracker.findById(run.id)?.status, "cancelled");
+      assertEquals(tracker.findById(stepRow.id)?.status, "cancelled");
+    });
+  }
 });

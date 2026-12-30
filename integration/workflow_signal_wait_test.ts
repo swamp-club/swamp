@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { processHostIdentity } from "../src/infrastructure/runtime/process.ts";
 import { join } from "@std/path";
 import {
   assert,
@@ -1065,6 +1066,7 @@ Deno.test("signal wait: a signal is accepted while the owner still runs the leve
       resuming.signalWaits = h.service.signalWaits;
       resuming.ownerLiveness = {
         hostname: "this-host",
+        hostIdentity: processHostIdentity(),
         isDead: (pid) => pid === ownerPid && ownerDead,
       };
 
@@ -1570,7 +1572,11 @@ Deno.test("signal wait: a resume after an approval is refused while the owner st
         tracker,
       );
       resuming.signalWaits = h.service.signalWaits;
-      resuming.ownerLiveness = { hostname: "this-host", isDead: () => false };
+      resuming.ownerLiveness = {
+        hostname: "this-host",
+        hostIdentity: processHostIdentity(),
+        isDead: () => false,
+      };
 
       const refused = await assertRejects(
         () => drain(resuming.resume(workflow.name, run.id)),

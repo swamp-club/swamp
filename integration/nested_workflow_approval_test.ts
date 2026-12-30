@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { processHostIdentity } from "../src/infrastructure/runtime/process.ts";
 import { join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import {
@@ -864,7 +865,12 @@ Deno.test("nested backstop: a child whose owner still saves it is not cancelled 
     const tracker = {
       findById: (id: string) =>
         id === childRun.id
-          ? { status: "running", pid: Deno.pid, isLocalTo: () => true }
+          ? {
+            status: "running",
+            pid: Deno.pid,
+            isOtherInstanceThan: () => false,
+            placementFrom: () => "here",
+          }
           : null,
       complete: () => {
         throw new Error("the run was not to be settled");
@@ -885,7 +891,11 @@ Deno.test("nested backstop: a child whose owner still saves it is not cancelled 
         undefined,
         tracker,
       );
-      service.ownerLiveness = { hostname: "here", isDead: () => false };
+      service.ownerLiveness = {
+        hostname: "here",
+        hostIdentity: processHostIdentity(),
+        isDead: () => false,
+      };
 
       const error = await assertRejects(
         () => drain(service.resume(child.name, childRun.id)),
