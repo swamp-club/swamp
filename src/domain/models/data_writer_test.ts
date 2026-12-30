@@ -3480,6 +3480,29 @@ Deno.test("createResourceWriter: a secret in JSON text, however deep, is masked 
   }
 });
 
+Deno.test("createResourceWriter: names that hold JSON text stay apart when a mask breaks it, so no value is lost", async () => {
+  const spec: ResourceOutputSpec = {
+    schema: z.object({}).passthrough(),
+    lifetime: "infinite",
+    garbageCollection: 5,
+  };
+  const inner = (rest: string) => JSON.stringify({ s: `Kq9\\"${rest}` });
+  for (
+    const [secret, names] of [
+      ["5432", ['{"port":5432}', '{"port":5432,"x":1}']],
+      ["Kq9\\", [inner("x"), inner("y")]],
+    ] as const
+  ) {
+    const { persisted, repo } = await writeRedacted(spec, "main", {
+      [names[0]]: "a",
+      [names[1]]: "b",
+      text: names[0],
+    }, [secret]);
+    assertEquals(Object.values(persisted), ["a", "b", "***"]);
+    assertEquals(repo.persisted().includes(secret), false);
+  }
+});
+
 Deno.test("createResourceWriter: a secret in a resource with a vaulted field refuses names that would be stored as one", async () => {
   const spec: ResourceOutputSpec = {
     schema: z.object({ token: z.string().meta({ sensitive: true }) })

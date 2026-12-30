@@ -1289,6 +1289,9 @@ function redactOutsideVaultReferences(
   const references = writtenReferences(data, vaultedPaths, sensitiveOutput);
   const redactText = (text: string): string =>
     references.has(text) ? text : redactor.redactStoredField(text);
+  // never hidden whole: names that became the same would lose a value
+  const redactName = (name: string): string =>
+    references.has(name) ? name : redactor.redactStored(name);
   // Text redaction also changes property names. Refuse sibling names that
   // would collide, rather than let a later name choose an unvaulted value
   // for a tagged field.
@@ -1299,7 +1302,7 @@ function redactOutsideVaultReferences(
       } else if (value !== null && typeof value === "object") {
         const names = new Set<string>();
         for (const [key, child] of Object.entries(value)) {
-          const name = redactText(key);
+          const name = redactName(key);
           if (names.has(name)) {
             throw new Error(
               "Cannot persist sensitive data: redaction would merge object property names. Use distinct names that contain no secrets.",
@@ -1320,7 +1323,7 @@ function redactOutsideVaultReferences(
       return Object.fromEntries(
         Object.entries(node).map((
           [key, child],
-        ) => [redactText(key), redactNode(child)]),
+        ) => [redactName(key), redactNode(child)]),
       );
     }
     return node;

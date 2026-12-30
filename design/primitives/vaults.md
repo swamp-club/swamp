@@ -1579,7 +1579,8 @@ Implementation: `src/domain/vaults/run_vault_access.ts`,
   `RunSensitiveValues`, which writes a run's placeholders.
 - When masking part of a field would leave JSON text in it that no longer
   parses, at any level, the whole field becomes `***`. A number masked inside
-  JSON text always does this, since a bare `***` is not JSON.
+  JSON text always does this, since a bare `***` is not JSON. A property name in
+  stored data is masked only in part, so that two names do not both become `***`.
 - A command's output is masked line by line, so a secret printed over several
   lines is masked only where a line holds all of it, as escaped text does.
 - Expression evaluation errors do not expose secret values.
