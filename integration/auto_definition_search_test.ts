@@ -20,50 +20,24 @@
 import { assertEquals } from "@std/assert";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
+import { z } from "zod";
 import { modelSearchAction } from "../src/cli/commands/model_search.ts";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
+import {
+  writeLifecycleIntent,
+  writeLifecycleRecord,
+} from "../src/domain/models/lifecycle_store.ts";
+import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { setRefusedDefinitions } from "../src/infrastructure/persistence/refused_definitions.ts";
 import { captureLog } from "../src/presentation/renderers/search_list_test_helpers.ts";
-import {
-  initializeTestRepo,
-  runCliCommand,
-  withTerminalStdin,
-} from "./test_helpers.ts";
+import { initializeTestRepo, withTerminalStdin } from "./test_helpers.ts";
 import "../src/domain/models/models.ts";
 
 await initializeLogging({});
-
-const TYPE = "@test/auto-search-item";
-
-/** `lose` ends the process inside the method, as a killed run does */
-const EXTENSION = `import { z } from "npm:zod@4";
-const method = (description, execute) => ({
-  description,
-  arguments: z.object({}),
-  execute,
-});
-export const model = {
-  type: "${TYPE}",
-  version: "2026.12.29.1",
-  methods: {
-    open: method("Open", async () => ({ dataHandles: [] })),
-    lose: method("Lose", async () => Deno.exit(9)),
-  },
-  lifecycle: {
-    states: ["new", "open", "done"],
-    initial: "new",
-    final: ["done"],
-    transitions: {
-      open: { from: ["new"], to: "open" },
-      lose: { from: ["open"], to: "done" },
-    },
-  },
-};
-`;
 
 interface Search {
   results: Array<{
@@ -79,59 +53,127 @@ interface Search {
   includesAuto?: true;
 }
 
+async function searchJson(
+  repoDir: string,
+  options: Record<string, unknown>,
+  query?: string,
+): Promise<Search> {
+  const lines = await withMockedEnv(
+    {
+      SWAMP_CONFIG_DIR: join(repoDir, "config"),
+      SWAMP_SERVE_URL: undefined,
+      SWAMP_SERVER_URL: undefined,
+    },
+    () =>
+      captureLog(() =>
+        modelSearchAction(
+          { repoDir, json: true, ...options },
+          query,
+          "behavior",
+        )
+      ),
+  );
+  return JSON.parse(lines.join("\n"));
+}
+
+function registerItemType(type: ModelType): void {
+  const method = {
+    description: "Move the item on",
+    arguments: z.object({}),
+    execute: () => Promise.resolve({}),
+  };
+  modelRegistry.register({
+    type,
+    version: "2026.12.29.1",
+    methods: { open: method, ship: method },
+    lifecycle: {
+      states: ["new", "open", "done"],
+      initial: "new",
+      final: ["done"],
+      transitions: {
+        open: { from: ["new"], to: "open" },
+        ship: { from: ["open"], to: "done" },
+      },
+    },
+  });
+}
+
 Deno.test("behavior search: behaviors made by running a type are found by state and with --auto, and types not installed are named", async () => {
   const repoDir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp_auto_search_" }),
   );
-  const swamp = (...args: string[]) => runCliCommand(args, repoDir);
-  const search = async (...args: string[]): Promise<Search> => {
-    const run = await swamp("behavior", "search", ...args, "--json");
-    assertEquals(run.code, 0, run.stderr);
-    return JSON.parse(run.stdout);
-  };
+  const type = ModelType.create(
+    `@test/auto-item-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const startedAt = "2026-12-29T00:00:00.000Z";
+  registerItemType(type);
   try {
     await initializeTestRepo(repoDir);
-    const extension = join(repoDir, "extensions", "models", "item.ts");
-    await ensureDir(join(repoDir, "extensions", "models"));
-    await Deno.writeTextFile(extension, EXTENSION);
+    const { repoContext } = await requireInitializedRepoUnlocked({
+      repoDir,
+      outputMode: "json",
+    });
     for (const name of ["item-1", "item-2"]) {
-      const run = await swamp("behavior", "run", TYPE, "open", name, "--json");
-      assertEquals(run.code, 0, run.stderr);
+      const definition = Definition.create({ name });
+      await repoContext.autoDefinitionRepo.save(type, definition);
+      const key = {
+        repo: repoContext.unifiedDataRepo,
+        type,
+        modelId: definition.id,
+        behaviorName: name,
+      };
+      await writeLifecycleRecord(key, {
+        state: "open",
+        previousState: "new",
+        method: "open",
+        lifecycleOwner: type.normalized,
+        transitionedAt: startedAt,
+        runId: "run-1",
+      });
+      if (name === "item-1") continue;
+      // what a run killed inside its method leaves
+      await writeLifecycleIntent(key, {
+        runId: "run-2",
+        method: "ship",
+        from: "open",
+        to: "done",
+        startedAt,
+        settled: false,
+      });
     }
-    const lost = await swamp("behavior", "run", TYPE, "lose", "item-2");
-    assertEquals(lost.code, 9, lost.stderr);
+    repoContext.catalogStore.close();
 
-    const [open, unknown, plain, auto] = await Promise.all([
-      search("--state", "open"),
-      search("--state", "unknown"),
-      search("item"),
-      search("item-1", "--auto"),
-    ]);
-
+    const open = await searchJson(repoDir, { state: "open" });
     assertEquals(
       open.results.map((r) => [r.name, r.autoCreated, r.lifecycle?.state]),
       [["item-1", true, "open"]],
     );
     assertEquals(open.warnings ?? [], []);
 
-    assertEquals(unknown.results.map((r) => r.name), ["item-2"]);
-    const { startedAt, ...pending } = unknown.results[0].lifecycle?.pending ??
-      {};
-    assertEquals(pending, { method: "lose", from: "open", to: "done" });
-    assertEquals(Number.isNaN(Date.parse(startedAt)), false);
+    const unknown = await searchJson(repoDir, { state: "unknown" });
+    assertEquals(unknown.results.map((r) => [r.name, r.lifecycle]), [
+      ["item-2", {
+        state: null,
+        reason: "lifecycle_transition_lost",
+        pending: { method: "ship", from: "open", to: "done", startedAt },
+      }],
+    ]);
 
+    const plain = await searchJson(repoDir, {}, "item");
     assertEquals([plain.results, plain.includesAuto], [[], undefined]);
+    const auto = await searchJson(repoDir, { auto: true }, "item-1");
     assertEquals(auto.results.map((r) => r.name), ["item-1"]);
 
-    await Deno.remove(extension);
-    const gone = await search("--state", "open");
+    modelRegistry.invalidateType(type);
+    const gone = await searchJson(repoDir, { state: "open" });
     assertEquals(gone.results, []);
     assertEquals(
       gone.warnings?.filter((w) => w.code === "types_not_installed")
         .map((w) => w.types),
-      [[TYPE]],
+      [[type.normalized]],
     );
   } finally {
+    modelRegistry.invalidateType(type);
     await Deno.remove(repoDir, { recursive: true }).catch((error) => {
       if (Deno.build.os !== "windows") throw error;
     });
@@ -208,18 +250,7 @@ Deno.test("behavior search: a folder of a type not installed whose files no list
     await ensureDir(typeDir);
     const file = join(typeDir, "item.yaml");
     const typesNamed = async () => {
-      const lines = await withMockedEnv(
-        {
-          SWAMP_CONFIG_DIR: join(repoDir, "config"),
-          SWAMP_SERVE_URL: undefined,
-          SWAMP_SERVER_URL: undefined,
-        },
-        () =>
-          captureLog(() =>
-            modelSearchAction({ repoDir, json: true, state: "draft" })
-          ),
-      );
-      const { warnings = [] }: Search = JSON.parse(lines.join("\n"));
+      const { warnings = [] } = await searchJson(repoDir, { state: "draft" });
       return warnings.flatMap((w) => w.types ?? []);
     };
 
