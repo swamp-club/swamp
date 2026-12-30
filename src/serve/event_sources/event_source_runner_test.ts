@@ -40,6 +40,7 @@ import {
   ScriptedSender,
   SkippingClock,
   sourceEntry,
+  stopSourceError,
 } from "./event_source_test_helpers.ts";
 
 const CODE = () => {};
@@ -409,4 +410,102 @@ Deno.test("EventSourceRunner: a long run ended by its worker's leaving resets th
     assertEquals(clock.slept.slice(0, 3), [...expected]);
     await finish(runner);
   }
+});
+
+Deno.test("EventSourceRunner: a run that asks not to be started again stops the source for good, with its reason and worker", async () => {
+  let released = 0;
+  const f = fixture([
+    () => built({ run: () => Promise.reject(new Error("no broker")) }),
+    () => built({ run: () => Promise.reject(stopSourceError("a stream")) }),
+  ], {
+    place: () => ({
+      kind: "worker",
+      placement: { worker: "w-1" } as EventSourcePlacement,
+      release: () => released++,
+    }),
+  });
+  f.runner.start();
+  await f.runner.ended;
+  assertEquals([f.builds(), released], [2, 2]);
+  assertEquals(f.clock.slept, [1_000]);
+  assertEquals(f.runner.status(), {
+    state: "stopped",
+    restarts: 1,
+    lastError: "shown a stream",
+  });
+  assertEquals(f.notices.slice(2), [
+    { kind: "started", worker: "w-1" },
+    {
+      kind: "ended",
+      reason: "stopped",
+      code: "source_gave_up",
+      message: "shown a stream",
+      worker: "w-1",
+    },
+  ]);
+});
+
+Deno.test("EventSourceRunner: an event still being sent settles before a source that gave up has ended", async () => {
+  const sending = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const f = fixture([() =>
+    built({
+      run: async ({ emit }) => {
+        emit(orderEvent()).catch(() => {});
+        await sending.promise;
+        throw stopSourceError("no id");
+      },
+    })], {
+    sender: {
+      send: async () => {
+        sending.resolve();
+        await answer.promise;
+        return { outcome: "accepted" };
+      },
+    },
+  });
+  let ended = false;
+  f.runner.start();
+  const done = f.runner.ended.then(() => {
+    ended = true;
+  });
+  await waitFor(() => f.runner.status().state === "stopped", "it stops");
+  assertEquals(ended, false);
+  answer.resolve();
+  await done;
+  assertEquals(f.runner.status().lastEventAt, undefined);
+});
+
+Deno.test("EventSourceRunner: told to end, or already stopped by an event, the mark changes nothing", async () => {
+  const onAbort = (signal: AbortSignal) =>
+    new Promise<never>((_, reject) =>
+      signal.addEventListener("abort", () => reject(stopSourceError("late")))
+    );
+  const started = Promise.withResolvers<void>();
+  const told = fixture([() =>
+    built({
+      run: ({ signal }) => {
+        started.resolve();
+        return onAbort(signal);
+      },
+    })]);
+  told.runner.start();
+  await started.promise;
+  await finish(told.runner);
+  assertEquals(told.runner.status().state, "stopping");
+  assertEquals(told.notices.at(-1), { kind: "ended", reason: "ended" });
+
+  const refused = fixture([() =>
+    built({
+      run: async ({ emit }) => {
+        await emit(orderEvent()).catch(() => {});
+        throw stopSourceError("late");
+      },
+    })], { sender: new ScriptedSender(refusedWith("forbidden")) });
+  refused.runner.start();
+  await refused.runner.ended;
+  assertEquals(
+    refused.notices.map((n) => n.kind === "ended" ? n.code : n.kind),
+    ["started", "forbidden"],
+  );
 });

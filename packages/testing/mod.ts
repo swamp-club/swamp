@@ -171,6 +171,7 @@ export type {
   EventSource,
   EventSourceRunContext,
   SourceEvent,
+  StopSourceError,
 } from "./event_source_types.ts";
 
 export { assertEventSourceExportConformance } from "./event_source_conformance.ts";

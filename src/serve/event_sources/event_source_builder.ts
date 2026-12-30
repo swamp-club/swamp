@@ -21,6 +21,7 @@ import { UserError } from "../../domain/errors.ts";
 import {
   EVENT_SOURCE_CREATE_TIMEOUT_MS,
   type EventSource,
+  isStopSourceError,
 } from "../../domain/event_sources/event_source.ts";
 import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
 import {
@@ -196,7 +197,7 @@ export async function buildEventSource(
     };
   } catch (error) {
     return {
-      kind: "passing",
+      kind: isStopSourceError(error) ? "operator" : "passing",
       message: `event source '${type}' could not be created: ${
         shownError(error)
       }`,

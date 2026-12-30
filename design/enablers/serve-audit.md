@@ -652,7 +652,8 @@ workflow as the resource:
   [event source](event-sources.md) began or ended, as `service:event-source`,
   with its workflow as the resource. Detail carries `source` and `type`, and for
   a stop `reason` (`ended`, `returned`, `failed`, `stopped`, or `worker_gone` when
-  its worker left or drained), `errorCode` and `event`. For a source on a worker
+  its worker left or drained), `errorCode` (`source_gave_up` when the source
+  itself asked for the stop) and `event`. For a source on a worker
   both carry `worker`. Every reason but `ended` has outcome `failure`.
 - `workflow.event_source.refused`: an event was refused for a reason that may
   pass, so its source waits and sends it again; once per event. Detail carries

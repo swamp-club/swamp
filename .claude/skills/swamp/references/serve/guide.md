@@ -403,6 +403,9 @@ event-sources:
   then run `swamp serve reload`. That reads no grants: for a missing one, put
   the grant in force first as above. A reload warns of a source whose grant is
   still missing and leaves it out of "Event sources in force".
+- A source can also stop itself (code `source_gave_up`) over a problem that only
+  you can fix; `lastError` in admin health says what. Fix it, then run
+  `swamp serve reload`. Any other error is retried by itself.
 - `swamp serve check-config` checks the type, config, workflow and key first,
   and warns when no grant file allows the signal.
   `swamp serve --no-event-sources` runs none; the check still reads them unless

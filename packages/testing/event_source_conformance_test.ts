@@ -162,6 +162,15 @@ Deno.test("assertEventSourceExportConformance: fails with the source's own error
   );
 });
 
+Deno.test("assertEventSourceExportConformance: fails when a source asks not to be started again, also after an event", async () => {
+  await assertRefused(async (upstream, { emit, signal }) => {
+    const message = await upstream.receive(signal);
+    await emit(toEvent(message));
+    upstream.acknowledge(message);
+    throw Object.assign(new Error("a stream"), { stopSource: true });
+  }, "run asked not to be started again: it threw: a stream");
+});
+
 Deno.test("assertEventSourceExportConformance: fails for events that are not plain JSON, or have no id", async () => {
   const emitting = (change: Record<string, unknown>): Run =>
   async (

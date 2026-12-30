@@ -88,6 +88,10 @@ const modes = {
   async throws({ password }) {
     throw new Error("cannot log in with " + password + "\\nmore");
   },
+  async givesUp({ url }) {
+    await hello(url);
+    throw Object.assign(new Error("a stream"), { stopSource: true });
+  },
   async rejects({ password }) {
     Promise.reject(new Error("late failure with " + password));
     await forever();

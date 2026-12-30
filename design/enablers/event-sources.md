@@ -41,9 +41,15 @@ datastore replicates, in the bucket.
 | `signal` aborting rejects a pending `emit`      | A source awaiting `emit` would otherwise never see that it must stop            |
 | `run` returns soon after `signal` aborts        | A reload or shutdown waits for it                                               |
 | `body` is plain JSON, `attributes` are strings  | Both are stored and compared outside the process that produced them             |
+| An error marked `stopSource: true` is final     | Starting again cannot help, and each try may cost the upstream a delivery       |
 
 The external system keeps the position. A source has no checkpoint of its own, so
 it needs an upstream that redelivers what was not acknowledged.
+
+`stopSource` is a property and not an error class, since an extension is bundled
+and shares no class with swamp. It is for a problem that only an operator can
+fix, never for a lost connection. `isStopSourceError` reads it on the error
+itself, not on its `cause`.
 
 ## What a host owes a source
 
@@ -51,7 +57,8 @@ it needs an upstream that redelivers what was not acknowledged.
   webhooks. The registry entry carries the `origin` that rule reads; an entry
   without one counts as pulled.
 - Validate `config` with `configSchema` and pass `create` the parsed result.
-- Start `run` again when it ends before `signal` aborts.
+- Start `run` again when it ends before `signal` aborts, unless its error is
+  marked `stopSource`.
 - Reject an `emit` it cannot take responsibility for.
 
 ## Where a source runs
@@ -100,6 +107,7 @@ event-sources:
 | The control connection drops                 | Starts on a matching worker once the old one is back and says it ended, or after 60 s |
 | The worker drains                            | Starts elsewhere once the worker has answered that it ended                 |
 | Its child process crashes                    | Starts again after the usual wait; serve and the worker's other work go on   |
+| It throws an error marked `stopSource`       | Stops, and is not tried on another worker                                    |
 | The worker's token is revoked or expires     | Ends at once and starts on another worker                                    |
 | Serve restarts or loses the lead             | The connection drops, and the new leader starts it                           |
 | `swamp serve reload` changes entry or code   | The old code must have returned first, as for a source in serve              |
@@ -233,6 +241,12 @@ runs every source.
 - An operator's mistake (a refused event, a bad config, an untrusted collective)
   stops the source. `swamp serve reload` starts it again, whether or not its entry
   changed.
+- An error marked `stopSource`, from `run` or `create`, stops it in the same way.
+  From `run` the code is `source_gave_up`, from `create` in serve
+  `not_startable`, as for any other source that cannot be built. The mark counts
+  only while the source is wanted: after `signal` aborts, the run just ended.
+- The stopped state is this serve's own. A new leader, or another serve on a
+  datastore without one, starts the source once and stops it by its own finding.
 - A serve reload reads no grants, so a new one in a grant file counts only after
   `swamp access reload`. `foreseenSignalRefusal` asks the policy in force, without
   an audit event, whether the next event would be refused: a start logs it, and a
@@ -261,7 +275,8 @@ as in force. Starts, stops and refusals are audited
 Swamp's own words never hold an event's body or attributes, or the config. An
 event's `id` is shown, escaped and cut short. An error that the extension raised
 is shown as one line without the config's secrets, and may hold whatever its
-author put in it.
+author put in it. When it stops the source, the JSON line holds it too; audit
+never does.
 
 ## Limits
 
@@ -302,6 +317,8 @@ author put in it.
   with `event-sources`. Upgrade them before placing a source, too: an older one
   refuses the fields in a `version: 2` file, and with another version it ignores
   them and runs the source itself.
+- An older serve, or an older worker under a newer serve, ignores `stopSource`
+  and starts the source again as after any error.
 
 ## The extension kind
 

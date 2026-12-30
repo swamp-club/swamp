@@ -28,6 +28,7 @@ import { RpcError, type RpcHandler } from "../../domain/remote/rpc_channel.ts";
 import { channelPair } from "../../domain/remote/channel_pair_test_helpers.ts";
 import { BundleRegistry } from "../bundle_registry.ts";
 import { SourceRuns } from "../source_runs.ts";
+import { isStopSourceError } from "../../domain/event_sources/event_source.ts";
 import {
   SourceWorkerGoneError,
   WorkerEventSource,
@@ -124,6 +125,22 @@ Deno.test("WorkerEventSource: what the worker reports, or a lost connection, fai
   });
   await assertRejects(() => f.run(), Error, "control socket closed");
   assertEquals(f.runs.size, 0);
+});
+
+Deno.test("WorkerEventSource: passes on whether the source asked not to be started again", async () => {
+  for (
+    const [stop, expected] of [[true, true], [false, false], [undefined, false]]
+  ) {
+    const f = fixture(() =>
+      Promise.resolve({ status: "failed", error: "a stream", stop })
+    );
+    const error = await assertRejects(
+      () => f.run(),
+      Error,
+      "on worker 'w-1': a stream",
+    );
+    assertEquals(isStopSourceError(error), expected);
+  }
 });
 
 Deno.test("WorkerEventSource: tells a worker that is gone from a source that failed, and which runs may still go on", async () => {

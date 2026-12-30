@@ -21,7 +21,10 @@ import type {
   EventSource,
   SourceEvent,
 } from "../domain/event_sources/event_source.ts";
-import { EVENT_SOURCE_CREATE_TIMEOUT_MS } from "../domain/event_sources/event_source.ts";
+import {
+  EVENT_SOURCE_CREATE_TIMEOUT_MS,
+  isStopSourceError,
+} from "../domain/event_sources/event_source.ts";
 import { sourceEventProblem } from "../domain/event_sources/source_event.ts";
 import {
   parseExtensionConfig,
@@ -156,6 +159,7 @@ export async function runSourceRunner(
     result = {
       status: "failed",
       error: message.slice(0, MAX_SOURCE_ERROR_LENGTH),
+      ...(isStopSourceError(error) ? { stop: true } : {}),
     };
   } finally {
     clearTimeout(orphaned);

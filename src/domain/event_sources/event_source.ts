@@ -43,7 +43,21 @@ export interface EventSourceRunContext {
   readonly signal: AbortSignal;
 }
 
-/** what an extension's create returns; a run that ends early is started again */
+/**
+ * what an extension's create returns; a run that ends early is started again,
+ * unless it threw an error marked stopSource
+ */
 export interface EventSource {
   run(context: EventSourceRunContext): Promise<void>;
+}
+
+/** thrown by a source that starting again cannot help, only a change by someone */
+export interface StopSourceError extends Error {
+  readonly stopSource: true;
+}
+
+/** a property, not a class: an extension is bundled and shares none with swamp */
+export function isStopSourceError(error: unknown): boolean {
+  return (error as Partial<StopSourceError> | null | undefined)?.stopSource ===
+    true;
 }

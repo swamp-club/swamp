@@ -21,12 +21,14 @@ import type {
   EventSource,
   EventSourceRunContext,
   SourceEvent,
+  StopSourceError,
 } from "./event_source.ts";
 import type { EventSourceTypeInfo } from "./event_source_type_registry.ts";
 import type {
   EventSource as TestingSource,
   EventSourceRunContext as TestingContext,
   SourceEvent as TestingEvent,
+  StopSourceError as TestingStopError,
 } from "../../../packages/testing/event_source_types.ts";
 import type { EventSourceExport } from "../../../packages/testing/event_source_conformance.ts";
 
@@ -48,6 +50,12 @@ function _sources(
 ): [EventSource, TestingSource] {
   return [a, b];
 }
+function _stops(
+  a: TestingStopError,
+  b: StopSourceError,
+): [StopSourceError, TestingStopError] {
+  return [a, b];
+}
 function _create(
   a: EventSourceExport["create"],
 ): EventSourceTypeInfo["create"] {
@@ -60,5 +68,5 @@ const _sameEventFields: Record<
 > = {};
 
 Deno.test("testing package event source types: compile-time compatibility check", () => {
-  void [_events, _contexts, _sources, _create, _sameEventFields];
+  void [_events, _contexts, _sources, _stops, _create, _sameEventFields];
 });
