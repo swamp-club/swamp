@@ -2758,6 +2758,7 @@ async function runRefused(
         }]),
       refusedCreates: {
         find: () => Promise.resolve({ kind: "ready", definition, type }),
+        refusedBefore: () => Promise.resolve(false),
         saved: () => Promise.resolve(options.saved ?? true),
         refresh: () => {
           refreshed = true;

@@ -21,6 +21,7 @@ import { wordedText, wordedUserError } from "../../domain/behavior_wording.ts";
 import type { UserError } from "../../domain/errors.ts";
 import { resolve, SEPARATOR } from "@std/path";
 import { SWAMP_OWNED_DIR_NAMES } from "../../domain/datastore/datastore_config.ts";
+import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import { SWAMP_SUBDIRS, swampPath } from "./paths.ts";
 
 /** what a checkout keeps of creates that were refused for good */
@@ -40,16 +41,20 @@ export interface StoppedCreate {
 
 type ByNamespace = ReadonlyMap<string, RefusedDefinitions>;
 
-// by checkout, so a repository built anywhere in the process finds it, then by
+// by checkout, so a repository built anywhere in this process finds it, then by
 // namespace, since one checkout holds several and one's refresh says nothing
 // of another's
-const byRepoDir = new Map<string, Map<string, RefusedDefinitions>>();
+const processState = processRuntimeSlot(() => ({
+  byRepoDir: new Map<string, Map<string, RefusedDefinitions>>(),
+  realDirs: new Map<string, string>(),
+}));
 
 export function setRefusedDefinitions(
   repoDir: string,
   namespace: string,
   refused: RefusedDefinitions,
 ): void {
+  const { byRepoDir } = processState();
   const key = realDir(repoDir);
   const held = byRepoDir.get(key) ?? new Map<string, RefusedDefinitions>();
   if (refused.ids.size === 0 && (refused.stopped?.size ?? 0) === 0) {
@@ -59,10 +64,9 @@ export function setRefusedDefinitions(
   else byRepoDir.set(key, held);
 }
 
-const realDirs = new Map<string, string>();
-
 /** a datastore opens its checkout by its real path, a repository as given */
 function realDir(repoDir: string): string {
+  const { realDirs } = processState();
   const given = resolve(repoDir);
   let real = realDirs.get(given);
   if (real === undefined) {
@@ -86,6 +90,7 @@ export function refusedDefinitionsOf(
 
 /** for a reader of every namespace at once, as the checkout's catalog is */
 export function refusedByNamespace(repoDir: string): ByNamespace | undefined {
+  const { byRepoDir } = processState();
   return byRepoDir.size === 0 ? undefined : byRepoDir.get(realDir(repoDir));
 }
 

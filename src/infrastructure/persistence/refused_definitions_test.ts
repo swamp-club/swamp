@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
+import { ProcessRuntime } from "../runtime/process_runtime.ts";
 import {
   isRefusedLeftover,
   namespaceOfCachePath,
@@ -63,4 +64,15 @@ Deno.test("refused definitions: a path in .swamp/ tells whose records it holds",
   assertEquals(of(".swamp", "outputs", "t"), "");
   assertEquals(of(".swamp", "infra", "auto-definitions"), "infra");
   assertEquals(of("models", "t"), undefined);
+});
+
+Deno.test("refused definitions: another process of the same checkout keeps its own (swamp-club#6615)", () => {
+  const repoDir = join("/none", "two-processes");
+  const ids = new Set(["refused"]);
+  const [one, other] = [new ProcessRuntime("one"), new ProcessRuntime("other")];
+  one.run(() => setRefusedDefinitions(repoDir, "", { ids, withoutData: ids }));
+  const seen = () => refusedDefinitionsOf(repoDir, "")?.ids;
+  assertEquals(other.run(seen), undefined);
+  other.run(() => setRefusedDefinitions(repoDir, "", NONE));
+  assertEquals(one.run(seen), ids);
 });
