@@ -40,6 +40,7 @@ interface Case {
   readonly dispatched?: boolean;
   readonly runtimeTags?: Record<string, string>;
   readonly lastEvaluated?: boolean;
+  readonly lockHolderTokens?: string;
 }
 
 function checkOf(given: Case): { client: string } | undefined {
@@ -54,7 +55,11 @@ function checkOf(given: Case): { client: string } | undefined {
     {
       authConfig: { mode: given.mode ?? "token" },
     } as Pick<ConnectionContext, "authConfig">,
-    { runtimeTags: given.runtimeTags, lastEvaluated: given.lastEvaluated },
+    {
+      runtimeTags: given.runtimeTags,
+      lastEvaluated: given.lastEvaluated,
+      lockHolderTokens: given.lockHolderTokens,
+    },
   ));
 }
 
@@ -84,6 +89,7 @@ const ABSENT: Record<string, Case> = {
   "an agent": { client: "direct:cli", agent: "a1" },
   "a dispatched request": { client: "direct:cli", dispatched: true },
   "an app's run": { runtimeTags: { "swamp.app": "@acme/cost" } },
+  "a CLI that another run started": { lockHolderTokens: "t1" },
   "cached arguments": { lastEvaluated: true },
 };
 

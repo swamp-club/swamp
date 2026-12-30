@@ -1946,6 +1946,7 @@ export function checkedInitiator(
   request: {
     readonly runtimeTags?: Readonly<Record<string, string>>;
     readonly lastEvaluated?: boolean;
+    readonly lockHolderTokens?: string;
   },
 ): InitiatorCheck | undefined {
   if (ctx.authConfig.mode === "none" || principal?.kind !== "user") {
@@ -1954,6 +1955,8 @@ export function checkedInitiator(
   const caller = accessCallerOf(socket, principal);
   if (isCeilinged(caller) || dispatchedSockets.has(socket)) return undefined;
   if (isAppStartedRun(request.runtimeTags)) return undefined;
+  // a CLI sends these only when another run started it
+  if (request.lockHolderTokens !== undefined) return undefined;
   // cached arguments may be another person's
   if (request.lastEvaluated === true) return undefined;
   return new InitiatorCheck(clientConditionValue(caller.client));

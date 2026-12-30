@@ -771,8 +771,9 @@ execute: async (args, context) => {
   workflow, not one after a `manual_approval` gate or a signal wait.
 - It says who started the run, not who chose its arguments: a saved workflow can
   fill them in. Take what is being approved from an input the person sends.
-- It is checked once, when the run starts. An agent that holds a person's own
-  token looks like that person.
+- It is checked once, when the run starts. An agent or a script that uses a
+  person's own token looks like that person. A `swamp` command that a running
+  method starts goes without it only while that run holds a lock.
 - It guards against how a run was started, not against installed extension code
   or data somebody else wrote.
 - On swamp versions without it, it is `undefined`, so a check like the one above

@@ -35,7 +35,7 @@ export class InitiatorCheck {
   static forMethod(
     check: unknown,
   ): { readonly client: string } | undefined {
-    return check instanceof InitiatorCheck
+    return typeof check === "object" && check !== null && #client in check
       ? Object.freeze({ client: check.#client })
       : undefined;
   }

@@ -57,6 +57,11 @@ resolve is decided on the configured value and fails in execution as before.
 
 Implementation: `src/domain/access/service_principal.ts`.
 
+The principal is resolved once per connection and attached to every request on
+that WebSocket. In `none` auth mode there is no principal and no authorization.
+
+Implementation: `src/domain/access/principal.ts`.
+
 ### A checked initiator
 
 A run's `initiatedBy` says who started it, and only for a run serve starts is it
@@ -73,6 +78,8 @@ workflow or method run for a client. It is absent for:
   takes a person's own token too, so the ceiling alone does not tell;
 - a run tagged `swamp.app`. An app uses its viewer's session, and the dashboard's
   broker sets the tag over the app's own value;
+- a CLI that another run started, when it sends that run's `lockHolderTokens`. It
+  has none to send when the run holds no lock;
 - `lastEvaluated`, whose arguments another person may have evaluated.
 
 It does not travel. A nested workflow, a `runModel` or `asCaller` run, and a
@@ -84,11 +91,6 @@ data shaped like one never counts.
 
 It trusts installed extensions, which can build a context themselves, and it is
 checked once: revoking the token during the run does not take it away.
-
-The principal is resolved once per connection and attached to every request on
-that WebSocket. In `none` auth mode there is no principal and no authorization.
-
-Implementation: `src/domain/access/principal.ts`.
 
 ### Server-token authentication
 

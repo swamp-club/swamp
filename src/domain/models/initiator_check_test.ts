@@ -38,6 +38,7 @@ Deno.test("InitiatorCheck: nothing shaped like a check counts as one", () => {
     { ...made },
     structuredClone({ client: "direct:cli" }),
     JSON.parse(JSON.stringify(made)),
+    Object.create(InitiatorCheck.prototype),
   ];
   for (const value of lookalikes) {
     assertEquals(InitiatorCheck.forMethod(value), undefined);

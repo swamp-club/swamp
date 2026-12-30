@@ -321,6 +321,7 @@ for (const detached of [false, true]) {
         await start({ runtimeTags: { "swamp.app": "@acme/app" } }),
         absent,
       );
+      assertEquals(await start({ lockHolderTokens: "t1" }), absent);
       assertEquals(await start({}, { client: "integration:ops" }), absent);
       const principal: Principal = { kind: "service", id: "nightly" };
       assertEquals(await start({}, { principal }), absent);
