@@ -619,6 +619,18 @@ Deno.test("createModelTestContext: exposes a caller for methods that refuse othe
   assertEquals(context.calledBy, calledBy);
 });
 
+Deno.test("createModelTestContext: leaves initiatorChecked unset by default, as in a local run", () => {
+  const { context } = createModelTestContext();
+  assertEquals("initiatorChecked" in context, false);
+});
+
+Deno.test("createModelTestContext: exposes what serve checked of who started the run", () => {
+  const { context } = createModelTestContext({
+    initiatorChecked: { client: "direct:cli" },
+  });
+  assertEquals(context.initiatorChecked, { client: "direct:cli" });
+});
+
 Deno.test("readResourcePaths: returns only those places from a stored resource", async () => {
   const { context } = createModelTestContext({
     storedResources: {

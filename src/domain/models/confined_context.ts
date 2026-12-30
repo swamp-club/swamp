@@ -21,7 +21,7 @@ import { UserError } from "../errors.ts";
 import type { CallerAccess } from "../vaults/run_scope_ports.ts";
 import type { MethodContext } from "./model.ts";
 
-type Treatment = "kept" | "filtered" | "withheld";
+type Treatment = "kept" | "filtered" | "withheld" | "removed";
 
 /** covers every field, so a new one can't reach a confined method unclassified */
 const TREATMENTS: Readonly<Record<keyof MethodContext, Treatment>> = {
@@ -35,6 +35,8 @@ const TREATMENTS: Readonly<Record<keyof MethodContext, Treatment>> = {
   lifecycle: "kept",
   serve: "kept",
   calledBy: "kept",
+  // a withheld field is a function, which would read as checked
+  initiatorChecked: "removed",
   traceHeaders: "kept",
   cloudControlClientFactory: "kept",
   dataRepository: "filtered",
@@ -141,9 +143,13 @@ export function confineContext(
       },
     }),
   };
-  return Object.assign({ ...context }, refused, filtered, {
+  const confined = Object.assign({ ...context }, refused, filtered, {
     dataRepository: withheld("dataRepository", {
       namespace: context.dataRepository.namespace,
     }) as MethodContext["dataRepository"],
   });
+  for (const [name, treatment] of Object.entries(TREATMENTS)) {
+    if (treatment === "removed") Reflect.deleteProperty(confined, name);
+  }
+  return confined;
 }

@@ -344,6 +344,12 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    */
   readonly calledBy?: CalledBy;
   /**
+   * Present when serve authenticated the user who started exactly this run,
+   * with a sign-in of their own. `client` is their token's client. Absent in
+   * every local run, in a resumed run and in whatever this run starts.
+   */
+  readonly initiatorChecked?: { readonly client: string };
+  /**
    * Acts as whoever started this run, within a ceiling. Absent on a remote
    * worker and in a method that was itself run this way.
    */

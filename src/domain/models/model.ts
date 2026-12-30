@@ -232,6 +232,13 @@ export interface MethodContext {
   readonly calledBy?: CalledBy;
 
   /**
+   * present when serve authenticated the user who started exactly this run with
+   * a sign-in of their own; client is their token's client. Never in a resumed
+   * run, nor in what this run starts
+   */
+  readonly initiatorChecked?: { readonly client: string };
+
+  /**
    * W3C trace headers for this execution; pass them to spawned subprocesses or
    * outbound requests. Always this execution's own context, even with
    * concurrent methods. Empty when tracing is off.

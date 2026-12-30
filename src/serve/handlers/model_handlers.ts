@@ -230,6 +230,7 @@ import {
   authorizeAnyOrReject,
   authorizeOrReject,
   authorizeRetag,
+  checkedInitiator,
   clientErrorDetails,
   confirmRunReplicated,
   type ConnectionContext,
@@ -1055,6 +1056,7 @@ export async function handleModelMethodRun(
     let answeredError: unknown;
     let deregistered = false;
     const initiatedBy = principal ? principalToString(principal) : "ghost";
+    const initiatorChecked = checkedInitiator(socket, principal, ctx, payload);
     // refusals are audited with the request id: this path has no run id yet,
     // since the run's id is first reported on its completed event, after any
     // refusal; the request id is what the caller and cancel registry know
@@ -1317,6 +1319,7 @@ export async function handleModelMethodRun(
                       traceparent: payload.traceparent,
                       tracestate: payload.tracestate,
                       initiatedBy,
+                      initiatorChecked,
                       instanceId: ctx.instanceId,
                       onStoredRun: (run) => integrationRun?.note(run),
                     }),
@@ -1441,6 +1444,7 @@ export async function handleModelMethodRun(
   );
 
   const initiatedBy = principal ? principalToString(principal) : "ghost";
+  const initiatorChecked = checkedInitiator(socket, principal, ctx, payload);
   const buffer = new RunEventBuffer(DEFAULT_BUFFER_CAPACITY, {
     holdOutcome: ctx.holdRepliesUntilCommitted === true,
   });
@@ -1711,6 +1715,7 @@ export async function handleModelMethodRun(
                       traceparent: payload.traceparent,
                       tracestate: payload.tracestate,
                       initiatedBy,
+                      initiatorChecked,
                       instanceId: ctx.instanceId,
                       onStoredRun: integrationRun.note,
                     }),

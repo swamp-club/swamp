@@ -57,6 +57,34 @@ resolve is decided on the configured value and fails in execution as before.
 
 Implementation: `src/domain/access/service_principal.ts`.
 
+### A checked initiator
+
+A run's `initiatedBy` says who started it, and only for a run serve starts is it
+serve's own finding. A method learns the difference from
+`context.initiatorChecked`, which is present when a user, signed in to serve with
+a sign-in of their own, started exactly this run. `checkedInitiator` in
+`src/serve/handlers/shared.ts` decides it, for the four calls that start a
+workflow or method run for a client. It is absent for:
+
+- a service or worker principal, and auth mode none;
+- a ceilinged caller: an integration, a delegation or an agent acts for the
+  person and is not the person;
+- a request serve sends for someone, which `dispatchServeRequest` marks. `/mcp`
+  takes a person's own token too, so the ceiling alone does not tell;
+- a run tagged `swamp.app`. An app uses its viewer's session, and the dashboard's
+  broker sets the tag over the app's own value;
+- `lastEvaluated`, whose arguments another person may have evaluated.
+
+It does not travel. A nested workflow, a `runModel` or `asCaller` run, and a
+method on a worker go without it, and so does every resumed run: a resume runs
+the workflow as it is by then, so a step edited in between would run as checked.
+Nothing is stored on the run, so there is nothing to forge in a forwarded record.
+`InitiatorCheck` is a class, and `buildMethodContext` takes an instance only, so
+data shaped like one never counts.
+
+It trusts installed extensions, which can build a context themselves, and it is
+checked once: revoking the token during the run does not take it away.
+
 The principal is resolved once per connection and attached to every request on
 that WebSocket. In `none` auth mode there is no principal and no authorization.
 

@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { confineContext } from "./confined_context.ts";
+import { InitiatorCheck } from "./initiator_check.ts";
+import type { CallerAccess } from "../vaults/run_scope_ports.ts";
 import {
   assert,
   assertEquals,
@@ -289,4 +292,34 @@ Deno.test("buildMethodContext: calledBy is carried when supplied and leaves no k
     "calledBy" in buildMethodContext(makeCommon(), makeInvocation()),
     false,
   );
+});
+
+Deno.test("buildMethodContext: initiatorChecked is carried only from a check serve made, and not into a second context", () => {
+  const context = buildMethodContext(
+    makeCommon(),
+    makeInvocation({ initiatorChecked: new InitiatorCheck("direct:cli") }),
+  );
+  assertEquals(context.initiatorChecked, { client: "direct:cli" });
+
+  for (const copied of [context.initiatorChecked, { client: "direct:cli" }]) {
+    assertEquals(
+      "initiatorChecked" in buildMethodContext(
+        makeCommon(),
+        makeInvocation({
+          initiatorChecked: copied as unknown as InitiatorCheck,
+        }),
+      ),
+      false,
+    );
+  }
+});
+
+Deno.test("confineContext: removes initiatorChecked, so that it cannot read as true", () => {
+  const context = buildMethodContext(
+    makeCommon(),
+    makeInvocation({ initiatorChecked: new InitiatorCheck("direct:cli") }),
+  );
+  const confined = confineContext(context, {} as CallerAccess);
+  assertEquals("initiatorChecked" in confined, false);
+  assertEquals(confined.methodName, context.methodName);
 });

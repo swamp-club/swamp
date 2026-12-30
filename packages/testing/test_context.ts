@@ -103,6 +103,8 @@ export interface ModelTestContextOptions<
   serve?: { instanceId: string };
   /** The caller to expose as context.calledBy, as a run started by runModel sees it (default: unset). */
   calledBy?: CalledBy;
+  /** What serve checked, to expose as context.initiatorChecked (default: unset, as in every local run). */
+  initiatorChecked?: { client: string };
   /**
    * Stub for context.findResource (default: no records and nothing invalid).
    */
@@ -400,6 +402,9 @@ export function createModelTestContext<
     traceHeaders: options?.traceHeaders,
     ...(options?.serve ? { serve: options.serve } : {}),
     ...(options?.calledBy ? { calledBy: options.calledBy } : {}),
+    ...(options?.initiatorChecked
+      ? { initiatorChecked: options.initiatorChecked }
+      : {}),
     logger,
     writeResource,
     readResource,

@@ -66,6 +66,7 @@ import { buildOutputSpecs } from "../../domain/models/output_spec_builder.ts";
 import type { ReportResultView } from "./model_method_run_view.ts";
 import type { Definition } from "../../domain/definitions/definition.ts";
 import type { InputsSchema } from "../../domain/definitions/definition.ts";
+import type { InitiatorCheck } from "../../domain/models/initiator_check.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { ResourceAttributeBudget } from "../../domain/models/resource_attribute_budget.ts";
 import type { DataHandle, ModelDefinition } from "../../domain/models/model.ts";
@@ -522,6 +523,8 @@ export interface ModelMethodRunInput {
   traceparent?: string;
   tracestate?: string;
   initiatedBy?: string;
+  /** serve-internal: serve checked who started this run; never set from a client */
+  initiatorChecked?: InitiatorCheck;
   instanceId?: string;
   /** refuse the run as stale unless the behavior's record still matches */
   anchor?: FiringAnchor;
@@ -1884,6 +1887,7 @@ export async function* modelMethodRun(
                             outputId: output.id,
                             runtimeTags: input.runtimeTags,
                             initiatedBy: input.initiatedBy,
+                            initiatorChecked: input.initiatorChecked,
                             tagOverrides: input.initiatedBy
                               ? { initiatedBy: input.initiatedBy }
                               : undefined,

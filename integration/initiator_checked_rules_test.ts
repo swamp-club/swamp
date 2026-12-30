@@ -1,0 +1,116 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals } from "@std/assert";
+import { join } from "@std/path";
+import { APP_RUN_TAG } from "../packages/dashboard/src/apps/broker.ts";
+import { isAppStartedRun } from "../src/domain/models/initiator_check.ts";
+import {
+  callArguments,
+  productionSourceFiles,
+  repoRelative,
+  ROOT,
+  SRC_DIR,
+} from "./arch_fitness_helpers.ts";
+
+/** a method may trust the field only while each of these carries it by name */
+const MAY_NAME_IT = [
+  "src/domain/models/confined_context.ts",
+  "src/domain/models/method_context.ts",
+  "src/domain/models/model.ts",
+  "src/domain/workflows/execution_service.ts",
+  "src/libswamp/models/run.ts",
+  "src/libswamp/workflows/run.ts",
+  "src/serve/handlers/model_handlers.ts",
+  "src/serve/handlers/workflow_handlers.ts",
+];
+
+Deno.test("initiatorChecked rules: only the listed files name the field", async () => {
+  const naming: string[] = [];
+  for await (const path of productionSourceFiles(SRC_DIR)) {
+    if (/\binitiatorChecked\b/.test(await Deno.readTextFile(path))) {
+      naming.push(repoRelative(path));
+    }
+  }
+  assertEquals(
+    naming.sort(),
+    MAY_NAME_IT,
+    "a new path for the field must be a decision: it says that a person started exactly this run",
+  );
+});
+
+Deno.test("initiatorChecked rules: only checkedInitiator makes a check, and only the run handlers ask it", async () => {
+  const makes: string[] = [];
+  const asks: string[] = [];
+  for await (const path of productionSourceFiles(SRC_DIR)) {
+    const source = await Deno.readTextFile(path);
+    const count = (pattern: RegExp) => source.match(pattern)?.length ?? 0;
+    for (let i = 0; i < count(/new InitiatorCheck\(/g); i++) {
+      makes.push(repoRelative(path));
+    }
+    for (let i = 0; i < count(/= checkedInitiator\(/g); i++) {
+      asks.push(repoRelative(path));
+    }
+  }
+  assertEquals(makes, ["src/serve/handlers/shared.ts"]);
+  assertEquals(asks.sort(), [
+    "src/serve/handlers/model_handlers.ts",
+    "src/serve/handlers/model_handlers.ts",
+    "src/serve/handlers/workflow_handlers.ts",
+  ]);
+});
+
+Deno.test("initiatorChecked rules: of the callers that start runs, only the four in the run handlers set it", async () => {
+  const setting: string[] = [];
+  for await (const path of productionSourceFiles(SRC_DIR)) {
+    const source = await Deno.readTextFile(path);
+    const calls =
+      /\b(modelMethodRun|executeWorkflowWithLocks|executeMethodRunWithLock|executeModelMethodWithLocks|startDetachedResume|\w*[sS]ervice\.(?:run|resume|recover))\(/g;
+    for (const call of source.matchAll(calls)) {
+      const open = call.index + call[0].length - 1;
+      const before = source.slice(Math.max(0, call.index - 20), call.index);
+      if (/function\*?\s$/.test(before)) continue;
+      const args = callArguments(source, open).join(",");
+      if (/\binitiatorChecked\b/.test(args)) {
+        setting.push(`${repoRelative(path)} ${call[1]}`);
+      }
+    }
+  }
+  assertEquals(setting.sort(), [
+    "src/libswamp/workflows/run.ts service.run",
+    "src/serve/handlers/model_handlers.ts modelMethodRun",
+    "src/serve/handlers/model_handlers.ts modelMethodRun",
+    "src/serve/handlers/workflow_handlers.ts executeWorkflowWithLocks",
+    "src/serve/handlers/workflow_handlers.ts executeWorkflowWithLocks",
+  ]);
+});
+
+Deno.test("initiatorChecked rules: every request serve sends for someone is marked before anything else sees it", async () => {
+  const source = await Deno.readTextFile(
+    join(ROOT, "src/serve/request_dispatch.ts"),
+  );
+  const made = source.indexOf("createCallerReplySocket(\n");
+  const marked = source.indexOf("  markDispatched(socket);");
+  const prepared = source.indexOf("call.prepare?.(socket)");
+  assert(made !== -1 && made < marked && marked < prepared);
+});
+
+Deno.test("initiatorChecked rules: serve knows the tag the dashboard puts on an app's runs", () => {
+  assert(isAppStartedRun({ [APP_RUN_TAG]: "@acme/cost" }));
+});
