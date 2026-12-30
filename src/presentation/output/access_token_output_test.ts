@@ -205,16 +205,20 @@ Deno.test("renderServerTokenList: a shadowed token that is already revoked gets 
 });
 
 Deno.test("renderServerTokenRevoke: names the id only when login reaches another definition", () => {
-  const render = (resolution: "current" | "shadowed") =>
+  const render = (
+    resolution: "current" | "shadowed",
+    alreadyRevoked = false,
+  ) =>
     captureLogs(() =>
       renderServerTokenRevoke({
         name: "my-ui",
         definitionId: "def-b",
         resolution,
         state: "revoked",
-        alreadyRevoked: false,
+        alreadyRevoked,
       }, "log")
     );
   assertStringIncludes(render("shadowed"), "def-b");
+  assertStringIncludes(render("shadowed", true), "def-b");
   assertEquals(render("current").includes("def-b"), false);
 });

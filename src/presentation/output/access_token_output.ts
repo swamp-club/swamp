@@ -167,6 +167,15 @@ export function renderServerTokenList(
   writeOutput(lines.join("\n"));
 }
 
+/** the name alone does not say which of several tokens was revoked */
+function shadowedTokenLines(data: ServerTokenRevokeData): string[] {
+  if (data.resolution !== "shadowed") return [];
+  return [
+    `${bold(cyan("ID:"))} ${escapeControlCharacters(data.definitionId)}`,
+    dim("Login with this name reaches another definition, which is unchanged."),
+  ];
+}
+
 export function renderServerTokenRevoke(
   data: ServerTokenRevokeData,
   mode: OutputMode,
@@ -176,9 +185,10 @@ export function renderServerTokenRevoke(
     return;
   }
   if (data.alreadyRevoked) {
-    writeOutput(
+    writeOutput([
       `Token ${bold(escapeControlCharacters(data.name))} was already revoked.`,
-    );
+      ...shadowedTokenLines(data),
+    ].join("\n"));
     return;
   }
   const lines = [
@@ -191,15 +201,7 @@ export function renderServerTokenRevoke(
       `${bold(cyan("Revoked at:"))} ${escapeControlCharacters(data.revokedAt)}`,
     );
   }
-  if (data.resolution === "shadowed") {
-    lines.push(
-      `${bold(cyan("ID:"))} ${escapeControlCharacters(data.definitionId)}`,
-      dim(
-        "Login with this name reaches another definition, which is unchanged.",
-      ),
-    );
-  }
-  writeOutput(lines.join("\n"));
+  writeOutput([...lines, ...shadowedTokenLines(data)].join("\n"));
 }
 
 export function renderServerTokenRotate(

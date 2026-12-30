@@ -35,8 +35,8 @@ import {
   withServerTokenLock,
 } from "../../infrastructure/persistence/server_token_lock.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
+import { pullServerTokenTarget } from "../server_token_target.ts";
 import { SERVER_TOKEN_MODEL_TYPE } from "../../domain/models/access/server_token_model.ts";
-import { serverTokenTargetRefusal } from "../../libswamp/access/token_holders.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import {
   createServerTokenRevokeDeps,
@@ -115,10 +115,16 @@ export const accessTokenRevokeCommand = withRemoteOptions(
   // may be a definition id, so lock the name it resolves to.
   const lockName = await serverTokenLockName(repoContext.definitionRepo, name);
   await withServerTokenLock(datastoreConfig, lockName, async () => {
-    const token = await deps.resolveToken(name);
-    if (token.kind !== "found") {
-      throw new UserError(serverTokenTargetRefusal(token, name).message);
-    }
+    const token = await pullServerTokenTarget(
+      {
+        resolveToken: deps.resolveToken,
+        syncService,
+        datastoreConfig,
+        catalogStore: repoContext.catalogStore,
+      },
+      name,
+      lockName,
+    );
     const modelLocks: ModelLockResult = await acquireModelLocks(
       datastoreConfig,
       [
