@@ -1512,6 +1512,14 @@ export type ModelMethodRunEvent =
   }
   | { kind: "global_args_updated"; definitionName: string }
   | {
+    /** given for this run in place of what models/ holds; names, never values */
+    kind: "global_args_run_only";
+    definitionName: string;
+    definitionPath: string;
+    argumentNames: string[];
+    message: string;
+  }
+  | {
     kind: "definition_tags_not_applied";
     definitionName: string;
     tagKeys: string[];

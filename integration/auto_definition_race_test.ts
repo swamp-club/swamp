@@ -78,6 +78,8 @@ Deno.test("integration: concurrent auto-creation converges on a single definitio
         savedDefinitions.push(def);
         return Promise.resolve();
       },
+      isAutoDefinition: () => Promise.resolve(true),
+      authorizeRunOnlyArgs: () => {},
       getDefinitionPath: (_type: ModelType, id: string) =>
         join(defsDir, `${id}.yaml`),
     };
@@ -162,6 +164,8 @@ Deno.test("integration: concurrent auto-creators each run with their own globalA
         stored = Definition.fromData(def.toData());
         return Promise.resolve();
       },
+      isAutoDefinition: () => Promise.resolve(true),
+      authorizeRunOnlyArgs: () => {},
       getDefinitionPath: (_type: ModelType, id: string) =>
         join(tmpDir, `${id}.yaml`),
     };

@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { AssignedRunIdError } from "./accepted_run.ts";
-import { definitionSecrets } from "../models/definition_approval.ts";
+import {
+  ALTERED_BY_RUN,
+  definitionSecrets,
+} from "../models/definition_approval.ts";
 import type { Workflow } from "./workflow.ts";
 import type { Job } from "./job.ts";
 import { Step } from "./step.ts";
@@ -1546,6 +1549,8 @@ export interface DirectTypeResolveResult {
   modelType: ModelType;
   created: boolean;
   unheldTags?: string[];
+  /** global arguments the step used in place of what models/ holds */
+  runOnlyArguments?: string[];
   /** said in the run's log */
   notice?: string;
   routedMethodInputs: Record<string, unknown>;
@@ -2200,6 +2205,7 @@ export class DefaultStepExecutor implements StepExecutor {
     let storedDefinition = false;
     let unheldTags: readonly string[] = [];
     let notice: string | undefined;
+    let runOnlyArguments: string[] | undefined;
     const isAutoDefinition = (definition: Definition, type: ModelType) =>
       allDeps.isAutoDefinition?.(definition, type) ?? Promise.resolve(false);
     if (task.modelType && task.modelName) {
@@ -2312,6 +2318,7 @@ export class DefaultStepExecutor implements StepExecutor {
       );
       unheldTags = result.unheldTags ?? [];
       notice = result.notice;
+      runOnlyArguments = result.runOnlyArguments;
 
       originalDefinition = result.definition;
       modelType = result.modelType;
@@ -2462,6 +2469,12 @@ export class DefaultStepExecutor implements StepExecutor {
       type: modelType.normalized,
     });
     if (notice !== undefined) runLogger.warn("{notice}", { notice });
+    if (runOnlyArguments) {
+      runLogger.info(
+        "Global arguments given for this step only, {name} in models/ keeps its own: {names}",
+        { name: originalDefinition.name, names: runOnlyArguments },
+      );
+    }
     if (unheldTags.length > 0) {
       const message =
         unheldCreationTagsText(originalDefinition.name, unheldTags).text;
@@ -2531,7 +2544,11 @@ export class DefaultStepExecutor implements StepExecutor {
       );
     }
 
-    const secretsOf = await definitionSecrets(modelDef, originalDefinition);
+    const secretsOf = await definitionSecrets(
+      modelDef,
+      originalDefinition,
+      runOnlyArguments ? { altered: ALTERED_BY_RUN } : {},
+    );
 
     // hashed over the stored definition as authored, before inputs are written
     // into it, so the hash changes only when the definition does and holds no
@@ -2932,6 +2949,7 @@ export class DefaultStepExecutor implements StepExecutor {
           stepName: ctx.stepName,
           initiatedBy: ctx.initiatedBy,
           bundleFingerprint: modelDef.sourceFingerprint,
+          ...(runOnlyArguments ? { runOnlyArguments } : {}),
         },
       });
 

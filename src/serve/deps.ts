@@ -20,7 +20,10 @@
 import type { AcceptedRunOutcome } from "../domain/workflows/accepted_run.ts";
 import { mayStartLater } from "./start_later.ts";
 import { isInterruption } from "../domain/workflows/run_interruption.ts";
-import { refuseSaveInRun } from "../domain/models/definition_approval.ts";
+import {
+  refuseRunOnlyArgs,
+  refuseSaveInRun,
+} from "../domain/models/definition_approval.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../domain/workflows/signal_wait_store.ts";
 import { join } from "@std/path";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
@@ -249,8 +252,12 @@ export async function createWorkflowRunDeps(
                 ? autoDefRepo.saveCreated(type, def)
                 : autoDefRepo.save(type, def);
             },
-            getDefinitionPath: (type, id) =>
-              autoDefRepo.getPath(type, id as DefinitionId),
+            getDefinitionPath: (type, id, authored) =>
+              (authored ? repoContext.definitionRepo : autoDefRepo).getPath(
+                type,
+                id as DefinitionId,
+              ),
+            authorizeRunOnlyArgs: refuseRunOnlyArgs,
             isAutoDefinition: (definition, type) =>
               repoContext.definitionRepo.isAutoDefinition(definition, type),
             orphansReconnectable: repoContext.commitLog === undefined,
@@ -287,6 +294,7 @@ export async function createWorkflowRunDeps(
           modelType: result.modelType,
           created: result.created,
           unheldTags: result.unheldTags,
+          runOnlyArguments: result.runOnlyArguments,
           routedMethodInputs: result.routedInputs.methodArguments,
           authoredExpressions: result.authoredExpressions,
         };
@@ -493,7 +501,10 @@ export async function createModelMethodRunDeps(
       }
       : undefined,
     getDefinitionPath: isDirectExecution
-      ? (type, id) => {
+      ? (type, id, authored) => {
+        if (authored) {
+          return repoContext.definitionRepo.getPath(type, id as DefinitionId);
+        }
         return join(
           repoContext.autoDefinitionsDir,
           type.toDirectoryPath(),
@@ -501,6 +512,7 @@ export async function createModelMethodRunDeps(
         );
       }
       : undefined,
+    authorizeRunOnlyArgs: refuseRunOnlyArgs,
     autoDefinitionsDir: isDirectExecution
       ? repoContext.autoDefinitionsDir
       : undefined,

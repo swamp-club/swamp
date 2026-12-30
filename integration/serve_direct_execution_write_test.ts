@@ -270,6 +270,82 @@ Deno.test("serve workflow run: a direct step leaving out a global argument an ea
   });
 });
 
+async function authored(repo: ServeRepo, type: ModelType): Promise<string> {
+  const { definitionRepo } = repo.repoContext;
+  const definition = Definition.create({
+    name: NAME,
+    type: type.normalized,
+    globalArguments: { region: "us", zone: "a" },
+  });
+  await definitionRepo.save(type, definition);
+  return definitionRepo.getPath(type, definition.id);
+}
+
+for (const detached of [false, true]) {
+  Deno.test(
+    `serve direct execution (${
+      detached ? "detached" : "synchronous"
+    }): a writer's other argument over models/ holds for that run only, and the run names it`,
+    async () => {
+      await withRegionType(async (type, ran) => {
+        await withServeRepo(async (repo) => {
+          const path = await authored(repo, type);
+          const before = await Deno.readTextFile(path);
+          const frames = await sendRequest(
+            createServeCtx(repo, grants(type, true), { detached }),
+            directRun(type, "secret-eu"),
+            undefined,
+            { awaitRuns: detached },
+          );
+          assertEquals(runErrorCode(frames), undefined);
+          assertEquals(ran, ["ping"]);
+          assertEquals(await Deno.readTextFile(path), before);
+          const [output] = await repo.repoContext.outputRepo.findAll(type);
+          assertEquals(output.provenance.runOnlyArguments, ["region"]);
+          if (detached) return;
+          const kinds = frames.map((f) =>
+            (f.event as { kind?: string } | undefined)?.kind
+          );
+          assertEquals(kinds.includes("global_args_updated"), false);
+          const said = frames.map((f) => f.event as Record<string, unknown>)
+            .find((e) => e?.kind === "global_args_run_only");
+          assertEquals(said?.argumentNames, ["region"]);
+          assertEquals(said?.definitionPath, path);
+          assertEquals(JSON.stringify(said).includes("secret-eu"), false);
+        });
+      });
+    },
+  );
+}
+
+Deno.test("serve direct execution: a restricted type's argument is changed for one run only by an admin", async () => {
+  await withRegionType(async (type, ran) => {
+    await withServeRepo(async (repo) => {
+      await authored(repo, type);
+      const send = async (admin: boolean) =>
+        runErrorCode(
+          await sendRequest(
+            createServeCtx(repo, [
+              ...grants(type, true),
+              ...(admin
+                ? [grant({
+                  actions: ["admin"],
+                  resource: { kind: "access", pattern: "*" },
+                })]
+                : []),
+            ], { restrictedModelTypes: [type.normalized] }),
+            directRun(type, "eu"),
+          ),
+        );
+      assertEquals(await send(false), "unauthorized");
+      assertEquals(ran, []);
+      assertEquals(await send(true), undefined);
+      assertEquals(ran, ["ping"]);
+      assertEquals(await storedRegion(repo), "us");
+    });
+  });
+});
+
 Deno.test("serve direct execution: a restricted type's definition is saved only for an admin", async () => {
   await withRegionType(async (type, ran) => {
     await withServeRepo(async (repo) => {

@@ -452,16 +452,35 @@ the places it skipped, so nothing it did not check is evaluated.
 
 **Subsequent runs:** Swamp finds `my-vpc`, checks that its type matches
 `@swamp/aws/ec2/vpc` (a safety check), and runs. If the routed global arguments
-differ from the stored definition, the definition is updated and saved. This
-way parameterized workflows that vary inputs per run always use current values.
+differ from an auto-created definition, it is updated and saved. This way
+parameterized workflows that vary inputs per run always use current values. A
+run's arguments never change a definition in `models/`.
 
 A run that gives any global argument gives the whole set: a stored one it leaves
 out is dropped from an auto-created definition, even when the given ones are
-unchanged. A run that gives none keeps the stored set. A definition in `models/`
-still supplies what the run leaves out as long as the given values match it,
-since someone wrote those values. A global argument the method's own argument of
-the same name hides cannot be given through `--input`, so a run that routes its
-inputs never drops it. `workflow validate` follows the same rules.
+unchanged. A run that gives none keeps the stored set. A global argument the
+method's own argument of the same name hides cannot be given through `--input`,
+so a run that routes its inputs never drops it. `workflow validate` asks the same
+rule (`droppedGlobalArgs`).
+
+**Over a definition in `models/`**, given global arguments apply to that run
+only, since someone wrote the stored ones. A given value overrides the one it
+names, at the top level; every other stored value still applies. Nothing is
+saved, so the next run uses the stored values again, and `behavior edit` is how
+to change them for good.
+
+- The run says which arguments were its own (`global_args_run_only`) and its
+  output records their names, never their values, in
+  `provenance.runOnlyArguments`. Its `definitionHash` is of the stored form with
+  the given values, so it matches no stored definition.
+- The evaluated definition is saved as after any run, so `--last-evaluated` and a
+  resumed workflow run repeat that run's values, run-only ones included.
+- When a given value and a stored one break a rule of the type together, the
+  error names which came from the run and which from the definition.
+- Values of a definition written for an older type version are upgraded before
+  the given ones are laid over them, unless one holds an expression.
+- A step on a remote worker is decided where the run is, before dispatch; the
+  worker receives the merged arguments.
 
 **Storage:** Auto-created definitions live in `.swamp/auto-definitions/`, not
 `models/`. They give behavior data an ownership boundary without a hand-written
@@ -502,6 +521,7 @@ An app cannot set them. Who may set which tags is in
 | Do you manage values in the definition file?    | Yes                  | No                    |
 | Are values passed at runtime via `--input`?     | Sometimes            | Always                |
 | Is the definition git-tracked?                  | Yes                  | No                    |
+| Does a run with other global arguments save them? | No, that run only  | Yes                   |
 | Visible in `behavior search`?                   | Yes                  | No                    |
 | Stored in                                       | `models/`            | `.swamp/auto-definitions/` |
 

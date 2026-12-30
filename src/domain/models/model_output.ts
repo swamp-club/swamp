@@ -164,6 +164,8 @@ export const ExecutionProvenanceSchema = z.object({
   callerExtension: z.string().optional(),
   initiatedBy: z.string().optional(),
   bundleFingerprint: z.string().optional(),
+  // names only; definitionHash then matches no stored definition
+  runOnlyArguments: z.array(z.string()).optional(),
 });
 
 export type ExecutionProvenance = z.infer<typeof ExecutionProvenanceSchema>;

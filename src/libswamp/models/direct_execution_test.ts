@@ -51,6 +51,12 @@ import {
   withObservedSpans,
 } from "../../infrastructure/tracing/span_test_helpers.ts";
 
+/** what a run found was created by an earlier run, so changes are saved */
+const AUTO_CREATED = {
+  isAutoDefinition: () => Promise.resolve(true),
+  authorizeRunOnlyArgs: () => {},
+};
+
 function createTestModelDef(
   globalArgs?: z.ZodTypeAny,
   methodArgs?: Record<string, z.ZodTypeAny>,
@@ -266,6 +272,7 @@ Deno.test("resolveOrCreateDefinition: auto-creates definition with routed global
         savedDefinition = def;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/deploy/${id}.yaml`,
     },
     "test/deploy",
@@ -305,6 +312,7 @@ Deno.test("resolveOrCreateDefinition: refuses a parent-scoped deferred reference
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/deploy/${id}.yaml`,
     },
     "test/deploy",
@@ -356,6 +364,7 @@ Deno.test("resolveOrCreateDefinition: updates globalArgs when they differ on exi
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -398,6 +407,7 @@ Deno.test("resolveOrCreateDefinition: reports the stored definition's expression
         Promise.resolve({ definition: existingDef, type: resolvedType }),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -438,6 +448,7 @@ Deno.test("resolveOrCreateDefinition: refuses to persist global-arg expression t
       saved++;
       return Promise.resolve();
     },
+    ...AUTO_CREATED,
     getDefinitionPath: (_type: ModelType, id: string) =>
       `/tmp/models/test/model/${id}.yaml`,
   };
@@ -519,6 +530,7 @@ Deno.test("resolveOrCreateDefinition: stores unvouched foreign global-arg text w
       saved.push(definition);
       return Promise.resolve();
     },
+    ...AUTO_CREATED,
     getDefinitionPath: (_type: ModelType, id: string) =>
       `/tmp/models/test/model/${id}.yaml`,
   };
@@ -579,12 +591,13 @@ Deno.test("resolveOrCreateDefinition: stores unvouched foreign global-arg text w
   const updated = await run(existingDef);
   assertEquals(updated.ok, true);
   assertEquals(saved.length, 2);
-  assertEquals(existingDef.globalArguments, { region: stored });
+  assertEquals(saved[1].globalArguments, { region: stored });
+  assertEquals(existingDef.globalArguments, { region: "plain" });
   if (updated.ok) {
     assertEquals(updated.definition.globalArguments, { region });
   }
 
-  const again = await run(existingDef);
+  const again = await run(saved[1]);
   assertEquals(again.ok, true);
   assertEquals(saved.length, 2);
   if (again.ok) assertEquals(again.globalArgsUpdated, false);
@@ -619,6 +632,7 @@ for (
         saved++;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type: ModelType, id: string) =>
         `/tmp/models/test/model/${id}.yaml`,
     };
@@ -683,6 +697,7 @@ Deno.test("resolveOrCreateDefinition: refuses global-arg data text swamp would o
       saved++;
       return Promise.resolve();
     },
+    ...AUTO_CREATED,
     getDefinitionPath: (_type: ModelType, id: string) =>
       `/tmp/models/test/model/${id}.yaml`,
   };
@@ -761,6 +776,7 @@ Deno.test("resolveOrCreateDefinition: does not save when globalArgs match", asyn
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -801,6 +817,7 @@ Deno.test("resolveOrCreateDefinition: removes stale keys when globalArgs change"
         }),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -853,6 +870,7 @@ async function runLeavingOut(options: {
         saved.push({ ...def.globalArguments });
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
       isAutoDefinition: () => {
         autoChecks++;
@@ -976,6 +994,7 @@ Deno.test("resolveOrCreateDefinition: rejects type mismatch", async () => {
         }),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/${id}.yaml`,
     },
     "test/new-type",
@@ -1009,6 +1028,7 @@ Deno.test("resolveOrCreateDefinition: succeeds with required globalArgs when non
         savedDefinition = def;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/${id}.yaml`,
     },
     "test/bucket-policy",
@@ -1042,6 +1062,7 @@ Deno.test("resolveOrCreateDefinition: still rejects invalid types on provided gl
       lookupDefinition: () => Promise.resolve(null),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/${id}.yaml`,
     },
     "test/typed-model",
@@ -1077,6 +1098,7 @@ Deno.test("resolveOrCreateDefinition: refuses a literal sensitive global arg on 
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -1124,6 +1146,7 @@ Deno.test("resolveOrCreateDefinition: refuses a literal sensitive global arg on 
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -1168,6 +1191,7 @@ Deno.test("resolveOrCreateDefinition: refuses a stored literal sensitive global 
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -1220,6 +1244,7 @@ Deno.test("resolveOrCreateDefinition: refuses a stored literal an upgrade moves 
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -1262,6 +1287,7 @@ Deno.test("resolveOrCreateDefinition: reuses a definition whose sensitive global
         Promise.resolve({ definition: existingDef, type: resolvedType }),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
     },
     "test/model",
@@ -1311,6 +1337,7 @@ Deno.test("resolveOrCreateDefinition: refuses a constant expression for a sensit
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -1345,6 +1372,7 @@ Deno.test("resolveOrCreateDefinition: uses explicit globalArgs and treats inputs
         savedDefinition = def;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/deploy/${id}.yaml`,
     },
     "test/deploy",
@@ -1395,6 +1423,7 @@ Deno.test("resolveOrCreateDefinition: explicit globalArgs updates existing defin
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -1437,6 +1466,7 @@ Deno.test("resolveOrCreateDefinition: accepts a vault.get expression for a sensi
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -1464,6 +1494,7 @@ Deno.test("resolveOrCreateDefinition: explicit globalArgs object is not mutated 
       lookupDefinition: () => Promise.resolve(null),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/repro/${id}.yaml`,
     },
     "test/repro",
@@ -1498,6 +1529,7 @@ Deno.test("resolveOrCreateDefinition: refuses to auto-create a definition with a
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -1547,6 +1579,7 @@ Deno.test("resolveOrCreateDefinition: adopts an existing definition whose legacy
         Promise.resolve({ definition: legacyDef, type: resolvedType }),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
     },
     "test/model",
@@ -1621,6 +1654,7 @@ Deno.test("resolveOrCreateDefinition: with lockDir creates definition under lock
           saveCount++;
           return Promise.resolve();
         },
+        ...AUTO_CREATED,
         getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       },
       "test/model",
@@ -1662,6 +1696,7 @@ Deno.test("resolveOrCreateDefinition: with lockDir skips lock when definition ex
           Promise.resolve({ definition: existingDef, type: resolvedType }),
         getModelDef: () => modelDef,
         saveDefinition: () => Promise.resolve(),
+        ...AUTO_CREATED,
         getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       },
       "test/model",
@@ -1711,6 +1746,7 @@ Deno.test("resolveOrCreateDefinition: with lockDir adopts race winner's definiti
         saveDefinition: () => {
           throw new Error("should not save — race winner exists");
         },
+        ...AUTO_CREATED,
         getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       },
       "test/model",
@@ -1756,6 +1792,7 @@ function raceLoserDeps(
       saved.push(def);
       return Promise.resolve();
     },
+    ...AUTO_CREATED,
     getDefinitionPath: (_type: ModelType, id: string) => `/tmp/${id}.yaml`,
   };
 }
@@ -1956,6 +1993,7 @@ for (const locked of [true, false]) {
             saved.push({ ...definition.globalArguments });
             return Promise.resolve();
           },
+          ...AUTO_CREATED,
           getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
           isAutoDefinition: () => Promise.resolve(true),
         },
@@ -2040,6 +2078,7 @@ Deno.test("resolveOrCreateDefinition: stores a data-read secret as its vault ref
       store.definition = Definition.fromData(def.toData());
       return Promise.resolve();
     },
+    ...AUTO_CREATED,
     getDefinitionPath: (_type: ModelType, id: string) => `/tmp/${id}.yaml`,
   };
   const resolve = () =>
@@ -2084,6 +2123,7 @@ Deno.test("resolveOrCreateDefinition: validates a refined globalArguments schema
     lookupDefinition: () => Promise.resolve(null),
     getModelDef: () => modelDef,
     saveDefinition: () => Promise.resolve(),
+    ...AUTO_CREATED,
     getDefinitionPath: (_type: ModelType, id: string) =>
       `/tmp/models/test/${id}.yaml`,
   };
@@ -2131,6 +2171,7 @@ Deno.test("resolveOrCreateDefinition: enforces an object-level globalArguments r
     lookupDefinition: () => Promise.resolve(null),
     getModelDef: () => modelDef,
     saveDefinition: () => Promise.resolve(),
+    ...AUTO_CREATED,
     getDefinitionPath: (_type: ModelType, id: string) =>
       `/tmp/models/test/${id}.yaml`,
   };
@@ -2179,6 +2220,7 @@ Deno.test("resolveOrCreateDefinition: a refinement that echoes a sensitive globa
     lookupDefinition: () => Promise.resolve(null),
     getModelDef: () => modelDef,
     saveDefinition: () => Promise.resolve(),
+    ...AUTO_CREATED,
     getDefinitionPath: (_type: ModelType, id: string) =>
       `/tmp/models/test/${id}.yaml`,
   };
@@ -2214,6 +2256,7 @@ Deno.test("resolveOrCreateDefinition: a schema that throws while parsing a sensi
     lookupDefinition: () => Promise.resolve(null),
     getModelDef: () => modelDef,
     saveDefinition: () => Promise.resolve(),
+    ...AUTO_CREATED,
     getDefinitionPath: (_type: ModelType, id: string) =>
       `/tmp/models/test/${id}.yaml`,
   };
@@ -2254,6 +2297,7 @@ Deno.test("resolveOrCreateDefinition: a creation exports its lookups, lock and s
                 ),
               getModelDef: () => modelDef,
               saveDefinition: () => Promise.resolve(),
+              ...AUTO_CREATED,
               getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
             },
             "test/model",
@@ -2318,6 +2362,7 @@ Deno.test("resolveOrCreateDefinition: adopting a stored definition is a definiti
                 Promise.resolve({ definition: existing, type: resolvedType }),
               getModelDef: () => modelDef,
               saveDefinition: () => Promise.resolve(),
+              ...AUTO_CREATED,
               getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
             },
             "test/model",
@@ -2366,6 +2411,7 @@ Deno.test("resolveOrCreateDefinition: a race loser adopts the winner's definitio
                 ),
               getModelDef: () => modelDef,
               saveDefinition: () => Promise.resolve(),
+              ...AUTO_CREATED,
               getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
             },
             "test/model",
@@ -2399,6 +2445,7 @@ Deno.test("resolveOrCreateDefinition: concurrent first runs of an integration re
         lookupDefinition: () => Promise.resolve(null),
         getModelDef: () => Promise.resolve(undefined),
         saveDefinition: () => Promise.resolve(),
+        ...AUTO_CREATED,
         getDefinitionPath: () => "unused",
       },
       typeName,
@@ -2449,6 +2496,7 @@ Deno.test("resolveOrCreateDefinition: refuses to create a name whose data is rec
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       findOrphanedOwners: (name, type) => {
         asked.push(`${type.normalized}/${name}`);
@@ -2492,6 +2540,7 @@ Deno.test("resolveOrCreateDefinition: creates when no orphaned data is recorded 
         saved = true;
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       findOrphanedOwners: () => Promise.resolve([]),
     },
@@ -2519,6 +2568,7 @@ Deno.test("resolveOrCreateDefinition: an existing definition is adopted without 
         Promise.resolve({ definition: existing, type: resolvedType }),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       findOrphanedOwners: () => {
         asked = true;
@@ -2545,6 +2595,7 @@ Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, th
       lookupDefinition: () => Promise.resolve(null),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       orphansReconnectable: false,
       findOrphanedOwners: () =>
@@ -2579,6 +2630,7 @@ Deno.test("resolveOrCreateDefinition: a lookup that could not reach the datastor
       lookupDefinition: () => Promise.resolve(null),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       datastoreUnchecked: () => true,
       findOrphanedOwners: () =>
@@ -2623,6 +2675,7 @@ async function resolveWithTags(
         saved.push(definition);
         return Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `${id}.yaml`,
     },
     "test/tagged",
@@ -2697,6 +2750,7 @@ Deno.test("resolveOrCreateDefinition: the orphan refusal names the definition fi
       lookupDefinition: () => Promise.resolve(null),
       getModelDef: () => modelDef,
       saveDefinition: () => Promise.resolve(),
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       findOrphanedOwners: () =>
         Promise.resolve([{
@@ -2749,6 +2803,7 @@ async function runRefused(
         creates.push(created);
         return options.save?.() ?? Promise.resolve();
       },
+      ...AUTO_CREATED,
       getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
       findOrphanedOwners: () =>
         Promise.resolve([{
@@ -2796,4 +2851,205 @@ Deno.test("resolveOrCreateDefinition: a refused create whose save finds the defi
   assert(result.ok);
   assertEquals([result.definition.id, result.broughtBack], [id, undefined]);
   await assertRejects(() => runRefused({ save }), Error, "the head moved");
+});
+
+const RUN_ONLY_TYPE = ModelType.create("test/run-only");
+
+async function runAuthored(options: {
+  stored: Record<string, unknown>;
+  given?: Record<string, unknown>;
+  globalArgs?: Record<string, unknown>;
+  modelDef?: Partial<ModelDefinition>;
+  schema?: z.ZodTypeAny;
+  auto?: boolean;
+  authored?: ReadonlySet<string>;
+  refuse?: Error;
+  typeVersion?: string;
+}) {
+  const modelDef = {
+    ...createTestModelDef(
+      options.schema ??
+        z.object({ v: z.string().optional(), w: z.string().optional() }),
+      { run: z.object({}) },
+    ),
+    type: RUN_ONLY_TYPE,
+    ...options.modelDef,
+  } as ModelDefinition;
+  const definition = Definition.create({
+    name: "job",
+    type: RUN_ONLY_TYPE.normalized,
+    typeVersion: options.typeVersion ?? "2026.01.01.1",
+    globalArguments: options.stored,
+  });
+  const before = JSON.stringify(definition.toData());
+  const saved: Record<string, unknown>[] = [];
+  const asked: string[][] = [];
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () =>
+        Promise.resolve({ definition, type: RUN_ONLY_TYPE }),
+      getModelDef: () => modelDef,
+      saveDefinition: (_type, def) => {
+        saved.push(def.globalArguments);
+        return Promise.resolve();
+      },
+      getDefinitionPath: (_type, _id, authored) =>
+        authored ? "models/job.yaml" : "auto/job.yaml",
+      isAutoDefinition: () => Promise.resolve(options.auto === true),
+      authorizeRunOnlyArgs: (_modelDef, _definition, names) => {
+        asked.push([...names]);
+        if (options.refuse) throw options.refuse;
+      },
+    },
+    RUN_ONLY_TYPE.normalized,
+    "job",
+    "run",
+    options.given ?? {},
+    RUN_ONLY_TYPE,
+    modelDef,
+    options.globalArgs,
+    undefined,
+    options.authored ?? "unrestricted",
+  );
+  assertEquals(JSON.stringify(definition.toData()), before);
+  return { result, saved, asked };
+}
+
+Deno.test("resolveOrCreateDefinition: a models/ definition's other argument is used for this run only, over the stored ones", async () => {
+  for (const form of ["given", "globalArgs"] as const) {
+    const { result, saved, asked } = await runAuthored({
+      stored: { v: "authored", w: "kept" },
+      [form]: { v: "given" },
+    });
+    assert(result.ok);
+    assertEquals(result.definition.globalArguments, { v: "given", w: "kept" });
+    assertEquals(result.runOnlyArguments, ["v"]);
+    assertEquals(result.definitionPath, "models/job.yaml");
+    assertEquals(result.globalArgsUpdated, false);
+    assertEquals(saved, []);
+    assertEquals(asked, [["v"]]);
+  }
+});
+
+Deno.test("resolveOrCreateDefinition: only the arguments that differ from models/ count as this run's own", async () => {
+  const some = await runAuthored({
+    stored: { v: "a", w: "kept" },
+    given: { v: "b", w: "kept" },
+  });
+  assert(some.result.ok);
+  assertEquals(some.result.runOnlyArguments, ["v"]);
+
+  const none = await runAuthored({
+    stored: { v: "a", w: "kept" },
+    given: { v: "a" },
+  });
+  assert(none.result.ok);
+  assertEquals(none.result.runOnlyArguments, undefined);
+  assertEquals(none.asked, []);
+});
+
+Deno.test("resolveOrCreateDefinition: an auto-definition's other argument is saved and asks nothing about this run only", async () => {
+  const { result, saved, asked } = await runAuthored({
+    stored: { v: "a", w: "dropped" },
+    given: { v: "b" },
+    auto: true,
+  });
+  assert(result.ok);
+  assertEquals(saved, [{ v: "b" }]);
+  assertEquals(result.definitionPath, "auto/job.yaml");
+  assertEquals(result.runOnlyArguments, undefined);
+  assertEquals(asked, []);
+});
+
+Deno.test("resolveOrCreateDefinition: a refused run-only argument stops the run", async () => {
+  await assertRejects(
+    () =>
+      runAuthored({
+        stored: { v: "a" },
+        given: { v: "b" },
+        refuse: new Error("not yours to change"),
+      }),
+    Error,
+    "not yours to change",
+  );
+});
+
+Deno.test("resolveOrCreateDefinition: a literal sensitive value given for one run is refused without showing it", async () => {
+  const { result, asked } = await runAuthored({
+    schema: z.object({
+      key: z.string().meta({ sensitive: true }),
+      w: z.string(),
+    }),
+    stored: { key: "${{ vault.get('v', 'k') }}", w: "kept" },
+    given: { key: "hunter2-long" },
+  });
+  assert(!result.ok);
+  assertStringIncludes(result.error.message, "key");
+  assertEquals(result.error.message.includes("hunter2-long"), false);
+  assertEquals(asked, []);
+});
+
+Deno.test("resolveOrCreateDefinition: expression text nobody vouched for is refused for one run too", async () => {
+  const { result } = await runAuthored({
+    stored: { v: "a" },
+    given: { v: "${{ vault.get('v', 'k') }}" },
+    authored: new Set(),
+  });
+  assert(!result.ok);
+  assertStringIncludes(result.error.message, "Refusing to run");
+});
+
+Deno.test("resolveOrCreateDefinition: a stored expression the run leaves out stays the author's", async () => {
+  const w = "${{ vault.get('v', 'k') }}";
+  const { result } = await runAuthored({
+    stored: { v: "a", w },
+    given: { v: "b" },
+    authored: new Set(),
+  });
+  assert(result.ok);
+  assertEquals(result.definition.globalArguments, { v: "b", w });
+  assertEquals([...result.authoredExpressions], [w]);
+});
+
+Deno.test("resolveOrCreateDefinition: a rule a given value breaks together with a stored one names both sides", async () => {
+  const { result } = await runAuthored({
+    schema: z.object({ v: z.string().optional(), w: z.string().optional() })
+      .refine((a) => !(a.v === "b" && a.w === "kept"), "v and w clash"),
+    stored: { v: "a", w: "kept" },
+    given: { v: "b" },
+  });
+  assert(!result.ok);
+  assertStringIncludes(result.error.message, "v and w clash");
+  assertStringIncludes(result.error.message, "This run gave v.");
+  assertStringIncludes(result.error.message, "supplied w.");
+});
+
+Deno.test("resolveOrCreateDefinition: a type upgrade cannot replace the value a run gave with the stored one", async () => {
+  const renames = {
+    version: "2026.02.01.1",
+    upgrades: [{
+      toVersion: "2026.02.01.1",
+      description: "v is now w",
+      upgradeAttributes: ({ v, ...rest }: Record<string, unknown>) => ({
+        ...rest,
+        w: v,
+      }),
+    }],
+  };
+  const given = await runAuthored({
+    stored: { v: "stored" },
+    given: { w: "given" },
+    modelDef: renames,
+  });
+  assert(given.result.ok);
+  assertEquals(given.result.definition.globalArguments, { w: "given" });
+  assertEquals(given.result.definition.typeVersion, "2026.02.01.1");
+
+  const same = await runAuthored({
+    stored: { v: "stored" },
+    given: { w: "stored" },
+    modelDef: renames,
+  });
+  assert(same.result.ok);
+  assertEquals(same.result.runOnlyArguments, undefined);
 });

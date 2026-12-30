@@ -1182,50 +1182,70 @@ Deno.test("createWorkflowValidateDeps: a type step leaving out a global argument
   });
 });
 
-Deno.test("createWorkflowValidateDeps: a type step that may replace the instance's global arguments must supply the required ones", async () => {
-  await withCredentialType(async ({ modelType, repo, stepInputs }) => {
-    await saveInstance(repo, modelType, "yt", {
-      clientId: "abc",
-      clientSecret: "def",
-    });
-    const missingSecret = "Missing required inputs: clientSecret";
+for (const authored of [false, true]) {
+  Deno.test(
+    `createWorkflowValidateDeps: a type step that gives other global arguments ${
+      authored
+        ? "takes the rest from a definition in models/"
+        : "must supply the required ones of an auto-created instance"
+    }`,
+    async () => {
+      await withCredentialType(async ({ modelType, dir, repo, stepInputs }) => {
+        await saveInstance(
+          authored ? repo : new YamlDefinitionRepository(
+            dir,
+            undefined,
+            swampPath(dir, SWAMP_SUBDIRS.autoDefinitions),
+            false,
+          ),
+          modelType,
+          "yt",
+          { clientId: "abc", clientSecret: "def" },
+        );
+        const missingSecret = authored
+          ? undefined
+          : "Missing required inputs: clientSecret";
 
-    const differing = await stepInputs(
-      StepTask.directExecution(modelType.normalized, "yt", "publish", {
-        videoId: "v1",
-        slug: "s1",
-        clientId: "other",
-      }),
-    );
-    assertEquals(differing?.error, missingSecret);
+        const differing = await stepInputs(
+          StepTask.directExecution(modelType.normalized, "yt", "publish", {
+            videoId: "v1",
+            slug: "s1",
+            clientId: "other",
+          }),
+        );
+        assertEquals(differing?.error, missingSecret);
 
-    const expression = await stepInputs(
-      StepTask.directExecution(
-        modelType.normalized,
-        "yt",
-        "publish",
-        { videoId: "v1", slug: "s1" },
-        { clientId: "${{ inputs.id }}" },
-      ),
-    );
-    assertEquals(expression?.error, missingSecret);
+        const expression = await stepInputs(
+          StepTask.directExecution(
+            modelType.normalized,
+            "yt",
+            "publish",
+            { videoId: "v1", slug: "s1" },
+            { clientId: "${{ inputs.id }}" },
+          ),
+        );
+        assertEquals(expression?.error, missingSecret);
 
-    const wholeField = await stepInputs(
-      StepTask.fromData({
-        type: "model_method",
-        modelType: modelType.normalized,
-        modelName: "yt",
-        methodName: "publish",
-        inputs: { videoId: "v1", slug: "s1" },
-        globalArgs: "${{ inputs.creds }}",
-      }),
-    );
-    assertEquals(
-      wholeField?.error,
-      "Missing required inputs: clientId, clientSecret",
-    );
-  });
-});
+        const wholeField = await stepInputs(
+          StepTask.fromData({
+            type: "model_method",
+            modelType: modelType.normalized,
+            modelName: "yt",
+            methodName: "publish",
+            inputs: { videoId: "v1", slug: "s1" },
+            globalArgs: "${{ inputs.creds }}",
+          }),
+        );
+        assertEquals(
+          wholeField?.error,
+          authored
+            ? undefined
+            : "Missing required inputs: clientId, clientSecret",
+        );
+      });
+    },
+  );
+}
 
 Deno.test("createWorkflowValidateDeps: a step giving its inputs as one expression passes as not checked", async () => {
   await withCredentialType(async ({ modelType, stepInputs }) => {

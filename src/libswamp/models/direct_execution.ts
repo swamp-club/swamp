@@ -77,6 +77,8 @@ import {
   creationTagsRefusal,
   unheldCreationTags,
 } from "../../domain/models/creation_tags.ts";
+import { DefinitionUpgradeService } from "../../domain/models/definition_upgrade_service.ts";
+import type { RunOnlyArgsCheck } from "../../domain/models/definition_approval.ts";
 import { DefaultModelValidationService } from "../../domain/models/validation_service.ts";
 import {
   jsonSuffixedInputBase,
@@ -124,12 +126,15 @@ export interface DirectExecutionDeps {
     definition: Definition,
     creates: boolean,
   ) => Promise<void>;
-  getDefinitionPath: (type: ModelType, id: string) => string;
-  /** absent, a global argument the run leaves out keeps its stored value */
-  isAutoDefinition?: (
+  /** `authored` asks for the file in models/, not the auto-definition */
+  getDefinitionPath: (type: ModelType, id: string, authored: boolean) => string;
+  /** decides whether a changed global argument is saved or is for this run only */
+  isAutoDefinition: (
     definition: Definition,
     type: ModelType,
   ) => Promise<boolean>;
+  /** throws to refuse a run that changes a models/ definition's settings */
+  authorizeRunOnlyArgs: RunOnlyArgsCheck;
   /** false on a v3 datastore, where reconnect refuses */
   orphansReconnectable?: boolean;
   /** true once the lookup could not reach the datastore */
@@ -158,9 +163,17 @@ export type DirectExecutionResult =
     modelType: ModelType;
     modelDef: ModelDefinition;
     created: boolean;
-    definitionPath: string;
+    /** absent for a definition found and used as it is */
+    definitionPath?: string;
     routedInputs: RoutedInputs;
     globalArgsUpdated?: boolean;
+    /**
+     * names of the global arguments this run used in place of what models/
+     * holds; nothing was saved
+     */
+    runOnlyArguments?: string[];
+    /** `definition` with vault references where it holds sensitive values */
+    persistedDefinition: Definition;
     unheldTags?: string[];
     /** set when this run saved a definition whose create was refused before */
     broughtBack?: BroughtBack;
@@ -194,6 +207,15 @@ export function broughtBackText(
     (recordedAt === undefined
       ? ", which has data recorded earlier"
       : ` with data recorded ${recordedAt}`);
+}
+
+export function runOnlyArgumentsText(
+  name: string,
+  argumentNames: readonly string[],
+): string {
+  return `${argumentNames.join(", ")} given for this run only: ${name} is ` +
+    `defined in models/ and keeps its own. To change it, run ` +
+    `swamp behavior edit ${name}`;
 }
 
 /** method arguments take precedence over global arguments on ambiguous keys */
@@ -372,8 +394,11 @@ function storableGlobalArgs(
 function unvouchedGlobalArgsMessage(
   definitionName: string,
   unvouched: string[],
+  runOnly = false,
 ): string {
-  return `Refusing to persist definition '${definitionName}': the following global arguments hold expression text that was not written as an expression in the workflow or definition source (it came from data or from literal()), and it cannot be stored:\n${
+  return `Refusing to ${
+    runOnly ? "run" : "persist"
+  } definition '${definitionName}': the following global arguments hold expression text that was not written as an expression in the workflow or definition source (it came from data or from literal()), and it cannot be stored:\n${
     unvouched.join("\n")
   }\nA global argument stores another system's expression text as text, and refuses swamp's own expressions and any expression text in a sensitive field. Write the expression into the definition itself, or pass the value as a method argument instead of a global argument.`;
 }
@@ -388,6 +413,34 @@ export function leftOutGlobalArgs(
   return Object.keys(stored).filter((key) =>
     !Object.hasOwn(routed, key) && !hiddenKeys.has(key)
   );
+}
+
+/**
+ * the stored global arguments a run does without: a models/ definition supplies
+ * all of its own, since someone wrote them
+ */
+export function droppedGlobalArgs(
+  stored: Record<string, unknown>,
+  routed: Record<string, unknown>,
+  hiddenKeys: ReadonlySet<string>,
+  auto: boolean,
+): string[] {
+  return auto ? leftOutGlobalArgs(stored, routed, hiddenKeys) : [];
+}
+
+/**
+ * the stored definition in the installed type's terms, so an upgrade cannot
+ * replace a value the run gave. Expression text is left to the run's own
+ * upgrade, which sees its value
+ */
+function upgradedForRun(
+  definition: Definition,
+  modelDef: ModelDefinition,
+): Definition {
+  const copy = Definition.fromData(definition.toData());
+  return extractExpressions(copy.globalArguments).length > 0
+    ? copy
+    : new DefinitionUpgradeService().upgrade(copy, modelDef).definition;
 }
 
 /** global argument names an input cannot reach, since the method has its own */
@@ -433,6 +486,69 @@ function adoptExistingDefinition(
   return observeDiagnosticPhase("definition_adopt", {
     "swamp.diagnostic.definition_outcome": "reused",
   }, () => adoptDefinition(...args));
+}
+
+/**
+ * a given value and a stored one can fail a rule across fields together, and
+ * only this message can say which of them the caller never typed
+ */
+function mergedGlobalArgsError(
+  definition: Definition,
+  modelDef: ModelDefinition,
+  runOnlyArguments: readonly string[],
+): SwampError | undefined {
+  const schema = modelDef.globalArguments;
+  if (!schema) return undefined;
+  const merged = definition.globalArguments as Record<string, unknown>;
+  const fromStored = Object.keys(merged).filter((key) =>
+    !runOnlyArguments.includes(key)
+  );
+  if (fromStored.length === 0) return undefined;
+  const problem = globalArgsProblem(
+    schema,
+    coerceMethodArgs(merged, schema),
+  );
+  if (problem === undefined) return undefined;
+  return validationFailed(
+    `Invalid global arguments for '${definition.name}'${problem}\n` +
+      `This run gave ${runOnlyArguments.join(", ")}. The stored definition ` +
+      `supplied ${fromStored.join(", ")}.`,
+  );
+}
+
+/**
+ * provided arguments only, not missing ones: direct execution creates ephemeral
+ * instances, and the cloud API enforces required fields at call time for
+ * methods that need them. Undefined when they are valid
+ */
+function globalArgsProblem(
+  schema: NonNullable<ModelDefinition["globalArguments"]>,
+  globalArguments: Record<string, unknown>,
+): string | undefined {
+  // Validate only static fields: expression fields resolve at runtime and a
+  // sentinel would fail constrained schemas; stripped keys are passed as
+  // skipped.
+  const staticArgs = stripExpressionFields(globalArguments);
+  const strippedKeys = new Set(
+    Object.keys(globalArguments).filter((key) =>
+      !Object.hasOwn(staticArgs, key)
+    ),
+  );
+  // described as a run's refusal is, so the schema's own code cannot spell a
+  // sensitive value, and a schema that throws while parsing is reported as a
+  // run reports it
+  let result: ReturnType<typeof parseGlobalArgumentsLeniently>;
+  try {
+    result = parseGlobalArgumentsLeniently(schema, staticArgs, strippedKeys);
+  } catch (error) {
+    return `: ${schemaThrowMessage(error, schema, "Global arguments")}`;
+  }
+  if (result.success) return undefined;
+  return ":\n" + maskRefusedIssues(schema, staticArgs, result.issues)
+    .map((i) => {
+      const path = i.path.length > 0 ? `${i.path.join(".")}: ` : "";
+      return `  ${path}${i.message}`;
+    }).join("\n");
 }
 
 async function adoptDefinition(
@@ -484,38 +600,51 @@ async function adoptDefinition(
   const valuesDiffer = Object.entries(routedGlobal).some(([k, v]) =>
     JSON.stringify(storedGlobal?.[k]) !== JSON.stringify(v)
   );
-  const leftOut = leftOutGlobalArgs(
+  const leavesOut = leftOutGlobalArgs(
     storedGlobal ?? {},
     routedGlobal,
     hiddenKeys,
+  ).length > 0;
+  const auto = (valuesDiffer || leavesOut) &&
+    await deps.isAutoDefinition(existing.definition, existing.type);
+  const dropped = droppedGlobalArgs(
+    storedGlobal ?? {},
+    routedGlobal,
+    hiddenKeys,
+    auto,
   );
-  // a models/ file still supplies what the run leaves out: someone wrote it
-  const globalArgsDiffer = valuesDiffer ||
-    (leftOut.length > 0 &&
-      await deps.isAutoDefinition?.(existing.definition, existing.type) ===
-        true);
+  const saves = auto && (valuesDiffer || dropped.length > 0);
+  const runOnly = valuesDiffer && !auto;
 
-  if (globalArgsDiffer) {
+  // never existing.definition itself, which a lookup may hand to others
+  let definition = existing.definition;
+  const runOnlyArguments: string[] = [];
+  if (saves || runOnly) {
     if (unvouched.length > 0) {
       return {
         ok: false,
         error: validationFailed(
-          unvouchedGlobalArgsMessage(definitionName, unvouched),
+          unvouchedGlobalArgsMessage(definitionName, unvouched, runOnly),
         ),
       };
     }
-    for (const key of leftOut) {
-      existing.definition.removeGlobalArgument(key);
-    }
+    definition = runOnly
+      ? upgradedForRun(existing.definition, modelDef)
+      : Definition.fromData(existing.definition.toData());
+    const before = definition.globalArguments as Record<string, unknown>;
+    for (const key of dropped) definition.removeGlobalArgument(key);
     for (const [key, value] of Object.entries(routedGlobal)) {
-      existing.definition.setGlobalArgument(key, value);
+      if (runOnly && JSON.stringify(before[key]) !== JSON.stringify(value)) {
+        runOnlyArguments.push(key);
+      }
+      definition.setGlobalArgument(key, value);
     }
   }
   // checked even when the globals did not change, since a hand-edited
   // definition skips the save-time refusal; checks the persisted form after its
   // upgrade chain, never real values, which may hold plaintext
   const leakedArgs = new DefaultModelValidationService()
-    .findLiteralSensitiveGlobals(existing.definition, modelDef);
+    .findLiteralSensitiveGlobals(definition, modelDef);
   if (leakedArgs.length > 0) {
     return {
       ok: false,
@@ -524,22 +653,38 @@ async function adoptDefinition(
       ),
     };
   }
-  if (globalArgsDiffer) {
-    await deps.saveDefinition(existing.type, existing.definition, false);
+  if (saves) {
+    await deps.saveDefinition(existing.type, definition, false);
+  }
+  if (runOnlyArguments.length > 0) {
+    await deps.authorizeRunOnlyArgs(modelDef, definition, runOnlyArguments);
+    const invalid = mergedGlobalArgsError(
+      definition,
+      modelDef,
+      runOnlyArguments,
+    );
+    if (invalid) return { ok: false, error: invalid };
   }
 
   return {
     ok: true,
-    definition: withRealGlobals(existing.definition, routed.globalArguments),
+    definition: withRealGlobals(definition, routed.globalArguments),
+    persistedDefinition: definition,
     modelType: existing.type,
     modelDef,
     created: false,
-    definitionPath: deps.getDefinitionPath(
-      existing.type,
-      existing.definition.id,
-    ),
+    ...(saves || runOnly
+      ? {
+        definitionPath: deps.getDefinitionPath(
+          existing.type,
+          existing.definition.id,
+          runOnly,
+        ),
+      }
+      : {}),
     routedInputs: routed,
-    globalArgsUpdated: globalArgsDiffer,
+    globalArgsUpdated: saves,
+    ...(runOnlyArguments.length > 0 ? { runOnlyArguments } : {}),
     unheldTags: unheldCreationTags(creation?.tags, existing.definition.tags),
     authoredExpressions: storedExpressions,
   };
@@ -736,53 +881,16 @@ export async function resolveOrCreateDefinition(
     };
   }
 
-  // validate provided global arguments but not missing ones: direct execution
-  // creates ephemeral instances, and the cloud API enforces required fields at
-  // call time for methods that need them
   if (modelDef.globalArguments) {
-    // Validate only static fields: expression fields resolve at runtime and a
-    // sentinel would fail constrained schemas; stripped keys are passed as
-    // skipped.
-    const staticArgs = stripExpressionFields(routed.globalArguments);
-    const strippedKeys = new Set(
-      Object.keys(routed.globalArguments).filter((key) =>
-        !Object.hasOwn(staticArgs, key)
-      ),
+    const problem = globalArgsProblem(
+      modelDef.globalArguments,
+      routed.globalArguments,
     );
-    // described as a run's refusal is, so the schema's own code cannot spell a
-    // sensitive value, and a schema that throws while parsing is reported as a
-    // run reports it
-    const globalArgsSchema = modelDef.globalArguments;
-    let result: ReturnType<typeof parseGlobalArgumentsLeniently>;
-    try {
-      result = parseGlobalArgumentsLeniently(
-        globalArgsSchema,
-        staticArgs,
-        strippedKeys,
-      );
-    } catch (error) {
+    if (problem !== undefined) {
       return {
         ok: false,
         error: validationFailed(
-          `Invalid global arguments for type '${resolvedType.normalized}': ${
-            schemaThrowMessage(error, globalArgsSchema, "Global arguments")
-          }`,
-        ),
-      };
-    }
-    if (!result.success) {
-      const issues = maskRefusedIssues(
-        globalArgsSchema,
-        staticArgs,
-        result.issues,
-      ).map((i) => {
-        const path = i.path.length > 0 ? `${i.path.join(".")}: ` : "";
-        return `  ${path}${i.message}`;
-      }).join("\n");
-      return {
-        ok: false,
-        error: validationFailed(
-          `Invalid global arguments for type '${resolvedType.normalized}':\n${issues}`,
+          `Invalid global arguments for type '${resolvedType.normalized}'${problem}`,
         ),
       };
     }
@@ -841,10 +949,15 @@ export async function resolveOrCreateDefinition(
       ...(refusedBefore ? { refusedBefore } : {}),
       ok: true,
       definition: withRealGlobals(definition, routed.globalArguments),
+      persistedDefinition: definition,
       modelType: resolvedType,
       modelDef,
       created: true,
-      definitionPath: deps.getDefinitionPath(resolvedType, definition.id),
+      definitionPath: deps.getDefinitionPath(
+        resolvedType,
+        definition.id,
+        false,
+      ),
       routedInputs: routed,
       authoredExpressions: new Set(),
     };

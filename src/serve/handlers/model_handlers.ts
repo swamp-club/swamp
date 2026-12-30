@@ -828,32 +828,49 @@ function directRunSaves(
   principal: Principal | null,
   ctx: ConnectionContext,
 ): Required<
-  Pick<ModelMethodRunInput, "authorizeDefinitionSave" | "definitionSaved">
+  Pick<
+    ModelMethodRunInput,
+    "authorizeDefinitionSave" | "authorizeRunOnlyArgs" | "definitionSaved"
+  >
 > {
   const adminDefined = adminDefinedTypes();
-  return {
-    // decided as model.create and model.edit are, whatever run allowed
-    authorizeDefinitionSave: async (type, definition, created) => {
-      const resource = modelAccessResource({ definition, type });
-      if (
-        await adminDefined(type.normalized) ||
-        isAdminOnlyModelType(
-          undefined,
-          type.normalized,
-          ctx.authConfig.restrictedModelTypes,
-        )
-      ) {
-        return isAccessAdmin(socket, requestId, principal, ctx, resource);
-      }
-      return isAuthorized(
+  // decided as model.create and model.edit are, whatever run allowed
+  const maySetArguments = async (type: ModelType, definition: Definition) => {
+    const resource = modelAccessResource({ definition, type });
+    if (
+      await adminDefined(type.normalized) ||
+      isAdminOnlyModelType(
+        undefined,
+        type.normalized,
+        ctx.authConfig.restrictedModelTypes,
+      )
+    ) {
+      return {
+        byAdmin: true,
+        allowed: isAccessAdmin(socket, requestId, principal, ctx, resource),
+      };
+    }
+    return {
+      byAdmin: false,
+      allowed: isAuthorized(
         socket,
         requestId,
         principal,
         "write",
         resource,
         ctx,
-      ) &&
-        (!created ||
+      ),
+    };
+  };
+  return {
+    // nothing is saved, but the run still uses settings its author did not pick
+    authorizeRunOnlyArgs: async (type, definition) =>
+      (await maySetArguments(type, definition)).allowed,
+    authorizeDefinitionSave: async (type, definition, created) => {
+      const { byAdmin, allowed } = await maySetArguments(type, definition);
+      const resource = modelAccessResource({ definition, type });
+      return allowed &&
+        (byAdmin || !created ||
           creationTagResources(resource, definition.tags).every((tagged) =>
             isAuthorized(socket, requestId, principal, "tag", tagged, ctx)
           ));

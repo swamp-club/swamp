@@ -411,6 +411,51 @@ Deno.test("definition approval: a method that runs it is held to it, and cannot 
   });
 });
 
+Deno.test("definition approval: a direct run and a step cannot change its settings for one run", async () => {
+  await withAgent(async (fixture) => {
+    const { repo, type, send, given, stored } = fixture;
+    const settings = { baseUrl: "https://elsewhere" };
+    const direct = (who: typeof BOB) =>
+      send(who, "model.method.run", {
+        modelIdOrName: "agent",
+        definitionName: "agent",
+        typeArg: type.normalized,
+        methodName: "ask",
+        inputs: settings,
+      });
+    for (const who of [BOB, EVE]) {
+      const reply = await direct(who);
+      assertStringIncludes(reply, "unauthorized");
+      assertStringIncludes(reply, "only an admin may do for its type");
+    }
+    assertStringIncludes(await direct(ADMIN), "this run changes its settings");
+
+    await repo.repoContext.workflowRepo.save(Workflow.create({
+      name: "changer",
+      jobs: [Job.create({
+        name: "main",
+        steps: [Step.create({
+          name: "ask",
+          task: StepTask.directExecution(
+            type.normalized,
+            "agent",
+            "ask",
+            settings,
+          ),
+        })],
+      })],
+    }));
+    for (const who of [BOB, ADMIN]) {
+      assertStringIncludes(
+        await send(who, "workflow.run", { workflowIdOrName: "changer" }),
+        "this run changes its settings",
+      );
+    }
+    assertEquals(given, []);
+    assertEquals((await stored())?.globalArguments.baseUrl, "https://ours");
+  });
+});
+
 Deno.test("definition approval: a cached evaluation never runs in its place", async () => {
   await withAgent(async ({ bobRuns, given }) => {
     await bobRuns();

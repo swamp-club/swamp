@@ -1434,11 +1434,13 @@ nothing: the edited name is still authorized as below.
 
 **Running a type directly**: `model.method.run` with a type and a definition
 name needs `run` on the requested name, the type and the definition. When the
-run would create that definition, or change its stored global arguments, it
-also needs `write` on the definition, decided as `model.create` and
+run would create that definition, change its stored global arguments, or use
+others than a definition in `models/` holds for that run only, it also needs
+`write` on the definition, decided as `model.create` and
 `model.edit` are (`admin` on `access:*` for a restricted or control-plane
-type). The check is made where the definition is saved, so a run that adopts
-an existing definition unchanged needs only `run`, and a definition a
+type). The check is made where the definition is saved or the arguments are laid
+over it (`authorizeRunOnlyArgs`), so a run that adopts an existing definition
+unchanged needs only `run`, and a definition a
 concurrent run created is judged as it is found. A refusal fails the run with
 code `unauthorized` and nothing saved.
 
@@ -2735,7 +2737,8 @@ A run never creates one or changes its global arguments, through `runModel` or a
 workflow step, whoever started it: nobody would have approved the result.
 
 A run from the last evaluated definition is refused, and so is a `runModel`
-call that changes its global arguments: neither is the content an admin saved.
+call, a direct run or a step that uses other global arguments, an admin's own
+included: neither is the content an admin saved.
 The rule is looked up once for each write, so its check and its record agree
 even when the type loads in between, and the record checks again that the writer
 is an admin.
@@ -3002,8 +3005,8 @@ What this does not cover, by design:
   runner should not pick the behavior.
 - Global arguments a run can override are the runner's choice. A workflow step's
   `globalArgs`, and a direct-type run's inputs, replace a behavior's global
-  arguments for that run, and a direct run also saves them to the definition.
-  Both need only `run`. A stored reference computed from `self.globalArguments`
+  arguments for that run, and are saved when the definition is auto-created.
+  A step needs only `run`; a direct run through serve also needs `write`. A stored reference computed from `self.globalArguments`
   therefore reads whatever behavior the runner names, like one computed from
   `inputs`. Don't compute a data target from a global argument when runners
   shouldn't choose the behavior.

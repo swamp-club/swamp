@@ -41,9 +41,10 @@ export async function ensureWorkerDefinition(
   const modelDef = await deps.getModelDef(WORKER_MODEL_TYPE);
   const saveDefinition = deps.createAndSaveDefinition;
   const getDefinitionPath = deps.getDefinitionPath;
+  const authorizeRunOnlyArgs = deps.authorizeRunOnlyArgs;
   if (
     modelDef === undefined || saveDefinition === undefined ||
-    getDefinitionPath === undefined
+    getDefinitionPath === undefined || authorizeRunOnlyArgs === undefined
   ) {
     throw new Error("The worker model is not available to create a definition");
   }
@@ -58,6 +59,9 @@ export async function ensureWorkerDefinition(
           getModelDef: deps.getModelDef,
           saveDefinition,
           getDefinitionPath,
+          authorizeRunOnlyArgs,
+          isAutoDefinition: (definition, type) =>
+            deps.definitionRepo.isAutoDefinition(definition, type),
         },
         WORKER_MODEL_TYPE.normalized,
         workerDefinitionName(workerName),

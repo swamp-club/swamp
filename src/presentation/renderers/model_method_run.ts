@@ -129,6 +129,13 @@ class ConsoleModelMethodRunRenderer implements ModelMethodRunRenderer {
           `global arguments on ${escapeControlCharacters(e.definitionName)}`,
         );
       },
+      global_args_run_only: (e) => {
+        writeGutterLine(
+          "This run",
+          STATUS_COLORS.info,
+          escapeControlCharacters(e.message),
+        );
+      },
       definition_tags_not_applied: (e) => {
         writeGutterLine(
           "Warning",
@@ -413,6 +420,15 @@ class JsonModelMethodRunRenderer implements ModelMethodRunRenderer {
         console.log(JSON.stringify({
           event: "global_args_updated",
           definitionName: e.definitionName,
+        }));
+      },
+      global_args_run_only: (e) => {
+        console.log(JSON.stringify({
+          event: "global_args_run_only",
+          definitionName: e.definitionName,
+          definitionPath: e.definitionPath,
+          argumentNames: e.argumentNames,
+          message: e.message,
         }));
       },
       definition_tags_not_applied: (e) => {

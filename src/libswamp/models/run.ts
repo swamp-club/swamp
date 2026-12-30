@@ -19,6 +19,7 @@
 
 import { UserError } from "../../domain/errors.ts";
 import {
+  ALTERED_BY_RUN,
   type DefinitionSecrets,
   definitionSecrets,
   refuseSaveInRun,
@@ -175,6 +176,7 @@ import {
   type DirectExecutionDeps,
   refusedBeforeText,
   resolveOrCreateDefinition,
+  runOnlyArgumentsText,
 } from "./direct_execution.ts";
 import { autoGc, type AutoGcLifecycleDeps } from "../data/gc.ts";
 import { DefaultDataLifecycleService } from "../../domain/data/data_lifecycle_service.ts";
@@ -226,6 +228,14 @@ export type ModelMethodRunEvent =
   | {
     kind: "global_args_updated";
     definitionName: string;
+  }
+  | {
+    /** given for this run in place of what models/ holds; names, never values */
+    kind: "global_args_run_only";
+    definitionName: string;
+    definitionPath: string;
+    argumentNames: string[];
+    message: string;
   }
   | {
     /** the definition existed, so the requested definition tags were not set */
@@ -406,7 +416,9 @@ export interface ModelMethodRunDeps {
     definitionId: string,
   ) => Promise<RunLog>;
   createAndSaveDefinition?: DirectExecutionDeps["saveDefinition"];
-  getDefinitionPath?: (type: ModelType, id: string) => string;
+  getDefinitionPath?: DirectExecutionDeps["getDefinitionPath"];
+  /** a direct run needs one; the request's own check is used in its place */
+  authorizeRunOnlyArgs?: DirectExecutionDeps["authorizeRunOnlyArgs"];
   autoDefinitionsDir?: string;
   /** a create of a name whose data has no definition is refused */
   findOrphanedOwners?: DirectExecutionDeps["findOrphanedOwners"];
@@ -485,6 +497,16 @@ export interface ModelMethodRunInput {
     created: boolean,
   ) => boolean | Promise<boolean>;
   definitionSaved?: (type: ModelType, definition: Definition) => Promise<void>;
+  /**
+   * called before a direct type execution uses global arguments that differ
+   * from a models/ definition's own, for this run only; a refusal fails the run
+   * unauthorized. Without it, a caller that decides saves refuses them all
+   */
+  authorizeRunOnlyArgs?: (
+    type: ModelType,
+    definition: Definition,
+    names: readonly string[],
+  ) => boolean | Promise<boolean>;
   runtimeTags?: Record<string, string>;
   skipCheckNames?: string[];
   skipCheckLabels?: string[];
@@ -603,6 +625,8 @@ export async function* modelMethodRun(
             // arguments a direct execution routed from literal inputs; authored
             // everywhere else
             let routedGlobalsProvenance = ProvenanceMap.authored();
+            let persistedDefinition: Definition | undefined;
+            let runOnlyArguments: string[] | undefined;
             let modelType: ModelType;
             let modelDef: ModelDefinition;
             let underLock: LockedRunScope = (fn) => fn();
@@ -651,7 +675,11 @@ export async function* modelMethodRun(
                 return;
               }
 
-              if (!deps.createAndSaveDefinition || !deps.getDefinitionPath) {
+              const checkRunOnlyArgs = deps.authorizeRunOnlyArgs;
+              if (
+                !deps.createAndSaveDefinition || !deps.getDefinitionPath ||
+                !checkRunOnlyArgs
+              ) {
                 yield prepareFailed({
                   kind: "error",
                   error: {
@@ -712,7 +740,7 @@ export async function* modelMethodRun(
                         if (!await authorizeSave(type, definition, created)) {
                           throw new DefinitionSaveRefused(
                             definitionName,
-                            created,
+                            created ? "create" : "change",
                             resolvedModelDef.definedBy === "admin",
                           );
                         }
@@ -720,6 +748,24 @@ export async function* modelMethodRun(
                         await input.definitionSaved?.(type, definition);
                       },
                     getDefinitionPath: deps.getDefinitionPath,
+                    authorizeRunOnlyArgs: authorizeSave === undefined &&
+                        input.authorizeRunOnlyArgs === undefined
+                      ? checkRunOnlyArgs
+                      : async (modelDef, definition, names) => {
+                        if (
+                          !await input.authorizeRunOnlyArgs?.(
+                            modelDef.type,
+                            definition,
+                            names,
+                          )
+                        ) {
+                          throw new DefinitionSaveRefused(
+                            definitionName,
+                            "override",
+                            modelDef.definedBy === "admin",
+                          );
+                        }
+                      },
                     isAutoDefinition: (definition, type) =>
                       deps.definitionRepo.isAutoDefinition(definition, type),
                     findOrphanedOwners: deps.findOrphanedOwners,
@@ -774,7 +820,7 @@ export async function* modelMethodRun(
                 return;
               }
 
-              if (result.created) {
+              if (result.created && result.definitionPath !== undefined) {
                 yield {
                   kind: "auto_created",
                   modelType: resolvedType.normalized,
@@ -827,6 +873,22 @@ export async function* modelMethodRun(
                 };
               }
 
+              // a replay runs the last run's values, not the ones given now
+              if (result.runOnlyArguments && !input.lastEvaluated) {
+                runOnlyArguments = result.runOnlyArguments;
+                yield {
+                  kind: "global_args_run_only",
+                  definitionName: result.definition.name,
+                  definitionPath: result.definitionPath ?? "",
+                  argumentNames: runOnlyArguments,
+                  message: runOnlyArgumentsText(
+                    result.definition.name,
+                    runOnlyArguments,
+                  ),
+                };
+              }
+
+              persistedDefinition = result.persistedDefinition;
               definition = result.definition;
               modelType = result.modelType;
               modelDef = result.modelDef;
@@ -952,6 +1014,8 @@ export async function* modelMethodRun(
                       remedy: "Run it again without --last-evaluated.",
                     },
                   }
+                  : runOnlyArguments
+                  ? { altered: ALTERED_BY_RUN }
                   : {},
               );
             } catch (error) {
@@ -1061,10 +1125,11 @@ export async function* modelMethodRun(
                 lastEvaluated: input.lastEvaluated,
               };
 
-              // hashed over the stored definition, before the --input overrides
+              // hashed over the stored form, before the --input overrides
               // write into it, so the hash tells a definition edit from a
-              // different input and no input value reaches it
-              const definitionHash = await definition.computeHash();
+              // different input and no resolved value reaches it
+              const definitionHash = await (persistedDefinition ?? definition)
+                .computeHash();
 
               const evaluationService = deps.createEvaluationService();
               let evaluatedDefinition = definition;
@@ -1629,6 +1694,7 @@ export async function* modelMethodRun(
                   triggeredBy: "manual",
                   initiatedBy: input.initiatedBy,
                   bundleFingerprint: modelDef.sourceFingerprint,
+                  ...(runOnlyArguments ? { runOnlyArguments } : {}),
                 },
               });
               output.markRunning(Deno.pid);
@@ -2361,16 +2427,23 @@ export function definitionChangedUnderLock(idOrName: string): SwampError {
 // names the definition as the caller sent it: run does not imply read
 class DefinitionSaveRefused extends Error {
   readonly refusal: SwampError;
-  constructor(definitionName: string, created: boolean, byAdmin: boolean) {
+  constructor(
+    definitionName: string,
+    does: "create" | "change" | "override",
+    byAdmin: boolean,
+  ) {
     const needs = byAdmin
       ? "which only an admin may do for its type"
       : "which needs write on it";
     const refusal = wordedSwampError(
       "unauthorized",
       wordedText((w) =>
-        created
+        does === "create"
           ? `Access denied: running a type directly would create ${w.noun} ` +
             `${definitionName}, ${needs}`
+          : does === "override"
+          ? `Access denied: this run would use other global arguments than ` +
+            `${w.noun} ${definitionName} has, ${needs}`
           : `Access denied: running a type directly would change the global ` +
             `arguments of ${w.noun} ${definitionName}, ${needs}`
       ),

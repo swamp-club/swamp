@@ -53,6 +53,7 @@ export interface ProvenanceData {
   workflowRunId?: string;
   stepName?: string;
   bundleFingerprint?: string;
+  runOnlyArguments?: string[];
 }
 
 export interface DataArtifactRefData {

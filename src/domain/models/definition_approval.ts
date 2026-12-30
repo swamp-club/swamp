@@ -141,6 +141,25 @@ export function refuseSaveInRun(
   );
 }
 
+/** a run's own settings are nobody's approved content, even when an admin runs */
+export const ALTERED_BY_RUN = {
+  reason: "this run changes its settings",
+  remedy: "Leave out the arguments that are its settings.",
+} as const;
+
+export type RunOnlyArgsCheck = (
+  modelDef: ModelDefinition,
+  definition: Definition,
+  names: readonly string[],
+) => void | Promise<void>;
+
+/** where no request decides it, as refuseSaveInRun is for a save */
+export const refuseRunOnlyArgs: RunOnlyArgsCheck = (modelDef, definition) => {
+  if (modelDef.definedBy !== "admin") return;
+  if ((currentVaultAccess()?.policies.length ?? 0) === 0) return;
+  throw refused(definition, ALTERED_BY_RUN.reason, ALTERED_BY_RUN.remedy);
+};
+
 function refused(
   definition: Definition,
   reason: string,

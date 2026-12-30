@@ -83,6 +83,7 @@ import { withRemoteOutputs } from "../../domain/remote/remote_dispatch.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import type { ActiveRun } from "../../domain/models/active_run.ts";
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
+import { literalOccurrence } from "../../domain/expressions/cel_grammar.ts";
 import type { ModelOutput } from "../../domain/models/model_output.ts";
 import type { UnitOfWork } from "../../domain/datastore/unit_of_work.ts";
 import { typedStagers } from "../../infrastructure/persistence/unit_of_work_binding.ts";
@@ -164,6 +165,7 @@ function createFakeDefinitionRepo(): any {
     findByNameGlobal: () => Promise.resolve(null),
     findById: () => Promise.resolve(null),
     save: () => Promise.resolve(),
+    isAutoDefinition: () => Promise.resolve(true),
   };
 }
 
@@ -1370,6 +1372,7 @@ Deno.test("modelMethodRun: direct execution resolves @-prefixed type from regist
       if (key === nsType.normalized) return modelDef;
       return undefined;
     },
+    authorizeRunOnlyArgs: () => {},
     createAndSaveDefinition: async (_type, _def) => {},
     getDefinitionPath: (_type, id) => `/tmp/auto/${id}.yaml`,
   };
@@ -1419,6 +1422,7 @@ Deno.test("modelMethodRun: direct execution uses canonical type when getModelDef
       if (key === "@swamp/grant" || key === "swamp/grant") return modelDef;
       return undefined;
     },
+    authorizeRunOnlyArgs: () => {},
     createAndSaveDefinition: async (_type, _def) => {},
     getDefinitionPath: (_type, id) => `/tmp/auto/${id}.yaml`,
   };
@@ -1465,6 +1469,7 @@ Deno.test("modelMethodRun: direct execution strips @ fallback for repo-local typ
       if (key === localType.normalized) return modelDef;
       return undefined;
     },
+    authorizeRunOnlyArgs: () => {},
     createAndSaveDefinition: async (_type, _def) => {},
     getDefinitionPath: (_type, id) => `/tmp/auto/${id}.yaml`,
   };
@@ -2202,6 +2207,7 @@ Deno.test("modelMethodRun: direct execution refuses a definition other than the 
         : type.normalized;
       return key === nsType.normalized ? modelDef : undefined;
     },
+    authorizeRunOnlyArgs: () => {},
     createAndSaveDefinition: (_type, _def) => {
       executed = true;
       return Promise.resolve();
@@ -2257,6 +2263,7 @@ Deno.test("modelMethodRun: direct execution proceeds on a different definition t
         : type.normalized;
       return key === nsType.normalized ? modelDef : undefined;
     },
+    authorizeRunOnlyArgs: () => {},
     createAndSaveDefinition: () => Promise.resolve(),
     getDefinitionPath: (_type, id) => `/tmp/auto/${id}.yaml`,
   };
@@ -2330,6 +2337,7 @@ Deno.test("modelMethodRun: direct execution refuses a definition created again a
         : type.normalized;
       return key === nsType.normalized ? modelDef : undefined;
     },
+    authorizeRunOnlyArgs: () => {},
     createAndSaveDefinition: (_type, def) => {
       saved.push(def.id);
       return Promise.resolve();
@@ -2385,6 +2393,7 @@ function guardedSaveFixture(existing: Definition | null) {
         : type.normalized;
       return key === nsType.normalized ? modelDef : undefined;
     },
+    authorizeRunOnlyArgs: () => {},
     createAndSaveDefinition: (_type, def) => {
       saved.push(def.id);
       return Promise.resolve();
@@ -3371,6 +3380,7 @@ function directTypeDeps(type: ModelType): ModelMethodRunDeps {
         : asked.normalized;
       return key === type.normalized ? modelDef : undefined;
     },
+    authorizeRunOnlyArgs: () => {},
     createAndSaveDefinition: async (_type, _def) => {},
     getDefinitionPath: (_type, id) => `/tmp/auto/${id}.yaml`,
   };
@@ -3766,6 +3776,7 @@ function directRunHarness(relookup?: () => Definition | null) {
         definition ? { definition, type: TEST_MODEL_TYPE } : null,
       );
     },
+    authorizeRunOnlyArgs: () => {},
     createAndSaveDefinition: (_type, definition) => {
       steps.push("create");
       saved = definition;
@@ -3830,3 +3841,79 @@ for (
     assertEquals(steps, ["create", "lock fresh true"]);
   });
 }
+
+Deno.test("modelMethodRun: a caller that decides saves but not run-only arguments has them refused", async () => {
+  const existing = Definition.create({
+    name: "my-instance",
+    globalArguments: { region: "us" },
+  });
+  const { deps, saved } = guardedSaveFixture(existing);
+  deps.definitionRepo.isAutoDefinition = () => Promise.resolve(false);
+  const { events, asked } = await runGuarded(deps, "eu-secret-value", true);
+  assertEquals(asked, []);
+  assertEquals(saved, []);
+  const last = events[events.length - 1];
+  assert(last.kind === "error");
+  assertEquals(last.error.code, "unauthorized");
+  assertStringIncludes(last.error.message, "use other global arguments");
+  assertEquals(last.error.message.includes("eu-secret-value"), false);
+  assertEquals(events.some((event) => event.kind === "executing"), false);
+});
+
+Deno.test("modelMethodRun: a replay does not claim the arguments given with it", async () => {
+  const existing = Definition.create({
+    name: "my-instance",
+    globalArguments: { region: "us" },
+  });
+  const { deps } = guardedSaveFixture(existing);
+  deps.definitionRepo.isAutoDefinition = () => Promise.resolve(false);
+  for (const lastEvaluated of [false, true]) {
+    const events = await collect(
+      modelMethodRun(createLibSwampContext(), deps, {
+        modelIdOrName: "my-instance",
+        methodName: "run",
+        inputs: { region: "eu" },
+        lastEvaluated,
+        typeArg: "@myorg/save-guarded-model",
+        definitionName: "my-instance",
+      }),
+    );
+    assertEquals(
+      events.some((event) => event.kind === "global_args_run_only"),
+      !lastEvaluated,
+    );
+  }
+});
+
+Deno.test("modelMethodRun: the recorded hash is of the stored form of an argument given for one run", async () => {
+  const existing = Definition.create({
+    name: "my-instance",
+    globalArguments: { region: "us" },
+  });
+  const { deps } = guardedSaveFixture(existing);
+  deps.definitionRepo.isAutoDefinition = () => Promise.resolve(false);
+  const outputs: ModelOutput[] = [];
+  deps.outputRepo.save = (_type, _method, output) => {
+    outputs.push(output);
+    return Promise.resolve();
+  };
+  const region = "${{ github.sha }}";
+  await collect(
+    modelMethodRun(createLibSwampContext(), deps, {
+      modelIdOrName: "my-instance",
+      methodName: "run",
+      inputs: { region },
+      literalInputs: true,
+      lastEvaluated: false,
+      typeArg: "@myorg/save-guarded-model",
+      definitionName: "my-instance",
+    }),
+  );
+  const storedForm = Definition.fromData(existing.toData());
+  storedForm.setGlobalArgument("region", literalOccurrence(region));
+  assertEquals(
+    outputs[0].provenance.definitionHash,
+    await storedForm.computeHash(),
+  );
+  assertEquals(outputs[0].provenance.runOnlyArguments, ["region"]);
+});
