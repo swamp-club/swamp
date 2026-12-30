@@ -21,7 +21,10 @@ import {
   refusedDefinitionsOf,
   runRefusalOf,
 } from "../persistence/refused_definitions.ts";
-import { refreshRefusedDefinitions } from "./refused_definitions_refresh.ts";
+import {
+  refreshRefusedDefinitions,
+  resendThenRefresh,
+} from "./refused_definitions_refresh.ts";
 import {
   type FinishedName,
   finishedNameChanges,
@@ -590,6 +593,8 @@ export interface OpenV3DatastoreOptions {
    * default
    */
   readonly lazyModelFiles?: boolean;
+  /** whether this process writes the checkout, also between its commits */
+  readonly isWriter?: () => boolean;
 }
 
 export type V3CommitOutcome =
@@ -1493,31 +1498,20 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         resendOutbox: async (signal) => {
           const fence = v3WriterFence(dirname(commitsDbPath));
           if (serveSink === undefined || fence === undefined) return;
-          try {
-            await recoverCommitOutbox({
-              outbox,
-              commitStore: serveSink.upstream,
-              chunkStore,
-              definitionNames,
-              ...(offlineFlushPort !== undefined
-                ? { offline: offlineFlushPort }
-                : {}),
-            }, { fence, writer, forwarded: true, signal });
-          } finally {
-            // also after a resend cut short, which may have refused some; its
-            // own error is the one to report
-            try {
-              await refreshRefusedDefinitions({
-                repoDir,
-                namespace,
-                commitStore,
+          await resendThenRefresh(
+            { repoDir, namespace, commitStore, outbox },
+            async () => {
+              await recoverCommitOutbox({
                 outbox,
-              });
-            } catch (refreshError) {
-              logger
-                .debug`Could not read which creates were refused after a resend: ${refreshError}`;
-            }
-          }
+                commitStore: serveSink.upstream,
+                chunkStore,
+                definitionNames,
+                ...(offlineFlushPort !== undefined
+                  ? { offline: offlineFlushPort }
+                  : {}),
+              }, { fence, writer, forwarded: true, signal });
+            },
+          );
         },
         rebuildReadModel: async (since, signal) => {
           definitionNames.forget();
@@ -1900,7 +1894,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       namespace,
       commitStore,
       outbox,
-    });
+    }, { reader: options.isWriter?.() !== true });
   };
   /**
    * a read that cannot reach serve goes on with what the copy holds and says

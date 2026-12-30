@@ -29,6 +29,8 @@ import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 
 class LogDataPruneRenderer implements Renderer<DataPruneEvent> {
+  constructor(private readonly shown: DataPrunePreview["leftOut"] = []) {}
+
   handlers(): EventHandlers<DataPruneEvent> {
     const logger = getSwampLogger(["data", "prune"]);
     return {
@@ -37,14 +39,21 @@ class LogDataPruneRenderer implements Renderer<DataPruneEvent> {
         logger.info`Looking for orphaned data to reclaim`;
       },
       completed: (e) => {
-        renderDataPruneLeftOut(e.data.leftOut ?? []);
-        if (e.data.dryRun) {
+        const leftOut = e.data.leftOut ?? [];
+        const seen = new Set(this.shown.map(({ modelId }) => modelId));
+        if (!leftOut.every(({ modelId }) => seen.has(modelId))) {
+          renderDataPruneLeftOut(leftOut);
+        }
+        if (e.data.modelsReclaimed === 0 && leftOut.length > 0) {
+          logger.info(allLeftOutText(e.data.dryRun));
+        } else if (e.data.dryRun) {
           logger
             .info`Prune dry run: would reclaim ${e.data.modelsReclaimed} orphaned behavior(s), ${e.data.dataEntriesReclaimed} data entries, ${e.data.versionsDeleted} versions (${e.data.bytesReclaimed} bytes)`;
-          return;
+        } else {
+          logger
+            .info`Prune complete: reclaimed ${e.data.modelsReclaimed} orphaned behavior(s), ${e.data.dataEntriesReclaimed} data entries, ${e.data.versionsDeleted} versions (${e.data.bytesReclaimed} bytes)`;
         }
-        logger
-          .info`Prune complete: reclaimed ${e.data.modelsReclaimed} orphaned behavior(s), ${e.data.dataEntriesReclaimed} data entries, ${e.data.versionsDeleted} versions (${e.data.bytesReclaimed} bytes)`;
+        if (e.data.dryRun) return;
         if (
           e.data.walPagesTotal > 0 &&
           e.data.walPagesCheckpointed < e.data.walPagesTotal
@@ -91,14 +100,23 @@ class JsonDataPruneRenderer implements Renderer<DataPruneEvent> {
   }
 }
 
+/** when there is orphaned data and none of it is the caller's to reclaim */
+export function allLeftOutText(dryRun = false): string {
+  return dryRun
+    ? "Prune dry run: would reclaim nothing, because all orphaned data is left out unless --include-others is given"
+    : "Nothing was reclaimed: all orphaned data is left out unless --include-others is given";
+}
+
 export function createDataPruneRenderer(
   mode: OutputMode,
+  /** left-out data a preview has listed already */
+  shown?: DataPrunePreview["leftOut"],
 ): Renderer<DataPruneEvent> {
   switch (mode) {
     case "json":
       return new JsonDataPruneRenderer();
     case "log":
-      return new LogDataPruneRenderer();
+      return new LogDataPruneRenderer(shown);
   }
 }
 

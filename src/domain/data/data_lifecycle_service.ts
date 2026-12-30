@@ -217,6 +217,8 @@ export interface OrphanRecorders {
   readonly recordedBy: string[];
   /** set unless all of it is known to be the caller's own */
   readonly leaveOut?: OrphanLeftOut["reason"];
+  /** set when nobody may take it now, whatever they ask for */
+  readonly refusal?: Error;
 }
 
 /** undefined where no team shares the datastore, so all of it is the caller's */
@@ -1251,7 +1253,8 @@ export async function splitByRecorder(
       taken.push(orphan);
       continue;
     }
-    const { recordedBy, leaveOut } = recorders;
+    const { recordedBy, leaveOut, refusal } = recorders;
+    if (includeOthers && refusal !== undefined) throw refusal;
     if (leaveOut === undefined || includeOthers) {
       taken.push({ ...orphan, recordedBy });
       continue;

@@ -21,6 +21,9 @@ import { z } from "zod";
 
 export const PrincipalKindSchema = z.enum(["user", "worker", "service"]);
 
+/** what serve records for every caller when it runs without sign-in */
+export const ANONYMOUS_PRINCIPAL = "@anonymous";
+
 export type PrincipalKind = z.infer<typeof PrincipalKindSchema>;
 
 /**

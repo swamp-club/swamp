@@ -20,6 +20,7 @@
 import { parse as parseYaml } from "@std/yaml";
 import { join } from "@std/path";
 import type { PutOp } from "../../domain/datastore_v3/op.ts";
+import { autoDefinitionFacts } from "../../domain/datastore_v3/refused_create.ts";
 import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
 import { Definition } from "../../domain/definitions/definition.ts";
 import {
@@ -32,7 +33,10 @@ import type {
 } from "../../domain/definitions/refused_create_recovery.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { getSwampLogger } from "../logging/logger.ts";
-import { refusedDefinitionsOf } from "../persistence/refused_definitions.ts";
+import {
+  refusedDefinitionsOf,
+  refusedUnknownError,
+} from "../persistence/refused_definitions.ts";
 import { v3CacheRoot, type V3Datastore } from "./v3_datastore.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "refused-creates"]);
@@ -56,13 +60,20 @@ export function refusedCreateRecovery(
   const { repoDir, namespace, outbox } = store;
   return {
     async find(type, id): Promise<RefusedCreateFound | undefined> {
-      if (refusedDefinitionsOf(repoDir, namespace)?.ids.has(id) !== true) {
-        return undefined;
+      const refused = refusedDefinitionsOf(repoDir, namespace);
+      if (refused?.unknown === true) {
+        return { kind: "unknown", error: refusedUnknownError(id) };
       }
+      if (refused?.ids.has(id) !== true) return undefined;
       if (offline()) return { kind: "offline" };
       const queued = await queuedDefinitions(store, id);
       const last = queued.at(-1);
-      if (last === undefined) return { kind: "unreadable" };
+      const definition = last?.text === undefined
+        ? undefined
+        : definitionIn(last.text, last.key, type);
+      if (last === undefined || definition === undefined) {
+        return { kind: "unreadable" };
+      }
       const path = join(
         v3CacheRoot(repoDir, namespace),
         ...last.key.split("/"),
@@ -71,14 +82,11 @@ export function refusedCreateRecovery(
       if (file !== undefined && !queued.some(({ text }) => text === file)) {
         return { kind: "edited", path };
       }
-      const data = parseYaml(last.text) as Record<string, unknown>;
       const recordedAt = newestDataOf(store, type, id);
       return {
         kind: "ready",
-        definition: Definition.fromData(
-          data as Parameters<typeof Definition.fromData>[0],
-        ),
-        type: ModelType.create(String(data.type)),
+        definition,
+        type: ModelType.create(type),
         ...(recordedAt === undefined ? {} : { recordedAt }),
       };
     },
@@ -112,14 +120,43 @@ export function refusedCreateRecovery(
   };
 }
 
-/** every content queued for the definition, oldest first */
+/**
+ * undefined when the content is no definition, or it or its key says another
+ * type than the data is recorded under
+ */
+function definitionIn(
+  text: string,
+  key: string,
+  type: string,
+): Definition | undefined {
+  try {
+    const data = parseYaml(text) as Record<string, unknown>;
+    const said = [data.type, autoDefinitionFacts([key]).type]
+      .filter((value) => value !== undefined);
+    if (
+      said.some((value) =>
+        ModelType.create(value as string).normalized !== type
+      )
+    ) {
+      return undefined;
+    }
+    return Definition.fromData(
+      data as Parameters<typeof Definition.fromData>[0],
+    );
+  } catch (error) {
+    logger.debug`What was queued at ${key} is no definition: ${error}`;
+    return undefined;
+  }
+}
+
+/** every content queued for the definition, oldest first; no text if unread */
 async function queuedDefinitions(
   { namespace, outbox, chunkStore }: RecoveryStore,
   id: string,
-): Promise<{ key: string; text: string }[]> {
+): Promise<{ key: string; text?: string }[]> {
   const space = namespace === "" ? SOLO_NAMESPACE : restoreNamespace(namespace);
   const partition = partitionOf({ kind: "definition", id });
-  const found: { key: string; text: string }[] = [];
+  const found: { key: string; text?: string }[] = [];
   const { entries } = await outbox.entries();
   for (
     const { commit } of [...entries].sort((a, b) => a.sequence - b.sequence)
@@ -143,6 +180,7 @@ async function queuedDefinitions(
       } catch (error) {
         logger
           .warn`Could not read what was queued for the definition ${id}: ${error}`;
+        found.push({ key: op.key.toString() });
       }
     }
   }

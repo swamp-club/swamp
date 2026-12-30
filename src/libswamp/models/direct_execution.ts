@@ -465,7 +465,7 @@ type RefusedCreateReady = Extract<RefusedCreateFound, { kind: "ready" }>;
 function refusedCreateKept(
   name: string,
   { modelType, modelId }: { modelType: string; modelId: string },
-  found: Extract<RefusedCreateFound, { kind: "offline" | "edited" }>,
+  found: Exclude<RefusedCreateFound, { kind: "ready" | "unknown" }>,
 ): SwampError {
   return wordedSwampError(
     "behavior_orphaned",
@@ -475,6 +475,10 @@ function refusedCreateKept(
       (found.kind === "offline"
         ? `Run the command again once serve is reachable: it then saves the ` +
           `definition first.`
+        : found.kind === "unreadable"
+        ? `This checkout has no readable copy of the definition left to save ` +
+          `again. The data is kept. To go on, run the method under another ` +
+          `name. 'swamp data prune --dry-run --json' lists the data.`
         : `swamp would save the definition again, but its file was changed ` +
           `since: ${found.path}. Move that file away and run the command again ` +
           `to save it as swamp recorded it, with the arguments you pass.`)
@@ -878,7 +882,10 @@ export async function resolveOrCreateDefinition(
       )
       : undefined;
     if (found?.kind === "ready") refused = found;
-    else if (found?.kind === "offline" || found?.kind === "edited") {
+    else if (found?.kind === "unknown") {
+      const { code, message } = found.error;
+      return { ok: false, error: { code: code ?? "unknown", message } };
+    } else if (found !== undefined) {
       return {
         ok: false,
         error: refusedCreateKept(definitionName, orphaned[0], found),

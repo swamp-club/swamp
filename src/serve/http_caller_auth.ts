@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { parsePrincipal } from "../domain/access/principal.ts";
+import {
+  ANONYMOUS_PRINCIPAL,
+  parsePrincipal,
+} from "../domain/access/principal.ts";
 import type { AccessCaller } from "./handlers/shared.ts";
 import {
   checkIpBurst,
@@ -39,8 +42,7 @@ import {
   tokenRefusedFailure,
 } from "./token_auth.ts";
 
-/** The principal an unauthenticated server (`--auth-mode none`) stamps. */
-export const ANONYMOUS_PRINCIPAL = "@anonymous";
+export { ANONYMOUS_PRINCIPAL };
 
 export interface HttpCallerAuthDeps {
   readonly authMode: string;

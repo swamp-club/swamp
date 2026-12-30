@@ -829,6 +829,15 @@ function handleKey(repoDir: string, config: V3DatastoreConfig): string {
     .join("\0");
 }
 
+/**
+ * a sectioned writer holds the lease only while it commits, but writes its
+ * checkout for the whole command
+ */
+function writesCheckout(repoDir: string, config: V3DatastoreConfig): boolean {
+  return holdsV3WriterLock(config.path) ||
+    repoState().sectionedWriters.has(handleKey(repoDir, config));
+}
+
 export function v3DatastoreFor(
   repoDir: string,
   config: V3DatastoreConfig,
@@ -889,6 +898,7 @@ export function v3DatastoreFor(
         : {}),
       ...(lazyModelFilesOf(config) ? { lazyModelFiles: true } : {}),
       writerFence: () => v3WriterFence(config.path),
+      isWriter: () => writesCheckout(repoDir, config),
       liveWriters: () => otherLiveWriters(repoDir),
       peers: () => checkoutPeers(repoDir),
       commitSection: () => {
@@ -3110,10 +3120,7 @@ export async function v3RepositoryFactoryConfig(
   // a checkout that holds records never joins: refused before its copy is
   // restored or its read model opens
   await assertV3CheckoutJoinable(repoDir, config.namespace);
-  // a sectioned writer holds the lease only while it commits, but writes this
-  // checkout for the whole command
-  const writer = holdsV3WriterLock(config.path) ||
-    repoState().sectionedWriters.has(handleKey(repoDir, config));
+  const writer = writesCheckout(repoDir, config);
   // a reader's copy is made current first, unless another process writes this
   // checkout: that writer keeps it current
   if (
@@ -3212,7 +3219,7 @@ export async function v3RepositoryFactoryConfig(
     );
   }
   // after the recovery and catch-up, which change what is refused and what landed
-  await refreshRefusedDefinitions(handle);
+  await refreshRefusedDefinitions(handle, { reader: !writer });
   const unreadableContent = unreadableContentLookup(repoDir, handle.readModel);
   const lazy = repoState().lazyCheckouts.get(handleKey(repoDir, config))?.lazy;
   const hydrateOwed = lazy !== undefined ? v3OwedFileHook(lazy) : undefined;

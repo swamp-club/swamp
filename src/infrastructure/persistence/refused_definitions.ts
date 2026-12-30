@@ -32,7 +32,12 @@ export interface RefusedDefinitions {
   readonly withoutData: ReadonlySet<string>;
   /** creates that cannot land for a reason other than the name: still found */
   readonly stopped?: ReadonlyMap<string, StoppedCreate>;
+  /** the last read failed: the rest is what was known before it */
+  readonly unknown?: true;
 }
+
+/** taken before a read, so an older read never replaces a newer one's result */
+export type RefusedRead = number & { readonly __brand: "RefusedRead" };
 
 export interface StoppedCreate {
   readonly name?: string;
@@ -47,21 +52,65 @@ type ByNamespace = ReadonlyMap<string, RefusedDefinitions>;
 const processState = processRuntimeSlot(() => ({
   byRepoDir: new Map<string, Map<string, RefusedDefinitions>>(),
   realDirs: new Map<string, string>(),
+  lastRead: 0,
+  published: new Map<string, number>(),
 }));
+
+export function startRefusedRead(): RefusedRead {
+  return ++processState().lastRead as RefusedRead;
+}
+
+/** false for a read that started before the last one published */
+function isNewest(
+  repoDir: string,
+  namespace: string,
+  read: RefusedRead,
+): boolean {
+  const { published } = processState();
+  const key = `${namespace}\0${realDir(repoDir)}`;
+  if (read < (published.get(key) ?? 0)) return false;
+  published.set(key, read);
+  return true;
+}
 
 export function setRefusedDefinitions(
   repoDir: string,
   namespace: string,
   refused: RefusedDefinitions,
+  read: RefusedRead = startRefusedRead(),
 ): void {
+  if (!isNewest(repoDir, namespace, read)) return;
   const { byRepoDir } = processState();
   const key = realDir(repoDir);
   const held = byRepoDir.get(key) ?? new Map<string, RefusedDefinitions>();
-  if (refused.ids.size === 0 && (refused.stopped?.size ?? 0) === 0) {
+  if (
+    refused.ids.size === 0 && (refused.stopped?.size ?? 0) === 0 &&
+    refused.unknown !== true
+  ) {
     held.delete(namespace);
   } else held.set(namespace, refused);
   if (held.size === 0) byRepoDir.delete(key);
   else byRepoDir.set(key, held);
+}
+
+/**
+ * after a failed read: what was known stays hidden, and nothing may be recorded
+ * until a read succeeds. False when it was marked before, or a newer read ended
+ */
+export function markRefusedUnknown(
+  repoDir: string,
+  namespace: string,
+  read: RefusedRead,
+): boolean {
+  const known = refusedDefinitionsOf(repoDir, namespace);
+  setRefusedDefinitions(repoDir, namespace, {
+    ids: new Set(),
+    withoutData: new Set(),
+    ...known,
+    unknown: true,
+  }, read);
+  return known?.unknown !== true &&
+    refusedDefinitionsOf(repoDir, namespace)?.unknown === true;
 }
 
 /** a datastore opens its checkout by its real path, a repository as given */
@@ -131,6 +180,20 @@ export function isRefusedLeftover(
 }
 
 export const CREATE_NOT_SAVED_CODE = "definition_create_refused";
+export const REFUSED_CREATES_UNKNOWN_CODE = "refused_creates_unknown";
+
+/** for a write that needs to know whether a behavior was refused */
+export function refusedUnknownError(id: string): UserError {
+  return wordedUserError(
+    wordedText((w) =>
+      `Nothing was changed for the ${w.noun} ${id}: this checkout's queue of ` +
+      `unsent changes could not be read, so swamp cannot tell whether the ` +
+      `${w.noun} was refused. 'swamp datastore status' shows the checkout's ` +
+      `datastore. Run the command again once the queue can be read`
+    ),
+    REFUSED_CREATES_UNKNOWN_CODE,
+  );
+}
 
 /**
  * why nothing may run or be recorded under a behavior whose create the
@@ -158,7 +221,9 @@ export function runRefusalOf(
       CREATE_NOT_SAVED_CODE,
     );
   }
-  if (!refused.ids.has(id)) return undefined;
+  if (!refused.ids.has(id)) {
+    return refused.unknown === true ? refusedUnknownError(id) : undefined;
+  }
   return wordedUserError(
     wordedText((w) =>
       `Nothing was recorded: the ${w.noun} ${id} was refused because its name ` +

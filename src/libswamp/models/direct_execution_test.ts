@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../../domain/errors.ts";
+import type { RefusedCreateFound } from "../../domain/definitions/refused_create_recovery.ts";
 import {
   assert,
   assertEquals,
@@ -2785,6 +2787,7 @@ async function runRefused(
     readonly save?: () => Promise<void>;
     readonly saved?: boolean;
     readonly liveAfterRefresh?: boolean;
+    readonly found?: RefusedCreateFound;
   },
 ) {
   const type = ModelType.create("test/model");
@@ -2812,7 +2815,10 @@ async function runRefused(
           modelName: "job",
         }]),
       refusedCreates: {
-        find: () => Promise.resolve({ kind: "ready", definition, type }),
+        find: () =>
+          Promise.resolve(
+            options.found ?? { kind: "ready", definition, type },
+          ),
         refusedBefore: () => Promise.resolve(false),
         saved: () => Promise.resolve(options.saved ?? true),
         refresh: () => {
@@ -3125,4 +3131,24 @@ Deno.test("resolveOrCreateDefinition: a replay leaves a models/ definition as st
   assertEquals(result.persistedDefinition, definition);
   assertEquals(result.runOnlyArguments, undefined);
   assertEquals([saved, asked], [[], []]);
+});
+
+Deno.test("resolveOrCreateDefinition: a refused create with no readable copy left runs and saves nothing, and does not suggest deleting its data (swamp-club#6652)", async () => {
+  const { result, creates } = await runRefused({
+    found: { kind: "unreadable" },
+  });
+  assert(!result.ok);
+  assertEquals(result.error.code, "behavior_orphaned");
+  assertStringIncludes(result.error.message, "no readable copy");
+  assertEquals(result.error.message.includes("--include-others"), false);
+  assertEquals(creates, []);
+});
+
+Deno.test("resolveOrCreateDefinition: while the refused list is unknown an orphan's run stops with that, never with advice to use another name (swamp-club#6652)", async () => {
+  const { result, creates } = await runRefused({
+    found: { kind: "unknown", error: new UserError("queue", "list_unknown") },
+  });
+  assert(!result.ok);
+  assertEquals(result.error, { code: "list_unknown", message: "queue" });
+  assertEquals(creates, []);
 });

@@ -19,8 +19,14 @@
 
 import { assertEquals } from "@std/assert";
 import { ModelType } from "../../domain/models/model_type.ts";
-import { setRefusedDefinitions } from "../persistence/refused_definitions.ts";
+import {
+  markRefusedUnknown,
+  REFUSED_CREATES_UNKNOWN_CODE,
+  setRefusedDefinitions,
+  startRefusedRead,
+} from "../persistence/refused_definitions.ts";
 import type { RecordersCaller } from "../../domain/data/data_lifecycle_service.ts";
+import type { UserError } from "../../domain/errors.ts";
 import { dataRecordersOf } from "./data_recorders.ts";
 
 type Handle = Parameters<typeof dataRecordersOf>[0];
@@ -58,6 +64,71 @@ function recorders(
 Deno.test("data recorders: nobody is asked about where no team shares the datastore", async () => {
   assertEquals(await recorders({ writers: [""] }), undefined);
   assertEquals(await recorders({ writers: [null] }), undefined);
+});
+
+Deno.test("data recorders: without a team, only what a member recorded by name is left out (swamp-club#6652)", async () => {
+  const leaveOut = "recorded_by_others";
+  for (const caller of [undefined, {}, { throughServe: false }]) {
+    const of = async (writers: (string | null)[] | Error) =>
+      (await recorders({ writers }, caller))?.leaveOut;
+    for (const writer of ["user:x", "worker:y", "nobody could parse this"]) {
+      assertEquals(await of([writer]), leaveOut, writer);
+      assertEquals(await of([null, "", writer]), leaveOut, writer);
+    }
+    for (const writer of ["@anonymous", "", null]) {
+      assertEquals(await of([writer]), undefined, String(writer));
+    }
+    assertEquals(await of([]), undefined);
+    assertEquals(await of(new Error("no")), leaveOut);
+  }
+});
+
+Deno.test("data recorders: a named caller is a team of its own on an unclaimed datastore, through serve or in its checkout (swamp-club#6652)", async () => {
+  const caller = { throughServe: true, principal: "user:x" };
+  for (
+    const of of [
+      (writer: string | null) => recorders({ writers: [writer] }, caller),
+      (writer: string | null) =>
+        recorders({ writers: [writer], member: "user:x" }),
+    ]
+  ) {
+    assertEquals((await of("user:x"))?.leaveOut, undefined);
+    for (const writer of ["worker:y", "@anonymous", "", null, "odd"]) {
+      assertEquals((await of(writer))?.leaveOut, "recorded_by_others");
+    }
+  }
+});
+
+Deno.test("data recorders: on a claimed datastore, serve's host and a caller without a name take only what serve recorded (swamp-club#6652)", async () => {
+  const of = async (writer: string | null) =>
+    (await recorders({ writers: [writer], claimed: true }, {}))?.leaveOut;
+  assertEquals(await of(""), undefined);
+  for (const writer of ["user:x", "worker:y", "@anonymous", null, "odd"]) {
+    assertEquals(await of(writer), "recorded_by_others", String(writer));
+  }
+});
+
+Deno.test("data recorders: while the refused list is unknown everything is left out (swamp-club#6652)", async () => {
+  const repoDir = await Deno.makeTempDir();
+  markRefusedUnknown(repoDir, "", startRefusedRead());
+  try {
+    for (const setup of [{}, { claimed: true }, { member: "user:bob" }]) {
+      for (const writer of ["", "user:bob", null]) {
+        const of = await recorders({ writers: [writer], repoDir, ...setup });
+        assertEquals(of?.leaveOut, "recorded_by_others");
+        assertEquals(
+          (of?.refusal as UserError).code,
+          REFUSED_CREATES_UNKNOWN_CODE,
+        );
+      }
+    }
+  } finally {
+    setRefusedDefinitions(repoDir, "", {
+      ids: new Set(),
+      withoutData: new Set(),
+    });
+    await Deno.remove(repoDir, { recursive: true });
+  }
 });
 
 Deno.test("data recorders: a member takes only what it recorded itself", async () => {

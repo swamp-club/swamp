@@ -20,9 +20,12 @@
 // what a create refused for good leaves in a checkout is found by no lookup,
 // and nothing else is hidden with it
 import "../src/domain/models/models.ts";
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { dirname, join } from "@std/path";
-import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
+import {
+  requireInitializedRepoReadOnly,
+  requireInitializedRepoUnlocked,
+} from "../src/cli/repo_context.ts";
 import { isCustomDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
 import { Commit } from "../src/domain/datastore_v3/commit.ts";
 import { outboxKeyOf } from "../src/domain/datastore_v3/commit_outbox.ts";
@@ -43,9 +46,15 @@ import {
 } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { acquireV3WriterLock } from "../src/infrastructure/datastore_v3/v3_writer_lock.ts";
 import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
+import type { UserError } from "../src/domain/errors.ts";
+import { splitByRecorder } from "../src/domain/data/data_lifecycle_service.ts";
+import { v3OutboxPath } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import {
+  markRefusedUnknown,
+  REFUSED_CREATES_UNKNOWN_CODE,
   refusedDefinitionsOf,
   setRefusedDefinitions,
+  startRefusedRead,
 } from "../src/infrastructure/persistence/refused_definitions.ts";
 import { ModelOutput } from "../src/domain/models/model_output.ts";
 import { createModelOutputDataDeps } from "../src/libswamp/models/output_data.ts";
@@ -69,7 +78,9 @@ function open(repoDir: string): Promise<Repo> {
 }
 
 /** as a run by type creates one */
-function autoRepoOf(repo: Repo): YamlDefinitionRepository {
+function autoRepoOf(
+  repo: Pick<Repo, "repoDir" | "repoContext">,
+): YamlDefinitionRepository {
   return new YamlDefinitionRepository(
     repo.repoDir,
     undefined,
@@ -276,6 +287,151 @@ Deno.test("a full rebuild of the local read model keeps what a refused create re
     },
   );
 });
+
+Deno.test("with a damaged outbox a reader works, a writer opened after it in the same process does not, until the outbox can be read (swamp-club#6652)", async () => {
+  await withV3RowRepos({}, async ({ repoA, a, modelType }, datastorePath) => {
+    const config = a.datastoreConfig as FilesystemDatastoreConfig;
+    const kept = named("kept");
+    await create(a, modelType, kept);
+    await closeV3Datastores();
+    const path = v3OutboxPath(join(datastorePath, "commits.db"));
+    await Deno.writeTextFile(path, "damaged ".repeat(2_000));
+
+    const reader = await requireInitializedRepoReadOnly({
+      repoDir: repoA,
+      outputMode: "json",
+    });
+    assertEquals(
+      (await autoRepoOf(reader).findByName(modelType, "kept"))?.id,
+      kept.id,
+    );
+    assertEquals(refusedDefinitionsOf(repoA, "")?.unknown, true);
+    assertEquals(
+      (autoRepoOf(reader).runRefusal(kept.id) as UserError).code,
+      REFUSED_CREATES_UNKNOWN_CODE,
+    );
+    const handle = v3DatastoreFor(repoA, config);
+    const broken = handle.outbox.refusedCreates;
+    await handle.catchUp();
+    assertEquals(refusedDefinitionsOf(repoA, "")?.unknown, true);
+    handle.outbox.refusedCreates = () => Promise.resolve([]);
+    await handle.catchUp();
+    assertEquals(refusedDefinitionsOf(repoA, ""), undefined);
+    handle.outbox.refusedCreates = broken;
+    await assertRejects(() => open(repoA), Error, "not a database");
+
+    await closeV3Datastores();
+    await Deno.remove(path);
+    const repaired = await open(repoA);
+    assertEquals(refusedDefinitionsOf(repoA, ""), undefined);
+    assertEquals(autoRepoOf(repaired).runRefusal(kept.id), undefined);
+
+    // a writer between its commits holds no lease, and still stops
+    const { outbox: shared } = v3Of(repaired);
+    const readable = shared.refusedCreates;
+    shared.refusedCreates = () => Promise.reject(new Error("disk error"));
+    await assertRejects(() => open(repoA), Error, "disk error");
+    await assertRejects(() => v3Of(repaired).catchUp(), Error, "disk error");
+    shared.refusedCreates = readable;
+    await v3Of(repaired).catchUp();
+    assertEquals(refusedDefinitionsOf(repoA, ""), undefined);
+
+    // one that fails only once the lock is held
+    const release = await acquireV3WriterLock(datastorePath, {
+      fenceStore: v3DatastoreFor(repoA, config),
+    });
+    try {
+      const { outbox } = v3DatastoreFor(repoA, config);
+      const read = outbox.refusedCreates;
+      outbox.refusedCreates = () => Promise.reject(new Error("disk error"));
+      await assertRejects(() => open(repoA), Error, "disk error");
+      assertEquals(
+        (autoRepoOf(repaired).runRefusal(kept.id) as UserError).code,
+        REFUSED_CREATES_UNKNOWN_CODE,
+      );
+      outbox.refusedCreates = read;
+      await open(repoA);
+      assertEquals(autoRepoOf(repaired).runRefusal(kept.id), undefined);
+    } finally {
+      await release();
+    }
+  });
+});
+
+Deno.test("while the refused list is unknown, no refused create is brought back and prune refuses to take others' data (swamp-club#6652)", async () => {
+  await withV3RowRepos({}, async ({ repoA, a, modelType }) => {
+    const refused = named("refused");
+    await leaveRefused(a, modelType, refused);
+    const repo = await open(repoA);
+    const { refusedCreates, dataRecorders } = repo.repoContext;
+    const find = () => refusedCreates!.find(modelType.normalized, refused.id);
+    assertEquals((await find())?.kind, "ready");
+    markRefusedUnknown(repoA, "", startRefusedRead());
+    for (const id of [refused.id, crypto.randomUUID()]) {
+      const found = await refusedCreates!.find(modelType.normalized, id);
+      assert(found?.kind === "unknown");
+      assertEquals(found.error.code, REFUSED_CREATES_UNKNOWN_CODE);
+    }
+    const orphan = {
+      type: modelType,
+      modelId: refused.id,
+      dataNames: ["out"],
+      versionCount: 1,
+      bytesReclaimed: 1,
+    };
+    const split = (others: boolean) =>
+      splitByRecorder([orphan], dataRecorders!(), others);
+    assertEquals((await split(false)).taken, []);
+    await assertRejects(() => split(true), Error, "could not be read");
+    await refusedCreates!.refresh();
+    assertEquals((await find())?.kind, "ready");
+    assertEquals((await split(true)).taken.length, 1);
+  });
+});
+
+for (
+  const [left, change] of [
+    ["is gone", undefined],
+    ["is not YAML", "a: [unclosed"],
+    ["is no definition", "just text"],
+    ["says another type", "type: test/another\n"],
+  ] as const
+) {
+  Deno.test(`a refused create whose queued copy ${left} is not brought back (swamp-club#6652)`, async () => {
+    await withV3RowRepos({}, async ({ repoA, a, modelType }) => {
+      const refused = named("refused");
+      await leaveRefused(a, modelType, refused);
+      const repo = await open(repoA);
+      const { outbox } = v3Of(repo);
+      const find = () =>
+        repo.repoContext.refusedCreates!.find(modelType.normalized, refused.id);
+      assertEquals((await find())?.kind, "ready");
+      const { entries } = await outbox.entries();
+      const text = change?.startsWith("type:")
+        ? JSON.stringify({ ...refused.toData(), type: "test/another" })
+        : change;
+      outbox.entries = () =>
+        Promise.resolve({
+          entries: text === undefined ? [] : entries.map((entry) => ({
+            ...entry,
+            commit: Object.assign(
+              Object.create(Object.getPrototypeOf(entry.commit)),
+              entry.commit,
+              {
+                ops: entry.commit.ops.map((op) => ({
+                  ...op,
+                  content: {
+                    inline: new TextEncoder().encode(text).toBase64(),
+                  },
+                })),
+              },
+            ),
+          })),
+        } as unknown as Awaited<ReturnType<typeof outbox.entries>>);
+      assertEquals(await find(), { kind: "unreadable" });
+    });
+  });
+}
 
 Deno.test("a process that keeps its writer hold hides a create found refused when it takes the hold again (swamp-club#6615)", async () => {
   await withV3RowRepos({}, async (repos, datastorePath) => {

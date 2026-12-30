@@ -27,6 +27,7 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
+import { configure, reset } from "@logtape/logtape";
 import { z } from "zod";
 import { dirname, join } from "@std/path";
 import { createDirectTypeResolver } from "../src/cli/direct_type_resolver.ts";
@@ -61,6 +62,7 @@ import { v3DatastoreFor } from "../src/infrastructure/datastore_v3/v3_repo_conte
 import { DatabaseSync } from "node:sqlite";
 import { v3OutboxPath } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import { requestServerResponse } from "../src/cli/remote_run.ts";
+import { createDataPruneRenderer } from "../src/presentation/renderers/data_prune.ts";
 import type { DataPruneData } from "../src/libswamp/data/prune.ts";
 import type { DataPruneResponse } from "../src/serve/protocol.ts";
 import { DataPruneReplySchema } from "../src/serve/reply_schemas.ts";
@@ -687,6 +689,30 @@ team(
   },
 );
 
+/** what a renderer logs */
+async function loggedBy(render: () => void): Promise<string> {
+  const lines: string[] = [];
+  await configure({
+    reset: true,
+    sinks: {
+      kept: ({ message }) => {
+        lines.push(message.map(String).join(""));
+      },
+    },
+    loggers: [
+      { category: ["data"], sinks: ["kept"], lowestLevel: "info" },
+      { category: ["logtape", "meta"], sinks: [], lowestLevel: "fatal" },
+    ],
+  });
+  try {
+    render();
+  } finally {
+    await reset();
+    await initializeLogging({});
+  }
+  return lines.join("\n");
+}
+
 team(
   "a member's data prune sent to serve leaves out others' data, and takes it when asked to (swamp-club#6615)",
   async ({ alice, bob, serve }) => {
@@ -694,12 +720,19 @@ team(
     const { id: his } = await bob.run("his", "b");
     await alice.delete(hers);
     await bob.delete(his);
+    let printed = "";
     const prune = async (payload: Record<string, unknown>) => {
       const { data } = await requestServerResponse<DataPruneResponse>(
         { server: serve.origin.replace(/^http/, "ws"), token: "bob-token" },
         { type: "data.prune", payload },
         DataPruneReplySchema,
       ) as unknown as { data: DataPruneData };
+      printed = await loggedBy(() =>
+        createDataPruneRenderer("log").handlers().completed({
+          kind: "completed",
+          data,
+        })
+      );
       return [
         data.reclaimedModels.map(({ modelId }) => modelId),
         data.leftOut?.map(({ modelId, recordedBy }) => [modelId, recordedBy]),
@@ -708,6 +741,10 @@ team(
     const left = [[hers, ["user:caller"]]];
     assertEquals(await prune({ dryRun: true }), [[his], left]);
     assertEquals(await prune({}), [[his], left]);
+    assertStringIncludes(printed, "Prune complete");
+    assertEquals(await prune({}), [[], left]);
+    assertStringIncludes(printed, "Nothing was reclaimed: all orphaned data");
+    assertStringIncludes(printed, "recorded by user:caller");
     assertEquals(await prune({ includeOthers: true }), [[hers], []]);
   },
 );

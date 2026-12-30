@@ -24,9 +24,11 @@ import {
   createDataPruneDeps,
   dataPrune,
   type DataPruneData,
+  type DataPrunePreview,
   dataPrunePreview,
 } from "../../libswamp/data/prune.ts";
 import {
+  allLeftOutText,
   createDataPruneRenderer,
   prunedByOlderServe,
   renderDataPruneCancelled,
@@ -69,7 +71,11 @@ export const dataPruneCommand = withRemoteOptions(
         "version-cap), prune removes data left behind when a behavior definition is\n" +
         "deleted or migrated away. Deletion is irreversible; use --dry-run first.\n\n" +
         "Where a team shares the datastore, data that others recorded, or may have, is\n" +
-        "left out and listed. --include-others reclaims it too, for everyone.\n\n" +
+        "left out and listed. --include-others reclaims it too, for everyone.\n" +
+        '"Recorded by" names whoever last wrote each record that is still kept.\n\n' +
+        "A serve without sign-in cannot tell its members apart. If the datastore is\n" +
+        "claimed, what members sent through serve is left out. If it is not, that data\n" +
+        "is reclaimed; only data recorded under a member's name is left out.\n\n" +
         "Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes\n" +
         'this command reports (match on "code", not the message):\n\n' +
         "    definitions_unreadable  A definition or workflow file that may own the data is empty, missing from an installed extension, has lost its jobs section or cannot be read; nothing was deleted",
@@ -153,6 +159,7 @@ export const dataPruneCommand = withRemoteOptions(
         repoContext.dataRecorders?.(),
       );
       const includeOthers = !!options.includeOthers;
+      let shown: DataPrunePreview["leftOut"] | undefined;
 
       if (
         cliCtx.outputMode === "log" && !options.yes && !options.force &&
@@ -162,11 +169,16 @@ export const dataPruneCommand = withRemoteOptions(
         if (preview.items.length === 0) {
           beginOutcome();
           renderDataPruneLeftOut(preview.leftOut);
-          console.log("No orphaned data to reclaim.");
+          console.log(
+            preview.leftOut.length > 0
+              ? `${allLeftOutText()}.`
+              : "No orphaned data to reclaim.",
+          );
           return;
         }
 
         renderDataPrunePreview(preview, cliCtx.outputMode);
+        shown = preview.leftOut;
         const confirmed = await promptConfirmation(
           "Reclaim this orphaned data?",
         );
@@ -177,7 +189,7 @@ export const dataPruneCommand = withRemoteOptions(
         }
       }
 
-      const renderer = createDataPruneRenderer(cliCtx.outputMode);
+      const renderer = createDataPruneRenderer(cliCtx.outputMode, shown);
       await consumeStream(
         dataPrune(ctx, deps, { dryRun: !!options.dryRun, includeOthers }),
         holdFromOutcome(renderer.handlers()),
