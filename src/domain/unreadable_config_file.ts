@@ -22,5 +22,10 @@ export interface UnreadableConfigFile {
   /** what path is shown relative to when it lies outside the repository */
   readonly root: string;
   /** empty covers a file holding only comments */
-  readonly reason: "empty" | "broken" | "not_materialised" | "missing";
+  readonly reason:
+    | "empty"
+    | "broken"
+    | "not_materialised"
+    | "missing"
+    | "no_jobs";
 }

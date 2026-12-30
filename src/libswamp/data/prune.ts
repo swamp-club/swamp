@@ -225,18 +225,32 @@ export function createDataPruneDeps(
       if (isControlPlaneModelType(type.toDirectoryPath())) return true;
 
       if (type.toDirectoryPath() === "workflow") {
-        if (await workflowRepo.findById(createWorkflowId(modelId))) return true;
+        let failedLookup: { error: unknown } | undefined;
+        try {
+          if (await workflowRepo.findById(createWorkflowId(modelId))) {
+            return true;
+          }
+        } catch (error) {
+          failedLookup = { error };
+        }
         extensionOwners ??= findExtensionWorkflowOwners(
           repoDir,
           workflowSources,
         );
         const owners = await extensionOwners;
         if (owners.ids.has(modelId)) return true;
+        const damaged = owners.withoutJobs.get(modelId);
         unreadableWorkflows ??= workflowRepo.findUnreadableWorkflows();
         refuseIfUnreadable(
-          [...await unreadableWorkflows, ...owners.unreadable],
+          [
+            ...damaged === undefined ? [] : [damaged],
+            ...await unreadableWorkflows,
+            ...owners.unreadable,
+          ],
           "workflow",
         );
+        // a lookup that failed proves nothing, so it must never read as orphaned
+        if (failedLookup) throw failedLookup.error;
         return false;
       }
 

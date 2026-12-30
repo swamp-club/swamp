@@ -105,6 +105,8 @@ export interface ExtensionWorkflowDir {
 
 export interface ExtensionWorkflowOwners {
   readonly ids: ReadonlySet<string>;
+  /** by the id it declares, a file with no jobs key: damaged if that id ran */
+  readonly withoutJobs: ReadonlyMap<string, UnreadableConfigFile>;
   readonly unreadable: readonly UnreadableConfigFile[];
 }
 
@@ -122,6 +124,7 @@ export async function scanExtensionWorkflowOwners(
 ): Promise<ExtensionWorkflowScan> {
   currentDiagnosticTally().add("extension_workflow_walks");
   const ids = new Set<string>();
+  const withoutJobs = new Map<string, UnreadableConfigFile>();
   const walked = new Set<string>();
   const unreadable: UnreadableConfigFile[] = [];
   for (const { dir, root, listedNow, isIgnored } of dirs) {
@@ -131,8 +134,11 @@ export async function scanExtensionWorkflowOwners(
         walked.add(path);
         const found = await ownerIn(path);
         if (found === undefined) continue;
-        if (typeof found === "object") ids.add(found.id);
-        else if (!isIgnored?.(path)) {
+        const ignored = isIgnored?.(path) === true;
+        if (typeof found === "object") {
+          if (found.hasJobs || ignored) ids.add(found.id);
+          else withoutJobs.set(found.id, { path, root, reason: "no_jobs" });
+        } else if (!ignored) {
           unreadable.push({ path, root, reason: found });
         }
       }
@@ -141,17 +147,32 @@ export async function scanExtensionWorkflowOwners(
       unreadable.push({ path: dir, root, reason: "missing" });
     }
   }
-  return { ids, unreadable, walked };
+  return { ids, withoutJobs, unreadable, walked };
 }
 
-/** undefined when the file is not a workflow */
+function declaredIdOf(text: string): string | undefined {
+  const id = (parseYaml(text) as { id?: unknown }).id;
+  return typeof id === "string" ? id : undefined;
+}
+
+/** undefined when the file is not a workflow and declares no id */
 async function ownerIn(
   path: string,
-): Promise<{ id: string } | "empty" | "broken" | "missing" | undefined> {
+): Promise<
+  | { id: string; hasJobs: boolean }
+  | "empty"
+  | "broken"
+  | "missing"
+  | undefined
+> {
   try {
-    const workflow = workflowOfFile(path, await Deno.readTextFile(path));
-    if (workflow === "not-a-workflow") return undefined;
-    return workflow === "empty" ? workflow : { id: workflow.id };
+    const text = await Deno.readTextFile(path);
+    const workflow = workflowOfFile(path, text);
+    if (workflow === "not-a-workflow") {
+      const id = declaredIdOf(text);
+      return id === undefined ? undefined : { id, hasJobs: false };
+    }
+    return workflow === "empty" ? workflow : { id: workflow.id, hasJobs: true };
   } catch (error) {
     if (isIoError(error)) throw extensionReadError(path, error);
     if (error instanceof Deno.errors.NotFound && !await isListed(path)) {

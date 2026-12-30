@@ -68,7 +68,7 @@ export const dataPruneCommand = withRemoteOptions(
         "deleted or migrated away. Deletion is irreversible; use --dry-run first.\n\n" +
         "Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes\n" +
         'this command reports (match on "code", not the message):\n\n' +
-        "    definitions_unreadable  A definition or workflow file that may own the data is empty, missing from an installed extension or cannot be read; nothing was deleted",
+        "    definitions_unreadable  A definition or workflow file that may own the data is empty, missing from an installed extension, has lost its jobs section or cannot be read; nothing was deleted",
     )
     .example(
       "Preview orphaned data that would be reclaimed",

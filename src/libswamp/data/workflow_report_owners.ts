@@ -86,6 +86,7 @@ export async function findExtensionWorkflowOwners(
     );
   return {
     ids: scanned.ids,
+    withoutJobs: scanned.withoutJobs,
     unreadable: [
       ...scanned.unreadable,
       ...missing.map((file): UnreadableConfigFile => ({
