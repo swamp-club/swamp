@@ -157,6 +157,45 @@ Deno.test("diffServeSettings: a value pinned by an environment variable is overr
   ]);
 });
 
+Deno.test("diffServeSettings: a blank boolean or numeric variable does not pin its setting", () => {
+  for (const blank of ["", "  "]) {
+    const report = diff(
+      { "auto-resume": false },
+      { "auto-resume": true, "max-runs-per-principal": 3 },
+      [],
+      { SWAMP_AUTO_RESUME: blank, SWAMP_MAX_RUNS_PER_PRINCIPAL: blank },
+    );
+    assertEquals(report.overridden, []);
+    assertEquals([...report.applied].sort(), [
+      "auto-resume",
+      "max-runs-per-principal",
+    ]);
+  }
+});
+
+Deno.test("diffServeSettings: a set boolean or numeric variable, and a blank string one, pin their settings", () => {
+  const report = diff(
+    {},
+    {
+      "auto-resume": true,
+      "max-runs-per-principal": 3,
+      "queue-timeout": "60s",
+    },
+    [],
+    {
+      SWAMP_AUTO_RESUME: "off",
+      SWAMP_MAX_RUNS_PER_PRINCIPAL: "2",
+      SWAMP_QUEUE_TIMEOUT: "",
+    },
+  );
+  assertEquals(report.applied, []);
+  assertEquals(report.overridden.map((entry) => entry.by).sort(), [
+    "SWAMP_AUTO_RESUME",
+    "SWAMP_MAX_RUNS_PER_PRINCIPAL",
+    "SWAMP_QUEUE_TIMEOUT",
+  ]);
+});
+
 Deno.test("diffServeSettings: --webhook flags override the file's webhooks list", () => {
   const route = { route: "/hooks/a", workflow: "a", secret: "s" };
   const report = diff({ webhooks: [] }, { webhooks: [route] }, ["webhook"]);

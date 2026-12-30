@@ -58,10 +58,14 @@ connection outbound; serve never connects to a worker
 `mergeServeOptions` (`src/serve/serve_config.ts`) resolves options by
 precedence: **explicit flag > environment variable > `.swamp/serve.yaml` >
 built-in default**. Only options in `SERVE_ENV_MAP` have an env var (`port` and
-`host` do not). Explicit flags are read from `Deno.args`, so a flag set to its
-default still beats the file (`parseExplicitFlags`). A file with no `version`
-key, or `version: 1`, is version 1: unknown YAML keys are warned about and
-ignored. `version: 2` means the same settings with the same defaults, refuses an
+`host` do not). A boolean variable takes `true` or `1` for on and `false`, `0`,
+`no` or `off` for off, in any letter case; a numeric one takes a number. For
+both, a blank value counts as unset, so `serve.yaml` decides, and any other value
+stops `serve` and `serve check-config` with an error naming the variable but not
+its value. A blank string variable is a value. Explicit flags are read from
+`Deno.args`, so a flag set to its default still beats the file
+(`parseExplicitFlags`). A file with no `version` key, or `version: 1`, is
+version 1: unknown YAML keys are warned about and ignored. `version: 2` means the same settings with the same defaults, refuses an
 unknown key in any mapping the file defines, and is the only version that takes
 a `federation` block ([serve federation](../enablers/serve-federation.md)).
 `swamp serve check-config` lists what version 2 would refuse in a version 1

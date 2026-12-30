@@ -27,6 +27,7 @@ import {
 import { configure, type LogRecord } from "@logtape/logtape";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { join } from "@std/path";
+import { UserError } from "../domain/errors.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import { assertPathEquals } from "../infrastructure/persistence/path_test_helpers.ts";
 import {
@@ -46,6 +47,7 @@ import {
   type WebhookConfigEntry,
   writeServeConfigFile,
 } from "./serve_config.ts";
+import { SERVE_ENV_MAP } from "./serve_env_map.ts";
 
 await initializeLogging({});
 
@@ -1246,7 +1248,7 @@ Deno.test("mergeServeOptions: min-workers from flag, env var and config file, un
       { "min-workers": 3 },
       { minWorkers: 2 },
       new Set(["min-workers"]),
-      () => "4",
+      (name) => name === "SWAMP_MIN_WORKERS" ? "4" : undefined,
     ).minWorkers,
     2,
   );
@@ -1431,14 +1433,150 @@ Deno.test("mergeServeOptions: max-run-duration from config file", () => {
   assertEquals(merged.maxRunDuration, "30m");
 });
 
-Deno.test("mergeServeOptions: non-numeric env var for max-concurrent-runs is ignored", () => {
-  const merged = mergeServeOptions(
-    null,
+const BOOLEAN_ENV_KEYS = [
+  "verifyOnEnroll",
+  "enableInternalApi",
+  "mcp",
+  "remoteOnly",
+  "reusePort",
+  "dashboard",
+  "autoResume",
+  "restartOnHeapPressure",
+  "approveRequiresExplicitGrant",
+  "keepOauthClientInVault",
+  "signalRequiresExplicitGrant",
+  "tagRequiresExplicitGrant",
+  "stepsRequireExplicitGrant",
+] as const;
+
+const NUMERIC_ENV_KEYS = [
+  "maxConcurrentRuns",
+  "minWorkers",
+  "maxConcurrentScheduledRuns",
+  "maxConcurrentWebhookRuns",
+  "maxConcurrentSignalRuns",
+  "maxRunsPerPrincipal",
+] as const;
+
+const AUTH_KEYS: ReadonlySet<string> = new Set([
+  "approveRequiresExplicitGrant",
+  "keepOauthClientInVault",
+  "signalRequiresExplicitGrant",
+  "tagRequiresExplicitGrant",
+  "stepsRequireExplicitGrant",
+]);
+
+function kebab(key: string): string {
+  return key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+}
+
+function fileSetting(key: string, value: boolean | number): ServeConfigFile {
+  const setting = { [kebab(key)]: value };
+  return (AUTH_KEYS.has(key) ? { auth: setting } : setting) as ServeConfigFile;
+}
+
+function mergeWithEnv(
+  key: string,
+  envValue: string | undefined,
+  config: ServeConfigFile | null = null,
+) {
+  return mergeServeOptions(
+    config,
     {},
     new Set<string>(),
-    (name) => name === "SWAMP_MAX_CONCURRENT_RUNS" ? "abc" : undefined,
+    (name) => name === SERVE_ENV_MAP[key] ? envValue : undefined,
   );
-  assertEquals(merged.maxConcurrentRuns, undefined);
+}
+
+Deno.test("mergeServeOptions: the boolean env vars under test are all of them", () => {
+  const defaults = new Map<string, unknown>(
+    Object.entries(
+      mergeServeOptions(null, {}, new Set<string>(), () => undefined),
+    ),
+  );
+  assertEquals(
+    Object.keys(SERVE_ENV_MAP)
+      .filter((key) => typeof defaults.get(key) === "boolean").sort(),
+    [...BOOLEAN_ENV_KEYS].sort(),
+  );
+});
+
+Deno.test("mergeServeOptions: every boolean env var takes true, 1, false, 0, no and off in any case", () => {
+  for (const key of BOOLEAN_ENV_KEYS) {
+    for (const value of ["true", "TRUE", "True", " true ", "1"]) {
+      assertEquals(mergeWithEnv(key, value)[key], true, `${key}=${value}`);
+    }
+    for (const value of ["false", "FALSE", "0", "no", "No", "off", " OFF"]) {
+      assertEquals(
+        mergeWithEnv(key, value, fileSetting(key, true))[key],
+        false,
+        `${key}=${value}`,
+      );
+    }
+  }
+});
+
+Deno.test("mergeServeOptions: a blank boolean env var leaves the setting to serve.yaml, then the default", () => {
+  for (const key of BOOLEAN_ENV_KEYS) {
+    for (const value of ["", "   "]) {
+      assertEquals(
+        mergeWithEnv(key, value, fileSetting(key, true))[key],
+        true,
+        key,
+      );
+      assertEquals(mergeWithEnv(key, value)[key], false, key);
+    }
+  }
+});
+
+Deno.test("mergeServeOptions: an unknown boolean env value is refused, naming the variable and not the value", () => {
+  for (const key of BOOLEAN_ENV_KEYS) {
+    for (const value of ["yes", "on", "2", "s3cret-t0ken"]) {
+      for (const config of [null, fileSetting(key, true)]) {
+        const error = assertThrows(
+          () => mergeWithEnv(key, value, config),
+          UserError,
+        );
+        assertEquals(
+          error.message,
+          `Invalid ${
+            SERVE_ENV_MAP[key]
+          } environment variable: expected true or false`,
+        );
+      }
+    }
+  }
+});
+
+Deno.test("mergeServeOptions: a numeric env var is read, left to serve.yaml when blank, and refused when not a number", () => {
+  for (const key of NUMERIC_ENV_KEYS) {
+    const config = fileSetting(key, 7);
+    assertEquals(mergeWithEnv(key, " 3 ", config)[key], 3, key);
+    assertEquals(mergeWithEnv(key, " ", config)[key], 7, key);
+    const error = assertThrows(
+      () => mergeWithEnv(key, "s3cret-t0ken", config),
+      UserError,
+    );
+    assertEquals(
+      error.message,
+      `Invalid ${SERVE_ENV_MAP[key]} environment variable: expected a number`,
+    );
+  }
+});
+
+Deno.test("mergeServeOptions: an explicit flag wins over an env value that would be refused", () => {
+  for (const key of [...BOOLEAN_ENV_KEYS, ...NUMERIC_ENV_KEYS]) {
+    const value = NUMERIC_ENV_KEYS.some((numeric) => numeric === key)
+      ? 4
+      : true;
+    const merged = mergeServeOptions(
+      null,
+      { [key]: value },
+      new Set([kebab(key)]),
+      (name) => name === SERVE_ENV_MAP[key] ? "nonsense" : undefined,
+    );
+    assertEquals(merged[key], value, key);
+  }
 });
 
 Deno.test("mergeServeOptions: CLI flag zero for max-concurrent-runs passes through", () => {
