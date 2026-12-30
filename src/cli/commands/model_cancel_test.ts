@@ -37,10 +37,14 @@ import {
   abandonedMethodRuns,
   cancelModelMethodRuns,
   findMethodRunsOfModel,
+  leftAlongside,
+  leftFields,
   METHOD_OWNER_STOP_GRACE_MS,
+  type MethodRunCancelOutcome,
   methodRunsOfModel,
   modelCancelCommand,
   type OwnerStop,
+  reportAlongside,
   sameProcessRuns,
   selectMethodRunToCancel,
   settledByCancel,
@@ -1445,4 +1449,83 @@ Deno.test("cancelModelMethodRuns: a run registered before this machine was renam
     assertEquals(outcomes.map((o) => o.run.id), [run.id]);
     assertEquals(output.status, "cancelled");
   });
+});
+
+function leftBehind(host: string) {
+  const row = (run: ActiveRun) => agedElsewhere(run, 91_000, host);
+  const held = row(methodRun(OWNER_PID));
+  const unsettled = row(methodRun(OWNER_PID));
+  const workflow = row(ActiveRun.createWorkflowRun({
+    id: crypto.randomUUID(),
+    workflowName: "wf1",
+    pid: OWNER_PID,
+    hostname: host,
+  }));
+  return {
+    held,
+    unsettled,
+    workflow,
+    outcomes: [
+      { run: held, status: "running", deferred: true, alongside: true },
+      { run: unsettled, status: "interrupted", alongside: true },
+    ] as MethodRunCancelOutcome[],
+  };
+}
+
+Deno.test("reportAlongside: runs of another host are listed apart, each with what settles it, and run doctor is suggested only for this host's", () => {
+  const here = leftBehind(LOCAL_HOST);
+  const far = leftBehind("far-host");
+  const report = (runs: ReturnType<typeof leftBehind>[]) => {
+    const lines: string[] = [];
+    const log = (
+      message: string | TemplateStringsArray,
+      ...values: unknown[]
+    ) => {
+      lines.push(
+        typeof message === "string"
+          ? message
+          : String.raw({ raw: message }, ...values),
+      );
+    };
+    reportAlongside(
+      { info: log, warn: log } as unknown as Parameters<
+        typeof reportAlongside
+      >[0],
+      runs.flatMap((r) => r.outcomes),
+      runs.map((r) => r.workflow),
+    );
+    return lines;
+  };
+
+  assertEquals(report([far]), [
+    "Left 3 run(s) its dead process was running on another host, which 'swamp run doctor --fix' here leaves alone:",
+    `  command/shell/execute (${far.held.id})`,
+    "    Another process holds its behavior's lock: cancel it again once that process finishes",
+    `  command/shell/execute (${far.unsettled.id})`,
+    "    Its record could not be settled: run 'swamp run doctor --fix' on far-host",
+    `  workflow wf1 (${far.workflow.id})`,
+    `    To settle it: swamp workflow cancel --run ${far.workflow.id}`,
+  ]);
+  const both = report([here, far]);
+  assertEquals(both.length, 4 + 7);
+  assertStringIncludes(both[0], "Left 3 run(s) its dead process was running;");
+  assertStringIncludes(both[0], "run 'swamp run doctor --fix' to settle them");
+  assertEquals(both.slice(4), report([far]));
+  assertEquals(report([]), []);
+});
+
+Deno.test("leftFields: only a run of another host names its host, and leftBecause keeps its values", () => {
+  const reasons = ["lock_held", "not_settled", "workflow_run"];
+  for (const host of [LOCAL_HOST, "far-host"]) {
+    const { outcomes, workflow } = leftBehind(host);
+    const fields = leftAlongside(outcomes, [workflow]).map((left) =>
+      leftFields(left)
+    );
+    assertEquals(fields.map((f) => f.leftBecause), reasons);
+    assertEquals(
+      fields.map((f) => f.hostname),
+      Array(3).fill(host === LOCAL_HOST ? undefined : "far-host"),
+    );
+    assertEquals(fields.every((f) => "hostname" in f), host !== LOCAL_HOST);
+  }
 });
