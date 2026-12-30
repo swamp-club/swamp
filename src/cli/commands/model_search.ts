@@ -224,9 +224,9 @@ function autoLeftOutNote(
 ): { leftOutNote?: string } {
   if (options.auto === true || options.state !== undefined) return {};
   return {
-    leftOutNote: `${
-      surfaceNounCapitalized(surface)
-    }s created by running a type were not searched; --auto includes them`,
+    leftOutNote: `Not searched: ${
+      surfaceNounPlural(surface)
+    } created by running a type; --auto includes them`,
   };
 }
 
@@ -315,10 +315,14 @@ export async function modelSearchAction(
       repoContext.definitionRepo.findAutoDefinitions(
         scope === "all" ? undefined : lifecycleTypes(),
       ),
-    autoTypesNotInstalled: async () =>
-      (await repoContext.definitionRepo.findAutoDefinitionTypes())
-        .filter((type) => !modelRegistry.has(type))
-        .map((type) => type.normalized),
+    // read from definitions: a folder may hold only a file no listing accepts
+    autoTypesNotInstalled: async () => {
+      const missing = (await repoContext.definitionRepo
+        .findAutoDefinitionTypes()).filter((type) => !modelRegistry.has(type));
+      const found = await repoContext.definitionRepo
+        .findAutoDefinitions(missing);
+      return [...new Set(found.map(({ type }) => type.normalized))];
+    },
     isInternalType: (type: string) => modelRegistry.isInternal(type),
     currentWorkspace: createCurrentWorkspaceLookup(repoDir),
     registeredWorkspaceNames: createRegisteredWorkspaceNamesLookup(),

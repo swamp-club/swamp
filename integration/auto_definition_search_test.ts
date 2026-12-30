@@ -142,7 +142,7 @@ Deno.test("behavior search: plain search in log mode says auto-definitions were 
     await Deno.makeTempDir({ prefix: "swamp_auto_search_note_" }),
   );
   const note =
-    "Behaviors created by running a type were not searched; --auto includes them";
+    "Not searched: behaviors created by running a type; --auto includes them";
   try {
     await initializeTestRepo(repoDir);
     const { repoContext } = await requireInitializedRepoUnlocked({
@@ -190,6 +190,45 @@ Deno.test("behavior search: plain search in log mode says auto-definitions were 
       "behaviors: 1",
     ]);
     assertEquals((await search({ state: "draft" })).includes(note), false);
+  } finally {
+    await Deno.remove(repoDir, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+});
+
+Deno.test("behavior search: a folder of a type not installed whose files no listing accepts raises no types_not_installed warning", async () => {
+  const repoDir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp_auto_search_folder_" }),
+  );
+  try {
+    await initializeTestRepo(repoDir);
+    const typeDir = join(repoDir, ".swamp", "auto-definitions", "@test/gone");
+    await ensureDir(typeDir);
+    const file = join(typeDir, "item.yaml");
+    const typesNamed = async () => {
+      const lines = await withMockedEnv(
+        {
+          SWAMP_CONFIG_DIR: join(repoDir, "config"),
+          SWAMP_SERVE_URL: undefined,
+          SWAMP_SERVER_URL: undefined,
+        },
+        () =>
+          captureLog(() =>
+            modelSearchAction({ repoDir, json: true, state: "draft" })
+          ),
+      );
+      const { warnings = [] }: Search = JSON.parse(lines.join("\n"));
+      return warnings.flatMap((w) => w.types ?? []);
+    };
+
+    await Deno.writeTextFile(file, "id: [");
+    assertEquals(await typesNamed(), []);
+    await Deno.writeTextFile(
+      file,
+      `id: ${crypto.randomUUID()}\nname: item\nversion: 1\n`,
+    );
+    assertEquals(await typesNamed(), ["@test/gone"]);
   } finally {
     await Deno.remove(repoDir, { recursive: true }).catch((error) => {
       if (Deno.build.os !== "windows") throw error;

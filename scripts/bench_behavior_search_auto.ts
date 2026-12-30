@@ -17,16 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * times whole `behavior search` commands over 5,000 auto-definitions, against a
- * swamp built before the change (swamp-club#6152):
- *
- *   deno run -A scripts/bench_behavior_search_auto.ts <base swamp> <new swamp> [runs] [auto-definitions]
- *
- * with SWAMP_BENCH_SERVE set to a serve's URL (and SWAMP_SERVER_TOKEN), it times
- * the new swamp through that serve instead, on whatever repo it serves. it exits
- * 1 when a limit is missed; the limits hold for 5,000
- */
+// times whole `behavior search` commands over many auto-definitions, two builds side by side
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";

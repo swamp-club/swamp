@@ -127,8 +127,9 @@ scan is left out without a warning.
   how many there are.
 - **Types not installed.** The state of an auto-definition whose type is not
   installed cannot be read, so the warning `types_not_installed` names those
-  types. The search never looks complete when it is not. Locally the names come
-  from the folders, without opening a file.
+  types. The search never looks complete when it is not. The names come
+  from definitions that were read, never from folder names: a folder may hold
+  only a file no listing accepts.
 - **Shared names.** A name is looked up under `models/` first, whatever the
   type. An auto-definition an older swamp left under the name of a behavior of
   another type is listed, but `behavior run <name>` reaches the one under
@@ -220,8 +221,8 @@ Serve runs a search and then keeps only the behaviors the principal can read
 filter runs inside that readable set. Counts and totals are computed after it.
 So neither a behavior's state nor its existence reaches a principal without
 `read` on it. Auto-definitions pass the same filter before the lookup, `adopt`
-and the warnings see them. `types_not_installed` is worked out from definitions
-the principal may read, never from folder names, so serve opens those files.
+and the warnings see them. `types_not_installed` names a type only when the principal
+may read one of its definitions.
 
 A reply that searched auto-definitions carries `includesAuto`. Without it the
 serve is an older one: the CLI refuses `--auto`, and shows a `--state` result
@@ -232,8 +233,8 @@ behavior. A CEL `data.lifecycleStates` called through serve uses the same
 readable set.
 
 MCP gets the filter as a `state` parameter on its `behavior_search` tool, and
-`includeAuto` for `--auto`. That tool dispatches `model.search`, so the same filtering applies
-(`src/serve/mcp/tools.ts`).
+`includeAuto` for `--auto`. That tool dispatches `model.search`, so the same
+filtering applies (`src/serve/mcp/tools.ts`).
 
 ## Delivery
 
