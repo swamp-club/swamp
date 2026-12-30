@@ -19,7 +19,53 @@
 
 import { assertEquals, assertExists } from "@std/assert";
 import { propagation, trace } from "@opentelemetry/api";
+import { withMockedFetch } from "@swamp-club/swamp-testing";
 import { initTracing, shutdownTracing } from "./otel_init.ts";
+
+const INBOUND_TRACE_ID = "0af7651916cd43dd8448eb211c80319c";
+
+async function traceExportUrls(exporter: string): Promise<string[]> {
+  const urls: string[] = [];
+  await withMockedFetch((request) => {
+    urls.push(request.url);
+    return Response.json({});
+  }, async () => {
+    try {
+      await initTracing({
+        endpoint: "http://collector.test",
+        envGet: (key) => key === "OTEL_TRACES_EXPORTER" ? exporter : undefined,
+      });
+      trace.getTracer("test").startSpan("exported-or-not").end();
+    } finally {
+      await shutdownTracing();
+    }
+  });
+  return urls;
+}
+
+Deno.test("initTracing: OTEL_TRACES_EXPORTER=none sends no spans to a configured endpoint", async () => {
+  assertEquals(await traceExportUrls("otlp"), [
+    "http://collector.test/v1/traces",
+  ]);
+  assertEquals(await traceExportUrls("none"), []);
+});
+
+Deno.test("initTracing: exporterKind none still extracts an inbound traceparent", async () => {
+  try {
+    const parentCtx = await initTracing({
+      endpoint: "http://collector.test",
+      exporterKind: "none",
+      traceparent: `00-${INBOUND_TRACE_ID}-b7ad6b7169203331-01`,
+    });
+    assertExists(parentCtx);
+    assertEquals(
+      trace.getSpanContext(parentCtx)?.traceId,
+      INBOUND_TRACE_ID,
+    );
+  } finally {
+    await shutdownTracing();
+  }
+});
 
 Deno.test("initTracing: no-op when no endpoint is set", async () => {
   const parentCtx = await initTracing({ exporterKind: "otlp" });
