@@ -23,6 +23,7 @@
 
 import type { MethodContext } from "./model.ts";
 import { resolveExtensionFile } from "../extensions/extension_file_resolver.ts";
+import { InitiatorCheck } from "./initiator_check.ts";
 import { isUuid } from "./model_lookup.ts";
 import type { UnifiedDataRepository } from "../data/repositories.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
@@ -80,6 +81,7 @@ export interface MethodInvocationContext {
   unresolvedMethodArgs?: MethodContext["unresolvedMethodArgs"];
   serve?: MethodContext["serve"];
   calledBy?: MethodContext["calledBy"];
+  initiatorChecked?: InitiatorCheck;
   /**
    * Extension-files root for `ctx.extensionFile()`. Read from
    * `ModelDefinition.extensionFilesRoot` at each call site. Undefined for
@@ -98,6 +100,9 @@ export function buildMethodContext(
   invocation: MethodInvocationContext,
 ): MethodContext {
   const root = invocation.extensionFilesRoot;
+  const initiatorChecked = InitiatorCheck.forMethod(
+    invocation.initiatorChecked,
+  );
   return {
     signal: invocation.signal,
     repoDir: invocation.repoDir,
@@ -146,6 +151,7 @@ export function buildMethodContext(
     ...(invocation.serve !== undefined && { serve: invocation.serve }),
     ...(invocation.calledBy !== undefined &&
       { calledBy: invocation.calledBy }),
+    ...(initiatorChecked !== undefined && { initiatorChecked }),
   };
 }
 

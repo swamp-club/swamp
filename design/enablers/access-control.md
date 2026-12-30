@@ -62,6 +62,41 @@ that WebSocket. In `none` auth mode there is no principal and no authorization.
 
 Implementation: `src/domain/access/principal.ts`.
 
+### A checked initiator
+
+A run's `initiatedBy` says who started it, and only for a run serve starts is it
+serve's own finding. A method learns the difference from
+`context.initiatorChecked`, which is present when a request with a user's own
+token, one that no app or agent acts through, started exactly this run. `checkedInitiator` in
+`src/serve/handlers/shared.ts` decides it, for the four calls that start a
+workflow or method run for a client. It is absent for:
+
+- a service or worker principal, and auth mode none;
+- a ceilinged caller: an integration, a delegation or an agent acts for the
+  person and is not the person;
+- a request serve sends for someone, which `dispatchServeRequest` marks. `/mcp`
+  takes a person's own token too, so the ceiling alone does not tell;
+- a run tagged `swamp.app`. An app uses its viewer's session, and the dashboard's
+  broker sets the tag over the app's own value;
+- a CLI that another run started, when it sends that run's `lockHolderTokens`. It
+  has none to send when the run holds no lock;
+- `lastEvaluated`, whose arguments another person may have evaluated.
+
+It does not travel. A nested workflow, a `runModel` or `asCaller` run, and a
+method on a worker go without it, and so does every resumed run: a resume runs
+the workflow as it is by then, so a step edited in between would run as checked.
+Nothing is stored on the run, so there is nothing to forge in a forwarded record.
+`InitiatorCheck` is a class, and `buildMethodContext` takes an instance only, so
+data shaped like one never counts.
+
+It proves the token, not the person. Whoever may mint tokens can mint one for any
+user, and an app that is handed one looks like that user, since its runs carry no
+`swamp.app`. Such a token reads `direct:token`, which a method may refuse. Serve
+does not refuse it: with auth mode token, everybody may have a minted one.
+
+It trusts installed extensions, which can build a context themselves, and it is
+checked once: revoking the token during the run does not take it away.
+
 ### Server-token authentication
 
 Server tokens use the `<name>.<secret>` format. To authenticate an HTTP or

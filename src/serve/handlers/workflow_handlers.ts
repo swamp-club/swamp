@@ -309,6 +309,7 @@ import {
   cancelActor,
   cancelReasonFor,
   captureDecisionSubject,
+  checkedInitiator,
   clientErrorDetails,
   confirmRunReplicated,
   connectionActorIdentity,
@@ -565,6 +566,7 @@ export async function handleWorkflowRun(
   const initiatedBy = principal ? principalToString(principal) : "ghost";
   const initiatedByUsername = connectionActorIdentity(socket, principal, ctx)
     ?.username;
+  const initiatorChecked = checkedInitiator(socket, principal, ctx, payload);
   // captured now, while the socket's memberships are at hand: the run's vault
   // operations are decided for this principal
   const vaultAccess = requestRunVaultScope(ctx, socket, principal);
@@ -635,6 +637,7 @@ export async function handleWorkflowRun(
           noSupersede: payload.noSupersede,
           initiatedBy,
           initiatedByUsername,
+          initiatorChecked,
           client: getConnectionClient(socket),
           instanceId: ctx.instanceId,
         },
@@ -794,6 +797,7 @@ export async function handleWorkflowRun(
           noSupersede: payload.noSupersede,
           initiatedBy,
           initiatedByUsername,
+          initiatorChecked,
           client: getConnectionClient(socket),
           instanceId: ctx.instanceId,
           handover: ctx.handover?.forRun(() => buffer.highSeq),

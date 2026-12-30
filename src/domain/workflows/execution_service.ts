@@ -231,6 +231,7 @@ import {
   type LentLocks,
   processLockHolderMarker,
 } from "../datastore/lock_holder_marker.ts";
+import type { InitiatorCheck } from "../models/initiator_check.ts";
 import type { WokenChain } from "../models/lifecycle.ts";
 import {
   trustedRunChain,
@@ -1158,6 +1159,7 @@ export interface StepExecutionContext {
   skipCheckLabels?: string[];
   skipAllChecks?: boolean;
   initiatedBy?: string;
+  initiatorChecked?: InitiatorCheck;
   dataBaseDir?: string;
   /** the run's definition repository, so name hints outlive a single step */
   definitionRepo?: YamlDefinitionRepository;
@@ -3342,6 +3344,7 @@ export class DefaultStepExecutor implements StepExecutor {
           logger: runLogger,
           outputId,
           initiatedBy: ctx.initiatedBy,
+          initiatorChecked: ctx.initiatorChecked,
           tagOverrides: workflowTagOverrides,
           runtimeTags: wokenChainTags(ctx.runtimeTags, ctx.wokenChain),
           ...(ctx.wokenChain !== undefined
@@ -3769,6 +3772,8 @@ interface StepOptions {
   initiatedBy?: string;
   client?: string;
   initiatedByUsername?: string;
+  /** a new run's own steps only: never a resume's or a nested run's */
+  initiatorChecked?: InitiatorCheck;
   /**
    * `root.key` binding paths (e.g. `inputs.token`, `self.item`) whose values
    * came from resume-time inputs. Those are audited by key only and must
@@ -4088,6 +4093,7 @@ export class WorkflowExecutionService {
       initiatedBy?: string;
       client?: string;
       initiatedByUsername?: string;
+      initiatorChecked?: InitiatorCheck;
       startKey?: RunStartKeyData;
       signalItem?: SignalItem;
       /** an id the caller handed out before the run existed */
@@ -4626,6 +4632,7 @@ export class WorkflowExecutionService {
         initiatedBy: options?.initiatedBy,
         client: options?.client,
         initiatedByUsername: options?.initiatedByUsername,
+        initiatorChecked: options?.initiatorChecked,
         secretRedactor,
         sensitiveValues,
         sanitizedTasks,
@@ -8133,6 +8140,7 @@ export class WorkflowExecutionService {
           skipCheckLabels: options.skipCheckLabels,
           skipAllChecks: options.skipAllChecks,
           initiatedBy: options.initiatedBy,
+          initiatorChecked: options.initiatorChecked,
           dataBaseDir: this.dataBaseDir,
           definitionRepo: this.definitionRepo,
           datastoreResolver: this.datastoreResolver,

@@ -288,6 +288,8 @@ Behaviors have the richest API surface. For behavior-specific guidance:
   [references/model/api.md](references/model/api.md#cross-behavior-access)
 - **Restricting a method to certain callers** (`calledBy`):
   [references/model/api.md](references/model/api.md#calledby--see-which-behavior-called-this-method)
+- **Recording a person's own decision** (`initiatorChecked`):
+  [references/model/api.md](references/model/api.md#initiatorchecked--know-that-serve-signed-in-who-started-this-run)
 - **Ownership and cross-instance lookups** (`findResource`): the record of one
   spec under one name, in whichever instances of a type hold it —
   [references/model/api.md](references/model/api.md#findresource--find-one-specs-record-across-instances-of-a-type)

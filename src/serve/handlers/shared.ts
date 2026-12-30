@@ -29,12 +29,17 @@ import {
   memberMembershipIndexFor,
   tokenMemberships,
 } from "../member_membership_index.ts";
-import { integrationClient } from "../../domain/access/client.ts";
-import { FAN_OUT_EVENT_KINDS } from "../../domain/workflows/execution_events.ts";
 import {
+  clientConditionValue,
+  integrationClient,
   integrationOfClient,
   isIntegrationClient,
 } from "../../domain/access/client.ts";
+import {
+  InitiatorCheck,
+  isAppStartedRun,
+} from "../../domain/models/initiator_check.ts";
+import { FAN_OUT_EVENT_KINDS } from "../../domain/workflows/execution_events.ts";
 import type { IntegrationDirectory } from "../../domain/access/integration_directory.ts";
 import type { DelegationDirectory } from "../../domain/access/delegation_directory.ts";
 import type { FollowerCatchUp } from "../follower_feed.ts";
@@ -590,6 +595,7 @@ const connectionLoginIdentity = new WeakMap<WebSocket, ActorIdentity>();
 const connectionClient = new WeakMap<WebSocket, string>();
 const connectionDelegation = new WeakMap<WebSocket, string>();
 const connectionAgent = new WeakMap<WebSocket, string>();
+const dispatchedSockets = new WeakSet<WebSocket>();
 const connectionTokenExpiresAt = new WeakMap<WebSocket, string>();
 const connectionCompression = new WeakMap<WebSocket, ConnectionCompression>();
 const principalSockets = new Map<string, Set<WebSocket>>();
@@ -1925,6 +1931,35 @@ export function isCeilinged(
 ): boolean {
   return isIntegrationClient(caller.client) ||
     caller.delegation !== undefined || caller.agent !== undefined;
+}
+
+/** a request serve sends for someone, over MCP or for an agent, on their token */
+export function markDispatched(socket: WebSocket): void {
+  dispatchedSockets.add(socket);
+}
+
+/** the one place that decides that a run's starter counts as checked */
+export function checkedInitiator(
+  socket: WebSocket,
+  principal: Principal | null,
+  ctx: Pick<ConnectionContext, "authConfig">,
+  request: {
+    readonly runtimeTags?: Readonly<Record<string, string>>;
+    readonly lastEvaluated?: boolean;
+    readonly lockHolderTokens?: string;
+  },
+): InitiatorCheck | undefined {
+  if (ctx.authConfig.mode === "none" || principal?.kind !== "user") {
+    return undefined;
+  }
+  const caller = accessCallerOf(socket, principal);
+  if (isCeilinged(caller) || dispatchedSockets.has(socket)) return undefined;
+  if (isAppStartedRun(request.runtimeTags)) return undefined;
+  // a CLI sends these only when another run started it
+  if (request.lockHolderTokens !== undefined) return undefined;
+  // cached arguments may be another person's
+  if (request.lastEvaluated === true) return undefined;
+  return new InitiatorCheck(clientConditionValue(caller.client));
 }
 
 /**

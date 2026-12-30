@@ -738,6 +738,55 @@ const note = {
 
 In a unit test, pass `calledBy` to `createModelTestContext`.
 
+### initiatorChecked — know that serve signed in who started this run
+
+`context.initiatedBy` names who started a run, but in a local run that is the
+CLI's own word. Swamp sets `context.initiatorChecked` only when `swamp serve`
+accepted a token of that user's own, one that no app or agent acts through, and
+the request with it started exactly this run. Use it for a method that records a
+person's own decision, such as an approval:
+
+```typescript
+execute: async (args, context) => {
+  if (!context.initiatorChecked || context.calledBy) {
+    throw new Error(
+      "answer must be started by the person who answers: run it with --server, as a run of its own",
+    );
+  }
+  const person = context.initiatedBy; // "user:ann"
+  // ...
+},
+```
+
+- Shape: `{ client: string }`, read-only. `client` says how the token was
+  issued: `direct:cli` and `direct:dashboard` when the person signed in,
+  `direct:token` when somebody minted it, and `direct:` for an old token that
+  does not say.
+- **It proves the token, not the person.** Whoever may mint tokens can mint one
+  for any user, and a script or an app that is given a person's token looks like
+  that person. Refuse `direct:token` and `direct:` when only a real sign-in may
+  count; on a serve where everybody uses minted tokens, that refuses everybody.
+- Present in a method the user runs with `--server`, and in the top-level steps
+  of a workflow they run with it.
+- `undefined` everywhere else: a local run, also when signed in; a serve without
+  authentication; a trigger or timer; what a method starts with `runModel` or
+  `asCaller`; a nested workflow; a method on a worker; `--last-evaluated`; and a
+  run started over MCP, by an agent, by an integration or by a swamp app, even
+  when a person clicked.
+- **A run that waited or was interrupted loses it for good**, because a resume
+  runs the workflow as it is by then. Make the step the first of its own
+  workflow, not one after a `manual_approval` gate or a signal wait.
+- It says who started the run, not who chose its arguments: a saved workflow can
+  fill them in. Take what is being approved from an input the person sends.
+- It is checked once, when the run starts. A `swamp` command that a running
+  method starts goes without it only while that run holds a lock.
+- It guards against how a run was started, not against installed extension code
+  or data somebody else wrote.
+- On swamp versions without it, it is `undefined`, so a check like the one above
+  refuses there.
+
+In a unit test, pass `initiatorChecked` to `createModelTestContext`.
+
 ### definitionRepository — check whether a behavior exists
 
 The data reads above see only what a behavior has written, so they cannot find
@@ -794,6 +843,7 @@ if (holder && holder.type.normalized !== "@myorg/helper") {
 | `runModel`             | Yes          | Yes — runs on serve; some targets refused (above)                | No           |
 | `asCaller`             | Yes          | No — always `undefined`                                          | No           |
 | `calledBy`             | Yes          | No — always `undefined`                                          | During a run |
+| `initiatorChecked`     | Under serve  | No — always `undefined`                                          | During a run |
 
 To run the target itself on a worker, make it a placed `model_method` step in a
 workflow instead of calling `runModel` (see
@@ -986,6 +1036,7 @@ A method with only side effects may return nothing; it succeeds with no data.
 | `context.queryData`            | `(predicate: string, select?: string) => Promise<DataRecord[] \| unknown[]>`                   | CEL query across all behaviors' data                                                      |
 | `context.findResource`         | `(query: FindResourceQuery) => Promise<FindResourceResult>`                                    | One spec's record across instances of a type                                              |
 | `context.runModel`             | `(options: RunModelOptions) => Promise<RunModelResult>`                                        | Call another behavior's method                                                            |
+| `context.initiatorChecked`     | `{ client: string } \| undefined`                                                              | Serve signed in the user who started exactly this run                                     |
 | `context.calledBy`             | `CalledBy \| undefined`                                                                        | The behavior whose `runModel` started this run                                            |
 | `context.dataRepository`       | Low-level data API                                                                             | For reading non-JSON content                                                              |
 | `context.definitionRepository` | Behavior definition lookups                                                                    | [Check whether a behavior exists](#definitionrepository--check-whether-a-behavior-exists) |

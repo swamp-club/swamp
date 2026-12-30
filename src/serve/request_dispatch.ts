@@ -19,7 +19,7 @@
 
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { handleMessage } from "./connection.ts";
-import type { ConnectionContext } from "./handlers/shared.ts";
+import { type ConnectionContext, markDispatched } from "./handlers/shared.ts";
 import {
   actionReplyForEnd,
   actionReplyForFrame,
@@ -189,6 +189,7 @@ export async function dispatchServeRequest(
     caller,
     call.sourceIp,
   );
+  markDispatched(socket);
   call.prepare?.(socket);
   let settle!: (answer: ServeReply) => void;
   const answer = new Promise<ServeReply>((resolve) => {

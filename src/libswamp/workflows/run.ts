@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { InitiatorCheck } from "../../domain/models/initiator_check.ts";
 import { RunWarnings } from "../models/run_warnings.ts";
 import { receiptForRunView } from "../../domain/workflows/signal_wait.ts";
 import type { RunHandover } from "../../domain/workflows/run_handover.ts";
@@ -464,6 +465,8 @@ export interface WorkflowRunInput {
   client?: string;
   /** serve-internal: the name serve knows for initiatedBy; never set from a client */
   initiatedByUsername?: string;
+  /** serve-internal: serve checked who started this run; never set from a client */
+  initiatorChecked?: InitiatorCheck;
   startKey?: RunStartKeyData;
   /** serve-internal: the item a signal started the run for; never set from a client */
   signalItem?: SignalItem;
@@ -1346,6 +1349,7 @@ export async function* workflowRun(
                   initiatedBy: resolvedInput.initiatedBy,
                   client: resolvedInput.client,
                   initiatedByUsername: resolvedInput.initiatedByUsername,
+                  initiatorChecked: resolvedInput.initiatorChecked,
                   startKey: resolvedInput.startKey,
                   signalItem: resolvedInput.signalItem,
                   runId: resolvedInput.runId,
