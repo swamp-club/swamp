@@ -100,6 +100,7 @@ function makeDeps(
     listConfigTierConflicts: () => Promise.resolve([]),
     inspectManagedConfigTier: () => Promise.resolve({ managed: false }),
     findLocalDefaultVault: () => Promise.resolve(undefined),
+    findOtherLocalVaults: () => Promise.resolve([]),
     collapseEnvVars: (path: string) => path,
     assertDatastoreFormat: () => Promise.resolve(),
     inspectV3Target: () => Promise.resolve({ kind: "absent" }),
@@ -3458,9 +3459,61 @@ Deno.test("datastoreSetupExtension: a failed default vault lookup is skipped, no
   assertEquals(events[events.length - 1].kind, "completed");
 });
 
-Deno.test("datastoreSetupFilesystem: does not warn about a local default vault", async () => {
+Deno.test("datastoreSetupExtension: both formats warn about local vaults, each lookup failing on its own", async () => {
+  ensureTestExtensionType("test-ext-setup");
+  const fails = () => Promise.reject(new Error("unreadable"));
+  const cases = [
+    {
+      deps: {
+        findLocalDefaultVault: () => Promise.resolve("default"),
+        findOtherLocalVaults: () => Promise.resolve(["a", "b"]),
+      },
+      codes: ["local_default_vault", "other_local_vaults"],
+    },
+    {
+      deps: {
+        findLocalDefaultVault: fails,
+        findOtherLocalVaults: () => Promise.resolve(["a", "b"]),
+      },
+      codes: ["other_local_vaults"],
+    },
+    {
+      deps: {
+        findLocalDefaultVault: () => Promise.resolve("default"),
+        findOtherLocalVaults: fails,
+      },
+      codes: ["local_default_vault"],
+    },
+  ];
+  for (const format of [2, 3] as const) {
+    for (const { deps, codes } of cases) {
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupExtension(
+          createLibSwampContext(),
+          makeDeps(deps),
+          makeExtensionInput({ format }),
+        ),
+      );
+
+      const last = events[events.length - 1];
+      assertEquals(last.kind, "completed");
+      if (last.kind !== "completed") return;
+      assertEquals(last.data.format, format === 3 ? 3 : undefined);
+      const warnings = warningsOf(events).map((w) => w.data);
+      assertEquals(warnings.map((w) => w.code), codes);
+      for (const warning of warnings) {
+        if (warning.code !== "other_local_vaults") continue;
+        assertEquals(warning.vaultNames, ["a", "b"]);
+        assertStringIncludes(warning.message, "a, b");
+      }
+    }
+  }
+});
+
+Deno.test("datastoreSetupFilesystem: does not warn about a local vault", async () => {
   const deps = makeDeps({
     findLocalDefaultVault: () => Promise.resolve("default"),
+    findOtherLocalVaults: () => Promise.resolve(["other"]),
   });
 
   const events = await collect<DatastoreSetupEvent>(
@@ -3502,6 +3555,51 @@ Deno.test("createDatastoreSetupDeps.findLocalDefaultVault: names a local_encrypt
 
     await markerRepo.write(repoPath, { ...marker!, defaultVault: "missing" });
     assertEquals(await deps.findLocalDefaultVault(repoDir), undefined);
+  });
+});
+
+Deno.test("createDatastoreSetupDeps.findOtherLocalVaults: names every readable local vault but the default, from the managed tier when there is one", async () => {
+  await withSetupTempDir(async (repoDir) => {
+    const tier = join(repoDir, "tier");
+    const deps = createDatastoreSetupDeps(
+      repoDir,
+      () => Promise.resolve(tier),
+      unresolvedConfig,
+    );
+    assertEquals(await deps.findOtherLocalVaults(repoDir), []);
+
+    const save = async (dir: string, name: string, type: string) =>
+      await new YamlVaultConfigRepository(
+        repoDir,
+        undefined,
+        join(dir, "vaults"),
+      ).save(VaultConfig.create(crypto.randomUUID(), name, type, {}));
+    await save(repoDir, "default", "local_encryption");
+    await save(repoDir, "second", "local_encryption");
+    await save(repoDir, "first", "local_encryption");
+    await save(repoDir, "shared", "mock");
+    await Deno.writeTextFile(
+      join(repoDir, "vaults", "local_encryption", "broken.yaml"),
+      "id: [\n",
+    );
+    await save(tier, "in-tier", "local_encryption");
+
+    const markerRepo = new RepoMarkerRepository();
+    const repoPath = RepoPath.create(repoDir);
+    const marker = {
+      swampVersion: "0.0.0",
+      initializedAt: new Date().toISOString(),
+      repoId: "repo-6636",
+      defaultVault: "default",
+    };
+    await markerRepo.write(repoPath, marker);
+    assertEquals(await deps.findOtherLocalVaults(repoDir), ["first", "second"]);
+
+    await markerRepo.write(repoPath, {
+      ...marker,
+      datastore: { type: "test-ext-setup", managedConfig: true },
+    });
+    assertEquals(await deps.findOtherLocalVaults(repoDir), ["in-tier"]);
   });
 });
 

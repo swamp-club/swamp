@@ -403,7 +403,6 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
   "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture: FileSystemUnifiedDataRepository",
   "src/cli/commands/access_helpers.ts: buildModelMethodRunDeps: YamlDefinitionRepository",
   "src/cli/commands/audit.ts: recordHookEntry: JsonlAuditRepository",
-  "src/cli/commands/datastore_setup.ts: nudgeVaultMigration: YamlVaultConfigRepository",
   "src/cli/commands/doctor_datastores.ts: createDoctorDatastoresDeps: YamlVaultConfigRepository",
   "src/cli/commands/model_method_run.ts: createModelMethodRunCommand: YamlDefinitionRepository",
   "src/cli/commands/serve.ts: serveCommand: YamlDefinitionRepository",
@@ -643,7 +642,6 @@ const PINNED_UNHOOKED_WRITERS: readonly string[] = [
   "src/libswamp/models/evaluate.ts: createModelEvaluateDeps: YamlEvaluatedDefinitionRepository",
   "src/libswamp/workflows/evaluate.ts: createWorkflowEvaluateDeps: YamlEvaluatedWorkflowRepository",
   // vault configs: read only, these never save or delete a vault config
-  "src/cli/commands/datastore_setup.ts: nudgeVaultMigration: YamlVaultConfigRepository",
   "src/cli/commands/doctor_datastores.ts: createDoctorDatastoresDeps: YamlVaultConfigRepository",
   "src/cli/commands/serve.ts: serveCommand: YamlVaultConfigRepository",
   "src/cli/commands/serve_federation_fingerprint.ts: collectServeFingerprint: YamlVaultConfigRepository",

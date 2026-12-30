@@ -927,7 +927,8 @@ The config is committed, but the key and secrets live under
 empty `default` vault and its own key. `swamp datastore setup extension`
 therefore warns (`local_default_vault`) when `defaultVault` names a
 `local_encryption` vault, since other machines sharing the datastore cannot
-read what it holds.
+read what it holds. It names every other `local_encryption` vault in a second
+warning (`other_local_vaults`). Both formats give both.
 
 ### Processing
 

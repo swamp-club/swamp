@@ -21,7 +21,10 @@ import type {
   DatastoreSetupEvent,
   DatastoreSetupWarningData,
 } from "../../libswamp/datastores/setup.ts";
-import type { SwampError } from "../../libswamp/errors.ts";
+import {
+  type SwampError,
+  userErrorFromSwampError,
+} from "../../libswamp/errors.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
@@ -140,15 +143,11 @@ class LogDatastoreSetupRenderer implements Renderer<DatastoreSetupEvent> {
   }
 }
 
-/**
- * a refusal carrying the datastore's own UserError is rethrown, keeping its code
- * for --json. Only formatRefusal in libswamp/datastores/setup.ts sets cause on a
- * setup error event; setting it elsewhere changes how that event renders.
- */
+/** a coded UserError cause is rethrown as it is, keeping its own class */
 function setupError(error: SwampError): UserError {
-  return error.cause instanceof UserError
+  return error.cause instanceof UserError && error.cause.code !== undefined
     ? error.cause
-    : new UserError(error.message);
+    : userErrorFromSwampError(error);
 }
 
 class JsonDatastoreSetupRenderer implements Renderer<DatastoreSetupEvent> {

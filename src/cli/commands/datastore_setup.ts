@@ -67,9 +67,6 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { DatastoreSetupExtensionResponse } from "../../serve/protocol.ts";
-import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
-import { dim, yellow } from "@std/fmt/colors";
-import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import {
   promptChoice,
   promptLine,
@@ -155,29 +152,6 @@ export function outgoingBucket(
       outgoingNamespace: current.namespace,
     }
     : {};
-}
-
-async function nudgeVaultMigration(repoDir: string): Promise<void> {
-  try {
-    const vaultRepo = new YamlVaultConfigRepository(repoDir);
-    const configs = await vaultRepo.findAll();
-    const localVaults = configs.filter((vc) => vc.type === "local_encryption");
-    if (localVaults.length > 0) {
-      const names = localVaults.map((v) => v.name).join(", ");
-      writeOutput(
-        `\n${
-          yellow("⚠")
-        } ${localVaults.length} vault(s) still use local encryption: ${names}` +
-          `\n${
-            dim(
-              "  Local encryption keys won't work on other machines. Migrate with: swamp vault migrate <vault>",
-            )
-          }`,
-      );
-    }
-  } catch {
-    // Best-effort — vault discovery failure should never block datastore setup
-  }
 }
 
 /**
@@ -496,8 +470,6 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
     }),
     renderer.handlers(),
   );
-
-  await nudgeVaultMigration(repoDir);
 });
 
 const datastoreSetupS3DeprecatedCommand = new Command()
@@ -808,8 +780,6 @@ export const datastoreSetupCommand = new Command()
         }),
         renderer.handlers(),
       );
-
-      await nudgeVaultMigration(resolvedRepoDir);
     }
   })
   .command("filesystem", datastoreSetupFilesystemCommand)
