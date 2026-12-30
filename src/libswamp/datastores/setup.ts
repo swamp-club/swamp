@@ -98,10 +98,7 @@ import {
   initializeV3BucketDatastore,
   inspectV3BucketTarget,
 } from "../../infrastructure/datastore_v3/v3_bucket_setup.ts";
-import {
-  getSwampDataDir,
-  swampPath,
-} from "../../infrastructure/persistence/paths.ts";
+import { swampPath } from "../../infrastructure/persistence/paths.ts";
 import {
   type RepoMarkerData,
   RepoMarkerRepository,
@@ -141,6 +138,15 @@ import {
   isSameDatastoreTarget,
 } from "../../domain/datastore/datastore_target.ts";
 import {
+  type CacheDirectory,
+  type CacheHandOver,
+  cacheLocationOf,
+  claimCacheDirectory,
+  defaultCacheDirectory,
+  handOverCacheDirectory,
+  pickCacheDirectory,
+} from "../../infrastructure/persistence/cache_directory.ts";
+import {
   type CacheSwap,
   stageCache,
   type StagedCache,
@@ -151,6 +157,7 @@ import {
   mayAdoptRootTokens,
   readBucketRootPlane,
 } from "../../infrastructure/persistence/root_token_secrets_adoption.ts";
+import { dirHasFiles } from "../../infrastructure/persistence/directory_merge.ts";
 import { pullWholeDatastore } from "../../infrastructure/persistence/whole_pull.ts";
 import {
   readNamespaceManifest,
@@ -454,6 +461,19 @@ export interface DatastoreSetupDeps {
     signal: AbortSignal,
   ) => Promise<boolean>;
   stageCache: (cachePath: string) => Promise<StagedCache>;
+  pickCacheDirectory: (
+    repoId: string | undefined,
+    location: string,
+  ) => Promise<CacheDirectory>;
+  claimCacheDirectory: (
+    repoId: string | undefined,
+    location: string,
+  ) => Promise<CacheDirectory>;
+  handOverCacheDirectory: (
+    repoId: string | undefined,
+    directory: string,
+    location: string,
+  ) => Promise<CacheHandOver>;
 }
 
 const MOVE_OFF_V3_REFUSAL: DatastoreSetupEvent = {
@@ -1551,8 +1571,10 @@ export async function* datastoreSetupExtension(
             : config,
         );
         const provider = typeInfo.createProvider(config);
-        const cachePath = provider.resolveCachePath?.(input.repoDir) ??
-          join(getSwampDataDir(), "repos", input.repoId ?? "unknown");
+        const providerCachePath = provider.resolveCachePath?.(input.repoDir);
+        const location = cacheLocationOf(input.type, config, typeInfo);
+        let cachePath = providerCachePath ??
+          (await deps.pickCacheDirectory(input.repoId, location)).path;
 
         let targetEngine: DatastoreEngine | void;
         try {
@@ -1681,6 +1703,19 @@ export async function* datastoreSetupExtension(
           yield unresolved;
           return;
         }
+        if (providerCachePath === undefined && input.format !== 3) {
+          const carried = input.outgoingCachePath !== undefined &&
+            !input.skipMigration;
+          // records leaving the default directory make way for the new cache
+          // there, so a cache kept on another disk stays on it
+          cachePath = carried &&
+              await isSamePath(
+                input.outgoingCachePath!,
+                defaultCacheDirectory(input.repoId),
+              )
+            ? defaultCacheDirectory(input.repoId)
+            : (await deps.claimCacheDirectory(input.repoId, location)).path;
+        }
         // set only when the records move off a bucket to another datastore
         let outgoingRoot: string | undefined;
         if (input.outgoingCachePath !== undefined && !input.skipMigration) {
@@ -1707,7 +1742,10 @@ export async function* datastoreSetupExtension(
           });
           if (!sameTarget) {
             // before the pull, which would refill a cache this restores
-            if (await isSamePath(input.outgoingCachePath, cachePath)) {
+            if (
+              providerCachePath === undefined ||
+              await isSamePath(input.outgoingCachePath, cachePath)
+            ) {
               staging.cache = await deps.stageCache(cachePath);
               if (staging.cache.strandedPath) {
                 yield previousCacheKept(staging.cache.strandedPath);
@@ -1836,15 +1874,13 @@ export async function* datastoreSetupExtension(
               input.outgoingCachePath,
               input.outgoingNamespace,
               input.ownHeartbeatId,
+              outgoingRoot !== undefined,
             );
             if ("refusal" in outgoing) {
               yield outgoing.refusal;
               return;
             }
-            // a re-run on the same bucket leaves nothing behind
-            if (outgoing.warning && outgoingRoot !== undefined) {
-              yield outgoing.warning;
-            }
+            if (outgoing.warning) yield outgoing.warning;
             control = { ...outgoing, conflicts: [] };
           } else {
             yield await planeLeftOnBucket(deps, input.repoDir);
@@ -2193,11 +2229,31 @@ export async function* datastoreSetupExtension(
             };
           }
         }
+        const inPlace = input.outgoingCachePath !== undefined &&
+          await isSamePath(input.outgoingCachePath, cachePath);
+        // a cache made here when only the new config had arrived goes unused once
+        // the default directory is this datastore's
+        const earlierOwn = inPlace && staging.cache !== undefined &&
+            providerCachePath === undefined
+          ? await deps.pickCacheDirectory(input.repoId, location)
+          : undefined;
         let swap: CacheSwap | undefined;
+        let handOver: CacheHandOver | undefined;
         if (staging.cache && (errors.length === 0 || onlyTimeouts)) {
           try {
+            handOver = providerCachePath === undefined
+              ? await deps.handOverCacheDirectory(
+                input.repoId,
+                cachePath,
+                location,
+              )
+              : undefined;
             swap = await staging.cache.swapIn();
+            await handOver?.settle();
           } catch (error) {
+            await swap?.rollback();
+            swap = undefined;
+            await handOver?.restore();
             onlyTimeouts = false;
             errors.push(
               `The new cache could not replace ${cachePath} (${
@@ -2228,6 +2284,7 @@ export async function* datastoreSetupExtension(
           } catch (error) {
             try {
               await swap?.rollback();
+              if (swap) await handOver?.restore();
             } catch (rollbackError) {
               const msg = rollbackError instanceof Error
                 ? rollbackError.message
@@ -2237,11 +2294,32 @@ export async function* datastoreSetupExtension(
             }
             throw error;
           }
-          // the replaced cache holds the only local copy of kept config files
-          const undeleted = keptConfigPaths.length > 0
-            ? undefined
-            : await swap?.commit();
-          if (undeleted) yield previousCacheKept(undeleted);
+          if (inPlace) {
+            // the replaced cache holds the only local copy of kept config files
+            const undeleted = keptConfigPaths.length > 0
+              ? undefined
+              : await swap?.commit();
+            if (undeleted) yield previousCacheKept(undeleted);
+            if (
+              earlierOwn && earlierOwn.path !== cachePath &&
+              earlierOwn.heldByAnother === undefined
+            ) yield previousCacheKept(earlierOwn.path);
+          } else if (input.outgoingCachePath !== undefined) {
+            yield previousCacheKept(input.outgoingCachePath);
+            // an earlier cache of this bucket may hold changes never pushed
+            const earlier = staging.cache?.outgoingPath;
+            if (swap && earlier !== undefined) {
+              // one that cannot be read is kept, never taken for empty
+              const kept = await dirHasFiles(earlier).catch((error) =>
+                  !(error instanceof Deno.errors.NotFound)
+                )
+                ? earlier
+                : await swap.commit();
+              if (kept) {
+                yield previousCacheKept(kept);
+              }
+            }
+          }
           await deps.invalidateCatalog(input.repoDir);
           if (controlCarried) {
             // the local plane is frozen from here: a later setup must not bring
@@ -2256,7 +2334,8 @@ export async function* datastoreSetupExtension(
         // after .swamp.yaml is written: a consumer that stops at this event must
         // not leave the swapped cache on the old datastore
         if ((errors.length === 0 || swap) && keptConfigPaths.length > 0) {
-          const localConfigPath = staging.cache && outgoingRoot !== undefined
+          const localConfigPath = staging.cache && inPlace &&
+              outgoingRoot !== undefined
             ? join(
               staging.cache.outgoingPath,
               relative(input.outgoingCachePath!, outgoingRoot),
@@ -2355,7 +2434,7 @@ export async function* datastoreSetupExtension(
               }
               : {}),
             // a swapped cache has the path it had, so nothing was relocated
-            ...(migratedDirs.length > 0 && !staging.cache
+            ...(migratedDirs.length > 0 && !(staging.cache && inPlace)
               ? {
                 sourcePath: sourceDir,
                 destinationPath: cachePath,
@@ -2380,7 +2459,7 @@ function previousCacheKept(path: string): DatastoreSetupEvent {
     kind: "warning",
     data: {
       code: "previous_cache_kept",
-      message: `The previous datastore's local cache is still at ${path}. ` +
+      message: `An earlier local cache is still at ${path}. ` +
         `Setup does not use it; delete it once nothing in it is needed.`,
       path,
     },
@@ -2562,7 +2641,7 @@ async function outgoingRecordRoot(
 const LEAVE_RECORDS_HINT =
   "To leave them there, run setup with --skip-migration";
 
-/** a root that cannot be read in time costs a warning, never the move */
+/** bounds reading a bucket's root: slow or unreadable, it never stops the move */
 const ROOT_CHECK_TIMEOUT_MS = 30_000;
 
 function recordsLeftBehind(reason: string): DatastoreSetupEvent {
@@ -3309,6 +3388,9 @@ export function createDatastoreSetupDeps(
       return false;
     },
     stageCache,
+    pickCacheDirectory,
+    claimCacheDirectory,
+    handOverCacheDirectory,
     createV3Datastore: (path) =>
       initializeV3Datastore(path, options.swampVersion ?? "unknown"),
     assertV3BucketHost: (provider, type) => {
@@ -3559,6 +3641,8 @@ async function outgoingControlPlane(
   namespace: string | undefined,
   /** the serve asking, whose own heartbeat is no other serve's */
   ownHeartbeatId?: string,
+  /** false for a re-run on the same bucket, which leaves nothing at its root */
+  moving = true,
 ): Promise<
   | {
     readonly source: Map<string, Uint8Array>;
@@ -3604,13 +3688,15 @@ async function outgoingControlPlane(
       }); stop it and wait for its heartbeat to age out, so nothing it writes after the copy is lost. Nothing was changed. ${LEAVE_PLANE_HINT}.`,
     );
   }
-  const { entries, warning } = await withOwnRootTokens(
-    deps,
-    repoDir,
-    cachePath,
-    namespace,
-    plane.entries,
-  );
+  const { entries, warning } = moving
+    ? await withOwnRootTokens(
+      deps,
+      repoDir,
+      cachePath,
+      namespace,
+      plane.entries,
+    )
+    : { entries: plane.entries, warning: undefined };
   const source = new Map<string, Uint8Array>();
   for (const [key, bytes] of entries) {
     if (isCarriedControlKey(key)) source.set(key, bytes);
@@ -3677,7 +3763,9 @@ async function withOwnRootTokens(
       warning: left(
         `${leftAtRoot.length} control-plane keys outside namespace ` +
           `${namespace} stay on the current datastore (${groups}). They may ` +
-          `belong to another project, so setup does not move them.`,
+          `belong to another project, so setup does not move them. If they are ` +
+          `this repository's, they are still there: rotate any token that ` +
+          `'swamp access token reveal' cannot read, and create the others again.`,
         leftAtRoot,
       ),
     };

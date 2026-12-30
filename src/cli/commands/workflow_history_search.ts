@@ -208,7 +208,10 @@ export async function workflowHistorySearchAction(
 
   if (resultCount === 0) {
     const dsConfig = datastoreResolver.config();
-    const unmigrated = await checkUnmigratedNamespaceData(dsConfig);
+    const unmigrated = await checkUnmigratedNamespaceData(
+      dsConfig,
+      resolveRepoDir(options.repoDir),
+    );
     if (unmigrated.length > 0) {
       ctx.logger.warn(
         "Un-migrated data found at root level ({dirs}). " +

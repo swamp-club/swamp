@@ -390,7 +390,7 @@ async function createDoctorDatastoresDeps(
         return [];
       }
     },
-    checkUnmigratedData: findUnmigratedData,
+    checkUnmigratedData: (config) => findUnmigratedData(config, repoDir),
     checkNamespaceContamination: async (config) => {
       // a v3 datastore has no v2 namespace prefixes to contaminate.
       if (

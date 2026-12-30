@@ -17,9 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isCheckoutLocalDatastore } from "../../infrastructure/persistence/checkout_run_logs.ts";
 import { Command } from "@cliffy/command";
 import { ensureDir, walk } from "@std/fs";
-import { dirname, join, resolve } from "@std/path";
+import { dirname, join } from "@std/path";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -48,7 +49,6 @@ import {
   RepoMarkerRepository,
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
-import { swampPath } from "../../infrastructure/persistence/paths.ts";
 import {
   catalogDbPath,
   createCatalogStore,
@@ -370,14 +370,6 @@ async function dirSize(
   return { fileCount, totalBytes };
 }
 
-function realPathOf(path: string): string {
-  try {
-    return Deno.realPathSync(path);
-  } catch {
-    return resolve(path);
-  }
-}
-
 function buildMigrateDeps(
   repoDir: string,
   dsBasePath: string,
@@ -413,8 +405,7 @@ function buildMigrateDeps(
       return false;
     },
     dirContents: (path: string) => dirContents(path),
-    isCheckoutLocal: !isExtension &&
-      realPathOf(dsBasePath) === realPathOf(swampPath(repoDir)),
+    isCheckoutLocal: isCheckoutLocalDatastore(datastoreConfig, repoDir),
     dirHasFiles: async (path, ignore) => {
       try {
         return await dirHasFiles(path, ignore);

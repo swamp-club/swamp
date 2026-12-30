@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { staysInCheckout } from "../../infrastructure/persistence/checkout_run_logs.ts";
 import { join } from "@std/path";
 import type { Namespace } from "../../domain/data/namespace.ts";
 import {
@@ -27,7 +28,6 @@ import {
   type DatastoreConfig,
   DEFAULT_DATASTORE_SUBDIRS,
   isCustomDatastoreConfig,
-  isRunLogFile,
 } from "../../domain/datastore/datastore_config.ts";
 import { v3RenameTraces } from "../../infrastructure/datastore_v3/stray_rename_markers.ts";
 import { dirHasFiles } from "../../infrastructure/persistence/directory_merge.ts";
@@ -163,18 +163,19 @@ export async function scanV2RenameDamage(
 
 export async function findUnmigratedData(
   config: DatastoreConfig,
+  repoDir: string,
 ): Promise<{ unmigrated: boolean; directories: string[] }> {
   if (!config.namespace) return { unmigrated: false, directories: [] };
   const basePath = isCustomDatastoreConfig(config)
     ? config.cachePath || config.datastorePath
     : config.path;
+  const stays = staysInCheckout(config, repoDir);
   const directories: string[] = [];
   for (const subdir of DEFAULT_DATASTORE_SUBDIRS) {
     try {
-      // run logs stay in the checkout whatever the namespace
       const held = await dirHasFiles(
         join(basePath, subdir),
-        (name) => isRunLogFile(subdir, name),
+        (name) => stays(subdir, name),
       );
       if (held) directories.push(subdir);
     } catch {

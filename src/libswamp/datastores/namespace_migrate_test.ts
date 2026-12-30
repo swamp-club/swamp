@@ -924,6 +924,11 @@ Deno.test("datastoreNamespaceMigrate: a failure putting run logs back never hide
     last?.kind === "completed" && last.data.runLogsReturned,
     undefined,
   );
+  assertEquals(last?.kind === "completed" && last.data.runLogsNotReturned, [{
+    source: stranded,
+    destination: join(DS_PATH, "outputs"),
+    error: "read-only",
+  }]);
   assertEquals(invalidated, true);
 });
 
@@ -949,4 +954,38 @@ Deno.test("datastoreNamespaceMigrate: a source holding only run logs is not migr
       isCheckoutLocal ? [] : ["outputs"],
     );
   }
+});
+
+Deno.test("datastoreNamespaceMigrate: counts the run logs that left the namespace directory, not the ones expected to", async () => {
+  const stranded = join(DS_PATH, NAMESPACE, "outputs");
+  let held = 3;
+  const deps = makeDeps({
+    isCheckoutLocal: true,
+    dirExists: () => Promise.resolve(false),
+    dirSize: (path) =>
+      Promise.resolve({
+        fileCount: path === stranded ? held : 0,
+        totalBytes: 0,
+      }),
+    // the checkout gained one of the three since they were counted
+    mergeDirInto: () => {
+      held = 1;
+      return Promise.resolve({
+        moved: 2,
+        skipped: 1,
+        skippedPaths: ["run.log"],
+      });
+    },
+  });
+  const events = await collect<NamespaceMigrateEvent>(
+    datastoreNamespaceMigrate(createLibSwampContext({}), deps, {
+      confirm: true,
+      reverse: false,
+    }),
+  );
+  for (const event of events) {
+    if (event.kind !== "preview" && event.kind !== "completed") continue;
+    assertEquals(event.data.runLogsReturned, 2, event.kind);
+  }
+  assertEquals(events.at(-1)?.kind, "completed");
 });

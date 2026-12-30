@@ -17,8 +17,19 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
-import { outgoingBucket, parseSetupFormat } from "./datastore_setup.ts";
+import {
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import {
+  cacheOfUnresolvedDatastore,
+  outgoingBucket,
+  parseSetupFormat,
+} from "./datastore_setup.ts";
+import { claimCacheDirectory } from "../../infrastructure/persistence/cache_directory.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 
@@ -128,4 +139,24 @@ Deno.test("datastore setup extension: --format 3 through --server refuses before
   );
   assertEquals(error.code, SERVED_DATASTORE_MOVE_CODE);
   assertStringIncludes(error.message, "swamp datastore migrate-v3");
+});
+
+Deno.test("cacheOfUnresolvedDatastore: with two caches it refuses to guess, unless nothing is migrated", async () => {
+  const home = await Deno.makeTempDir({ prefix: "swamp-unresolved-cache-" });
+  try {
+    await withMockedEnv({ SWAMP_HOME: home }, async () => {
+      const one = (await claimCacheDirectory("repo", "1".repeat(16))).path;
+      assertEquals(await cacheOfUnresolvedDatastore("repo", false), one);
+      const two = (await claimCacheDirectory("repo", "2".repeat(16))).path;
+      const error = await assertRejects(
+        () => cacheOfUnresolvedDatastore("repo", false),
+        UserError,
+        "Nothing was changed",
+      );
+      assertStringIncludes(error.message, `${one}, ${two}`);
+      assertEquals(await cacheOfUnresolvedDatastore("repo", true), one);
+    });
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
 });

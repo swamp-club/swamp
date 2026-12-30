@@ -1231,12 +1231,19 @@ Deno.test("datastoreSetupExtension: a .swamp.yaml that cannot be written puts th
 
 Deno.test("datastoreSetupExtension: setup again onto the current bucket moves nothing", async () => {
   await withRepoOnBucket(async (m) => {
+    let rootReads = 0;
     const completed = await runSetup(m.repoDir, m.firstType, {
       outgoingCachePath: m.cache,
+      outgoingNamespace: NS,
       deps: {
         hydrateOutgoingCache: () => Promise.reject(new Error("not a move")),
+        readOutgoingRootPlane: () => {
+          rootReads++;
+          return Promise.resolve(undefined);
+        },
       },
     });
+    assertEquals(rootReads, 0);
     assertEquals(completed.data.errors, []);
     assertEquals(completed.data.filesCopied, 0);
     await assertNothingSwitched(m);
@@ -1606,12 +1613,16 @@ Deno.test("datastoreSetupExtension: bucket to bucket carries the secret of a tok
           await vault.initialize();
           assertEquals(await vault.get("server-token-t1"), "ours");
         }
-        assertEquals(
-          events.some((e) =>
-            e.kind === "warning" && e.data.code === "control_plane_left_behind"
-          ),
-          minted === "theirs",
+        const left = events.find((e) =>
+          e.kind === "warning" && e.data.code === "control_plane_left_behind"
         );
+        assertEquals(left !== undefined, minted === "theirs");
+        if (left?.kind === "warning") {
+          assertStringIncludes(
+            left.data.message,
+            "If they are this repository's, they are still there",
+          );
+        }
         assertEquals([...first.controlPlaneRecords().keys()].sort(), before);
       } finally {
         one.dispose();

@@ -42,7 +42,10 @@ import { YamlOutputRepository } from "./yaml_output_repository.ts";
 import { YamlDefinitionRepository } from "./yaml_definition_repository.ts";
 import { YamlEvaluatedDefinitionRepository } from "./yaml_evaluated_definition_repository.ts";
 import { FileSystemUnifiedDataRepository } from "./unified_data_repository.ts";
-import { resolveDurableWrites } from "../../domain/datastore/datastore_config.ts";
+import {
+  isCustomDatastoreConfig,
+  resolveDurableWrites,
+} from "../../domain/datastore/datastore_config.ts";
 import { selectDurableWriteSync } from "./ordered_sync.ts";
 import {
   type Namespace,
@@ -69,6 +72,7 @@ import type {
 } from "../../domain/datastore/datastore_sync_service.ts";
 import { getLogger } from "@logtape/logtape";
 import { SWAMP_SUBDIRS, swampPath } from "./paths.ts";
+import { isNamedForDatastore } from "./cache_directory.ts";
 import { CatalogStore, ITERATE_PAGE_SIZE } from "./catalog_store.ts";
 import {
   bindCommitLogEngine,
@@ -129,6 +133,11 @@ export function namespaceFromResolver(
   return slug.length > 0 ? restoreNamespace(slug) : SOLO_NAMESPACE;
 }
 
+function isUnwritableCatalog(error: unknown): boolean {
+  return error instanceof Error &&
+    /readonly|database is locked/i.test(error.message);
+}
+
 export function createCatalogStore(
   repoDir: string,
   datastoreResolver?: DatastorePathResolver,
@@ -143,13 +152,26 @@ export function createCatalogStore(
   ) {
     return store;
   }
+  const config = datastoreResolver.config();
+  if (isCustomDatastoreConfig(config) && config.cachePath !== undefined) {
+    try {
+      store.useCacheDirectory(
+        config.cachePath,
+        isNamedForDatastore(config.cachePath),
+      );
+    } catch (error) {
+      if (!isUnwritableCatalog(error)) {
+        store.close();
+        throw error;
+      }
+      logger
+        .warn`Could not reset the data catalog for this repository's current datastore, so queries may still return items of the previous one: ${error}`;
+    }
+  }
   try {
     store.dropFormerNamespaces(namespaceFromResolver(datastoreResolver));
   } catch (error) {
-    if (
-      !(error instanceof Error &&
-        /readonly|database is locked/i.test(error.message))
-    ) {
+    if (!isUnwritableCatalog(error)) {
       store.close();
       throw error;
     }

@@ -32,6 +32,7 @@ const logger = getLogger(["swamp", "persistence", "catalog"]);
 
 // a populated catalog lacking this key gains it at its next population
 const POPULATED_ONCE_KEY = "populated_once";
+const CACHE_DIRECTORY_KEY = "cache_directory";
 
 /**
  * is_latest marks the highest promoted version per group; is_step_latest marks
@@ -2552,6 +2553,21 @@ export class CatalogStore {
     this.db.prepare(
       "DELETE FROM catalog_meta WHERE key IN ('populated', ?)",
     ).run(options?.rowsMoved === true ? POPULATED_ONCE_KEY : "populated");
+  }
+
+  /**
+   * the catalog is the checkout's while its rows describe one cache, so another
+   * directory than the one recorded empties its claim to be complete.
+   * `unrecordedMoved` says what a catalog with no record is taken for
+   */
+  useCacheDirectory(directory: string, unrecordedMoved: boolean): void {
+    const recorded = this.readMeta(CACHE_DIRECTORY_KEY);
+    if (recorded === directory) return;
+    // recorded last, so an interruption repeats the invalidation
+    if (recorded !== undefined || unrecordedMoved) {
+      this.invalidate({ rowsMoved: true });
+    }
+    this.writeMeta(CACHE_DIRECTORY_KEY, directory);
   }
 
   /**

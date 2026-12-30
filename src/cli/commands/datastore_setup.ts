@@ -19,7 +19,7 @@
 
 import { DatastoreSetupReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
-import { isAbsolute, join, resolve } from "@std/path";
+import { isAbsolute, resolve } from "@std/path";
 import {
   createContext,
   type GlobalOptions,
@@ -43,10 +43,11 @@ import {
   readDatastoreFormatKey,
 } from "../../domain/datastore/datastore_config.ts";
 import { expandEnvVars } from "../../infrastructure/persistence/env_path.ts";
+import { swampPath } from "../../infrastructure/persistence/paths.ts";
 import {
-  getSwampDataDir,
-  swampPath,
-} from "../../infrastructure/persistence/paths.ts";
+  cacheDirectoriesOf,
+  defaultCacheDirectory,
+} from "../../infrastructure/persistence/cache_directory.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
 import { resolveDatastoreType } from "../../domain/extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../../domain/extensions/auto_resolver_context.ts";
@@ -84,8 +85,27 @@ type AnyOptions = any;
 
 const encoder = new TextEncoder();
 
+/** an unresolvable datastore does not say which of two caches is its own */
+export async function cacheOfUnresolvedDatastore(
+  repoId: string,
+  skipMigration: boolean,
+): Promise<string> {
+  const caches = await cacheDirectoriesOf(repoId);
+  if (caches.length > 1 && !skipMigration) {
+    throw new UserError(
+      `The current datastore could not be opened, and this repository has ` +
+        `more than one local cache (${caches.join(", ")}), so setup cannot ` +
+        `tell which one holds its records. Nothing was changed. Install the ` +
+        `current datastore's extension and run setup again, or leave the ` +
+        `records there with --skip-migration.`,
+    );
+  }
+  return caches.length === 1 ? caches[0] : defaultCacheDirectory(repoId);
+}
+
 async function resolveOutgoingCachePath(
   repoDir: string,
+  skipMigration: boolean,
 ): Promise<
   {
     resolvedRepoDir: string;
@@ -99,7 +119,7 @@ async function resolveOutgoingCachePath(
       await resolveDatastoreForRepo(repoDir);
     if (isCustomDatastoreConfig(datastoreConfig)) {
       const cachePath = datastoreConfig.cachePath ??
-        join(getSwampDataDir(), "repos", marker?.repoId ?? "unknown");
+        defaultCacheDirectory(marker?.repoId);
       return {
         resolvedRepoDir,
         outgoingCachePath: cachePath,
@@ -129,10 +149,9 @@ async function resolveOutgoingCachePath(
       );
     }
     if (marker.repoId && marker.datastore?.type !== "filesystem") {
-      const cachePath = join(
-        getSwampDataDir(),
-        "repos",
+      const cachePath = await cacheOfUnresolvedDatastore(
         marker.repoId,
+        skipMigration,
       );
       return {
         resolvedRepoDir: repoPath.value,
@@ -215,7 +234,10 @@ const datastoreSetupFilesystemCommand = new Command()
       outgoingCachePath,
       outgoingNamespace,
       outgoingDatastorePath,
-    } = await resolveOutgoingCachePath(resolveRepoDir(options.repoDir));
+    } = await resolveOutgoingCachePath(
+      resolveRepoDir(options.repoDir),
+      !!options.skipMigration,
+    );
 
     const expandedPath = expandEnvVars(options.path);
     const datastorePath = isAbsolute(expandedPath)
@@ -683,11 +705,7 @@ export const datastoreSetupCommand = new Command()
         resolvedRepoDir = currentResolution.repoDir;
         if (isCustomDatastoreConfig(currentResolution.datastoreConfig)) {
           outgoingCachePath = currentResolution.datastoreConfig.cachePath ??
-            join(
-              getSwampDataDir(),
-              "repos",
-              currentResolution.marker?.repoId ?? "unknown",
-            );
+            defaultCacheDirectory(currentResolution.marker?.repoId);
           outgoingNamespace = currentResolution.datastoreConfig.namespace;
         } else {
           outgoingDatastorePath = externalFilesystemDatastoreRoot(
@@ -696,7 +714,7 @@ export const datastoreSetupCommand = new Command()
           );
         }
       } else {
-        const result = await resolveOutgoingCachePath(repoDir);
+        const result = await resolveOutgoingCachePath(repoDir, false);
         resolvedRepoDir = result.resolvedRepoDir;
         outgoingCachePath = result.outgoingCachePath;
         outgoingNamespace = result.outgoingNamespace;

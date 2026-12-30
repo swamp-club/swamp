@@ -69,7 +69,9 @@ async function configOf(repoDir: string): Promise<DatastoreConfig> {
   const marker = await new RepoMarkerRepository().read(
     RepoPath.create(repoDir),
   );
-  return await resolveDatastoreConfig(marker, undefined, repoDir);
+  return await resolveDatastoreConfig(marker, undefined, repoDir, {
+    claimCache: false,
+  });
 }
 
 async function keysOf(

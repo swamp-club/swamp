@@ -190,7 +190,8 @@ walk that deletes what the cache lacks; `clearDirty` cannot help there.
 
 Stores runtime data in an S3 bucket. All reads and writes use a local cache at
 `~/.swamp/repos/{repoId}/`, which syncs with S3 before and after each CLI
-command.
+command. See [One cache per datastore](#one-cache-per-datastore) for when the
+directory has another name.
 
 ```yaml
 # .swamp.yaml
@@ -677,7 +678,10 @@ datastore those are also the solo layout's directories, so migration leaves ever
 file `isRunLogFile` matches where it is, does not count it, and does not take it
 for data at the reverse check. Versions before this moved the logs along with the
 records, which made them unreadable. A forward run puts such logs back, also when
-nothing else is left to migrate, and reports how many as `runLogsReturned`.
+nothing else is left to migrate, and reports how many left the namespace directory
+as `runLogsReturned`. Any it could not move are in `runLogsNotReturned`, with the
+reason. The checks for un-migrated data skip run logs under the same rule: only
+where the datastore is the checkout's own `.swamp`.
 
 Three things are not namespaced:
 
@@ -6661,7 +6665,7 @@ commit log, and `audit-wal` is always-local.
 5. **Every backend.** The answer is the same on filesystem, S3 and GCS, so
    there is no storage format to carry into Phase 4. The S3 and GCS
    extensions' `resolveCachePath` returns `undefined`, so their sync cache is
-   core's `~/.swamp/repos/<repoId>` (`resolve_datastore.ts`), never a
+   core's, under `~/.swamp/repos/` (`cache_directory.ts`), never a
    checkout's `.swamp`. An extension that pointed its cache at the checkout's
    `.swamp` would be the one way v2 could sync these directories.
 
@@ -14128,7 +14132,7 @@ after a timeout-only failure, `swamp datastore sync --push`).
 Enabling a datastore on a repo with the default filesystem layout moves the
 runtime directories (`data`, `outputs`, `workflow-runs` and the rest of
 `DEFAULT_DATASTORE_SUBDIRS`) from `{repoDir}/.swamp/` to the datastore path. For
-extension datastores that is the local cache (`~/.swamp/repos/{repoId}/`), not
+extension datastores that is the local cache (under `~/.swamp/repos/`), not
 the remote. Setup prints what moved and where:
 
 ```
@@ -14161,7 +14165,7 @@ Run `swamp datastore setup` again with the new backend type. It migrates data
 from the current location to the new one.
 
 When switching **from a remote/sync-based datastore to filesystem**, the CLI
-resolves the old datastore's local cache path (`~/.swamp/repos/{repoId}/`) and
+resolves the old datastore's local cache path (under `~/.swamp/repos/`) and
 passes it to `datastoreSetupFilesystem` as `outgoingCachePath`. Content is
 copied from the cache, not from `{repoDir}/.swamp`, which is empty for remote
 datastores.
@@ -14216,8 +14220,8 @@ resolved path, resolved config and namespace. A re-run migrates nothing. Any
 config difference counts as a move, a tuning key included: that costs a redundant
 push, while the opposite mistake loses records.
 
-Both datastores normally resolve to one cache directory,
-`~/.swamp/repos/{repoId}/`, and its sync bookkeeping belongs to the old remote.
+The records normally move within the default cache directory,
+`~/.swamp/repos/{repoId}/`, whose sync bookkeeping belongs to the old remote.
 Read against a new remote that already holds data, the old last-synced index makes
 every local record look like a peer's deletion, and the extension removes it. So
 the move never pushes from that cache. `stageCache`
@@ -14226,22 +14230,57 @@ the move never pushes from that cache. `stageCache`
 push, control-plane carry and hydration run against it. The move needs disk space
 for a second copy of the cache. Then setup:
 
-1. renames the old cache to `{cache}.outgoing` and the staged one into its place;
+1. records the directory as belonging to no datastore, renames the old cache to
+   `{cache}.outgoing` and the staged one into its place, then records it as the
+   new datastore's;
 2. writes `.swamp.yaml`, and puts both caches back if that fails;
 3. deletes `{cache}.outgoing`, or keeps it when it holds config files that lost to
    the new datastore's (`remote_config_tier_kept` names the path).
 
 The caches swap first because a push that timed out leaves the new bucket
-incomplete. A crash between steps 1 and 2 leaves the repository on the old bucket
-with a cache that holds all its records. That cache's bookkeeping belongs to the
-new bucket, so a pull from the old one can remove only records that came from the
-new one, which still has them. The next setup drops a leftover
+incomplete. A crash between steps 1 and 2 leaves the repository on the old bucket,
+with a directory that is no longer its own, so the next command starts an empty
+cache and pulls the old bucket again. The next setup drops a leftover
 `.incoming`, restores an `.outgoing` with no cache beside it, and otherwise
 renames it and reports it in a `previous_cache_kept` warning.
 
 The old bucket keeps its contents. Stop other writers first: a command that writes
-during the move reaches only the old bucket. Checkouts that share a `repoId` share
-the cache, so move them together.
+during the move reaches only the old bucket.
+
+A repository whose cache is not the default directory moves into the directory of
+the new datastore, and its old cache is kept and named in `previous_cache_kept`.
+So is the old cache when `--skip-migration` moves between buckets. When the
+current datastore cannot be opened and the repository has more than one cache,
+setup refuses rather than guess which holds the records.
+
+### One cache per datastore
+
+A cache's sync bookkeeping (a commit counter and the last-synced index) describes
+one remote. Read against another, an equal counter makes a pull skip everything,
+and a different one makes local records look like a peer's deletions
+(swamp-club#6619). Setup is not the only way to change remotes: a teammate's
+`.swamp.yaml` arrives with a `git pull`, and `SWAMP_DATASTORE` overrides it. So
+`resolveDatastoreConfig` gives each datastore its own directory
+(`src/infrastructure/persistence/cache_directory.ts`):
+
+- `~/.swamp/repos/{repoId}/` belongs to the first datastore that uses it, recorded
+  beside it in `{repoId}.datastore.json`. A cache from before the record is taken
+  as the current datastore's, so an upgrade downloads nothing. If its bookkeeping
+  was already another bucket's, nothing can tell: delete the cache.
+- Any other datastore uses `~/.swamp/repos/{repoId}-{hash}/`. It starts empty, as
+  on a new machine, and a warning names the older cache, which is left alone: a
+  running serve may be using it, and it may hold changes never pushed.
+- The hash (`datastoreLocationKey`) covers type, bucket, prefix and endpoint for S3
+  and GCS. For any other type it covers the whole config but its sensitive fields,
+  so changing a tuning key there costs a download. The namespace is left out, since
+  one cache holds every namespace.
+- The unpublished-version and run-marker folders are named after the cache, so they
+  stay with the datastore they were written for.
+- `_catalog.db` is the checkout's, so it records which cache it was filled from and
+  is rebuilt when that changes.
+
+A provider that returns its own `resolveCachePath`, a format 3 datastore and a
+checkout working through serve are not covered.
 
 ### Setup under managedConfig
 
@@ -14373,6 +14412,7 @@ no answer is unreachable; no datastore extension is loaded (swamp-club#4281).
 | `src/domain/datastore_v3/commit_log_unit_of_work.ts` | v3 `CommitLogUnitOfWork`, `TypedChange` and `ContentSource` ports |
 | `src/domain/datastore/unit_of_work.ts` | `UnitOfWork`, `StagedChange` and the `UnitOfWorkBinding` port |
 | `src/domain/datastore/datastore_target.ts` | Whether two resolved datastore configs are the same datastore |
+| `src/infrastructure/persistence/cache_directory.ts` | Which directory caches a repository's datastore, and whose it is |
 | `src/infrastructure/persistence/staged_cache.ts` | The second cache a bucket-to-bucket move builds, and its swap |
 | `src/infrastructure/persistence/whole_pull.ts` | A full pull that also completes a lazy cache |
 | `src/infrastructure/persistence/namespace_manifest.ts` | `.namespace.json` read/write for filesystem datastores |
