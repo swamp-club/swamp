@@ -41,6 +41,12 @@ export interface SubdirPreview {
   totalBytes: number;
 }
 
+export interface RunLogsNotReturned {
+  source: string;
+  destination: string;
+  error: string;
+}
+
 export interface NamespaceMigratePreviewData {
   namespace: string;
   datastorePath: string;
@@ -52,6 +58,7 @@ export interface NamespaceMigratePreviewData {
   isExtensionDatastore: boolean;
   /** run logs found in the namespace directory and put back in the checkout */
   runLogsReturned?: number;
+  runLogsNotReturned?: RunLogsNotReturned[];
 }
 
 export interface NamespaceMigrateProgressData {
@@ -77,6 +84,7 @@ export interface NamespaceMigrateCompletedData {
   isExtensionDatastore: boolean;
   /** run logs found in the namespace directory and put back in the checkout */
   runLogsReturned?: number;
+  runLogsNotReturned?: RunLogsNotReturned[];
 }
 
 export type NamespaceMigrateEvent =
@@ -269,9 +277,9 @@ export async function* datastoreNamespaceMigrate(
         source: string;
         destination: string;
         notLog: (name: string) => boolean;
-        count: number;
       }[] = [];
       let runLogsReturned = 0;
+      const runLogsNotReturned: RunLogsNotReturned[] = [];
       if (!input.reverse) {
         for (const subdir of RUN_LOG_SUBDIRS) {
           const isLog = runLogOf(subdir);
@@ -288,24 +296,32 @@ export async function* datastoreNamespaceMigrate(
           const count = fileCount - kept.length;
           if (count === 0) continue;
           runLogsReturned += count;
-          strandedLogs.push({ source, destination, notLog, count });
+          strandedLogs.push({ source, destination, notLog });
         }
       }
-      const returned = () => runLogsReturned > 0 ? { runLogsReturned } : {};
+      const returned = () => ({
+        ...(runLogsReturned > 0 ? { runLogsReturned } : {}),
+        ...(runLogsNotReturned.length > 0 ? { runLogsNotReturned } : {}),
+      });
       // a repair, so its failure never hides a migration that succeeded
       const returnRunLogs = async (): Promise<void> => {
         runLogsReturned = 0;
-        for (const { source, destination, notLog, count } of strandedLogs) {
+        for (const { source, destination, notLog } of strandedLogs) {
+          const held = async () =>
+            (await deps.dirSize(source, notLog)).fileCount;
+          let before = 0;
           try {
+            before = await held();
             await deps.ensureDir(destination);
             await deps.mergeDirInto(source, destination, notLog);
-            runLogsReturned += count;
           } catch (err) {
+            const error = err instanceof Error ? err.message : String(err);
+            runLogsNotReturned.push({ source, destination, error });
             ctx.logger
-              .warn`Failed to put run logs in ${source} back in ${destination}: ${
-              err instanceof Error ? err.message : String(err)
-            }`;
+              .debug`Failed to put run logs in ${source} back in ${destination}: ${error}`;
           }
+          // what left the source, as a merge skips a log the checkout has gained
+          runLogsReturned += before - await held().catch(() => before);
         }
       };
       const allCollisions: Array<{ subdir: string; paths: string[] }> = [];

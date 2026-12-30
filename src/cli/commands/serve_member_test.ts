@@ -131,6 +131,7 @@ Deno.test("serve member: local mode refuses a v2 custom datastore, whose control
       createLock: () => ({}),
       createVerifier: () => ({}),
       resolveDatastorePath: (repoDir: string) => repoDir,
+      resolveCachePath: (repoDir: string) => join(repoDir, ".cache"),
     }),
   } as never);
   try {

@@ -2271,7 +2271,7 @@ export async function handleDoctorDatastores(
         ),
       // from serve's own checkout. What compares a cache with its bucket is
       // left to that checkout's CLI, and the reply names it as not run
-      checkUnmigratedData: findUnmigratedData,
+      checkUnmigratedData: (config) => findUnmigratedData(config, repoDir),
       checkMixedKindNames: () =>
         Promise.resolve().then(() =>
           scanMixedKindNames(catalogStore, namespace)

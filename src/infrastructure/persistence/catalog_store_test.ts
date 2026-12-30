@@ -4773,3 +4773,31 @@ Deno.test("CatalogStore: data of a refused create is left out in its own namespa
     await Deno.remove(repoDir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("useCacheDirectory: another cache empties the catalog's claim to be complete, the same one keeps it", () => {
+  using tmp = makeTempDb();
+  const store = new CatalogStore(tmp.path);
+  try {
+    store.markPopulated();
+    store.useCacheDirectory("/cache/one", false);
+    assertEquals(store.isPopulated(), true);
+    store.useCacheDirectory("/cache/one", false);
+    assertEquals(store.isPopulated(), true);
+    store.useCacheDirectory("/cache/two", false);
+    assertEquals([store.isPopulated(), store.wasPopulated()], [false, false]);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("useCacheDirectory: a catalog from before the record is emptied only when told its cache moved", () => {
+  using tmp = makeTempDb();
+  const store = new CatalogStore(tmp.path);
+  try {
+    store.markPopulated();
+    store.useCacheDirectory("/cache/two", true);
+    assertEquals(store.isPopulated(), false);
+  } finally {
+    store.close();
+  }
+});

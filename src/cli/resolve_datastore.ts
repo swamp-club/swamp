@@ -35,14 +35,22 @@ import {
   type DatastoreConfig,
   DEFAULT_DATASTORE_SUBDIRS,
   isCustomDatastoreConfig,
-  isRunLogFile,
   readDatastoreFormatKey,
   readSnapshotIntervalKey,
 } from "../domain/datastore/datastore_config.ts";
-import { getSwampDataDir } from "../infrastructure/persistence/paths.ts";
+import {
+  cacheLocationOf,
+  claimCacheDirectory,
+  defaultCacheDirectory,
+  pickCacheDirectory,
+} from "../infrastructure/persistence/cache_directory.ts";
+import { staysInCheckout } from "../infrastructure/persistence/checkout_run_logs.ts";
 import { DefaultDatastorePathResolver } from "../infrastructure/persistence/default_datastore_path_resolver.ts";
 import { expandEnvVars } from "../infrastructure/persistence/env_path.ts";
-import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
+import {
+  type DatastoreTypeInfo,
+  datastoreTypeRegistry,
+} from "../domain/datastore/datastore_type_registry.ts";
 import { UserError } from "../domain/errors.ts";
 import { resolveDatastoreType } from "../domain/extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../domain/extensions/auto_resolver_context.ts";
@@ -131,12 +139,36 @@ export function datastoreBasePath(config: DatastoreConfig): string {
 
 export { RENAMED_DATASTORE_TYPES };
 
+async function repoCachePath(
+  repoId: string | undefined,
+  type: string,
+  config: Record<string, unknown>,
+  typeInfo: DatastoreTypeInfo,
+  options: ResolveDatastoreOptions | undefined,
+): Promise<string> {
+  const location = cacheLocationOf(type, config, typeInfo);
+  if (options?.claimCache === false) {
+    return (await pickCacheDirectory(repoId, location)).path;
+  }
+  const { path, isNew, heldByAnother } = await claimCacheDirectory(
+    repoId,
+    location,
+  );
+  if (isNew && heldByAnother !== undefined) {
+    logger
+      .warn`This repository's datastore changed, so it now has a new, empty local cache. Run 'swamp datastore sync --pull' to fill it. The previous datastore's cache is kept at ${heldByAnother} and may hold changes that were never pushed.`;
+  }
+  return path;
+}
+
 export interface ResolveDatastoreOptions {
   /**
    * when false, never auto-resolve a missing datastore extension; only
    * installed ones are used. Defaults to true
    */
   autoResolve?: boolean;
+  /** false to only look, as at another repository: no cache directory is made */
+  claimCache?: boolean;
   /**
    * serve writes the datastore, so an extension datastore's type is never
    * resolved or installed and no provider is built; given the namespace this
@@ -214,7 +246,7 @@ export async function parseDatastoreEnvVar(
         const resolvedRepoDir = repoDir ?? ".";
         const datastorePath = provider.resolveDatastorePath(resolvedRepoDir);
         const cachePath = provider.resolveCachePath?.(resolvedRepoDir) ??
-          join(getSwampDataDir(), "repos", repoId ?? "unknown");
+          await repoCachePath(repoId, renamedTo, config, typeInfo, options);
         return {
           type: renamedTo,
           config,
@@ -290,7 +322,7 @@ export async function parseDatastoreEnvVar(
   const resolvedRepoDir = repoDir ?? ".";
   const datastorePath = provider.resolveDatastorePath(resolvedRepoDir);
   const cachePath = provider.resolveCachePath?.(resolvedRepoDir) ??
-    join(getSwampDataDir(), "repos", repoId ?? "unknown");
+    await repoCachePath(repoId, type, config, typeInfo, options);
 
   return {
     type,
@@ -364,7 +396,7 @@ export async function resolveDatastoreConfig(
         type,
         config: ds.config ?? {},
         datastorePath: options.serveUpstreamRoot(namespace),
-        cachePath: join(getSwampDataDir(), "repos", repoId ?? "unknown"),
+        cachePath: defaultCacheDirectory(repoId),
         directories: dsFields.directories ?? ds.directories,
         exclude: dsFields.exclude ?? ds.exclude,
         hydrationStrategy: dsFields.hydrationStrategy ?? ds.hydrationStrategy,
@@ -419,7 +451,13 @@ export async function resolveDatastoreConfig(
         const provider = typeInfo.createProvider(config);
         const datastorePath = provider.resolveDatastorePath(repoDir ?? ".");
         const cachePath = provider.resolveCachePath?.(repoDir ?? ".") ??
-          join(getSwampDataDir(), "repos", repoId ?? "unknown");
+          (format === 3 ? defaultCacheDirectory(repoId) : await repoCachePath(
+            repoId,
+            renamedTo,
+            config,
+            typeInfo,
+            options,
+          ));
 
         return {
           type: renamedTo,
@@ -519,7 +557,9 @@ export async function resolveDatastoreConfig(
     const provider = typeInfo.createProvider(customConfig);
     const datastorePath = provider.resolveDatastorePath(repoDir ?? ".");
     const cachePath = provider.resolveCachePath?.(repoDir ?? ".") ??
-      join(getSwampDataDir(), "repos", repoId ?? "unknown");
+      (format === 3
+        ? defaultCacheDirectory(repoId)
+        : await repoCachePath(repoId, dsType, customConfig, typeInfo, options));
 
     return {
       type: dsType,
@@ -586,6 +626,7 @@ export async function resolveSetupConfigExpressions(
 
 export async function checkUnmigratedNamespaceData(
   config: DatastoreConfig,
+  repoDir: string,
 ): Promise<string[]> {
   if (!config.namespace) return [];
   const basePath = isCustomDatastoreConfig(config) && config.cachePath
@@ -593,6 +634,7 @@ export async function checkUnmigratedNamespaceData(
     : isCustomDatastoreConfig(config)
     ? config.datastorePath
     : config.path;
+  const stays = staysInCheckout(config, repoDir);
   const found: string[] = [];
   for (const subdir of DEFAULT_DATASTORE_SUBDIRS) {
     try {
@@ -600,7 +642,7 @@ export async function checkUnmigratedNamespaceData(
       if (
         stat.isDirectory && await dirHasFiles(
           join(basePath, subdir),
-          (name) => isRunLogFile(subdir, name),
+          (name) => stays(subdir, name),
         )
       ) {
         found.push(subdir);

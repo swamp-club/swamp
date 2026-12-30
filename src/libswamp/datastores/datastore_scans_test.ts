@@ -45,16 +45,16 @@ Deno.test("findUnmigratedData: finds the root directories a namespaced datastore
     const found = { unmigrated: true, directories: ["data"] };
 
     const config: DatastoreConfig = { type: "filesystem", path: dir };
-    assertEquals(await findUnmigratedData(config), CLEAN);
+    assertEquals(await findUnmigratedData(config, dir), CLEAN);
     assertEquals(
-      await findUnmigratedData({ ...config, namespace: "team" }),
+      await findUnmigratedData({ ...config, namespace: "team" }, dir),
       found,
     );
 
     const elsewhere = join(dir, "elsewhere");
     const bucket = { type: "@test/bucket", config: {}, namespace: "team" };
     assertEquals(
-      await findUnmigratedData({ ...bucket, datastorePath: dir }),
+      await findUnmigratedData({ ...bucket, datastorePath: dir }, dir),
       found,
     );
     assertEquals(
@@ -62,7 +62,7 @@ Deno.test("findUnmigratedData: finds the root directories a namespaced datastore
         ...bucket,
         datastorePath: elsewhere,
         cachePath: dir,
-      }),
+      }, dir),
       found,
     );
     assertEquals(
@@ -70,8 +70,29 @@ Deno.test("findUnmigratedData: finds the root directories a namespaced datastore
         ...bucket,
         datastorePath: dir,
         cachePath: elsewhere,
-      }),
+      }, dir),
       CLEAN,
     );
+  });
+});
+
+Deno.test("findUnmigratedData: ignores run logs only in the checkout's own datastore", async () => {
+  await withTempDir(async (dir) => {
+    const own = join(dir, ".swamp");
+    const elsewhere = join(dir, "elsewhere");
+    for (const root of [own, elsewhere]) {
+      await Deno.mkdir(join(root, "outputs"), { recursive: true });
+      await Deno.writeTextFile(join(root, "outputs", "run.log"), "log");
+    }
+    const at = (path: string): DatastoreConfig => ({
+      type: "filesystem",
+      path,
+      namespace: "team",
+    });
+    assertEquals(await findUnmigratedData(at(own), dir), CLEAN);
+    const found = { unmigrated: true, directories: ["outputs"] };
+    assertEquals(await findUnmigratedData(at(elsewhere), dir), found);
+    await Deno.writeTextFile(join(own, "outputs", "run.yaml"), "id: 1");
+    assertEquals(await findUnmigratedData(at(own), dir), found);
   });
 });

@@ -127,6 +127,13 @@ function makeDeps(
     hydrateOutgoingCache: () => Promise.resolve(0),
     outgoingRootHoldsRecords: () => Promise.resolve(false),
     readOutgoingRootPlane: () => Promise.resolve(undefined),
+    pickCacheDirectory: () => Promise.resolve({ path: "/test/cache" }),
+    claimCacheDirectory: () => Promise.resolve({ path: "/test/cache" }),
+    handOverCacheDirectory: () =>
+      Promise.resolve({
+        settle: () => Promise.resolve(),
+        restore: () => Promise.resolve(),
+      }),
     stageCache: (cachePath: string) =>
       Promise.resolve({
         path: `${cachePath}.incoming`,

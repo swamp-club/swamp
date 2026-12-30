@@ -400,7 +400,10 @@ export const workflowApprovalsCommand = withRemoteOptions(
 
   if (pending.length === 0) {
     const datastoreConfig = datastoreResolver.config();
-    const unmigrated = await checkUnmigratedNamespaceData(datastoreConfig);
+    const unmigrated = await checkUnmigratedNamespaceData(
+      datastoreConfig,
+      repoDir,
+    );
     if (unmigrated.length > 0) {
       cliCtx.logger.warn(
         "Un-migrated data found at root level ({dirs}). " +

@@ -497,6 +497,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes an app's name, folder and loopback URL, never a value derived from an expression.",
     "src/infrastructure/persistence/pending_publish_store.ts: recordPendingPublish":
       "Writes behavior types and ids, data names, version numbers and data ids, never a data value or a value derived from an expression.",
+    "src/infrastructure/persistence/cache_directory.ts: recordOwner":
+      "Writes a truncated SHA-256 of which datastore a cache belongs to, never the config itself; fields the type's schema marks sensitive are masked before hashing.",
+    "src/infrastructure/persistence/cache_directory.ts: handOverCacheDirectory":
+      "Writes the same short hash as recordOwner, or a fixed word while a move is under way.",
     "src/infrastructure/persistence/run_marker_store.ts: writeRunMarker":
       "Writes a behavior's type and id, a pid, a host identity and the behavior lock's nonce, never a data value or a value derived from an expression.",
     "src/infrastructure/persistence/run_marker_store.ts: abandonRunMarker":

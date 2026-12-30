@@ -20,6 +20,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join, resolve } from "@std/path";
 import {
+  checkUnmigratedNamespaceData,
   parseDatastoreEnvVar,
   RENAMED_DATASTORE_TYPES,
   resolveConfigTierPath,
@@ -93,6 +94,20 @@ function ensureTestType(
       configSchema: opts?.configSchema,
       createProvider: () => createStubProvider(),
     });
+  }
+}
+
+async function withTempHome(
+  fn: (home: string) => Promise<void>,
+): Promise<void> {
+  const home = await Deno.makeTempDir({ prefix: "swamp-resolve-datastore-" });
+  try {
+    await withMockedEnv(
+      { SWAMP_HOME: home, SWAMP_DATASTORE: undefined },
+      () => fn(home),
+    );
+  } finally {
+    await Deno.remove(home, { recursive: true });
   }
 }
 
@@ -423,13 +438,60 @@ Deno.test("resolveCachePath: undefined return routes to repoId-keyed default", a
         }),
     });
   }
-  const config = await parseDatastoreEnvVar(
-    `${typeName}:{}`,
-    "repo-abc",
-    "/my/repo",
-  );
-  const custom = config as CustomDatastoreConfig;
-  assertEquals(custom.cachePath, join(getSwampDataDir(), "repos", "repo-abc"));
+  await withTempHome(async () => {
+    const config = await parseDatastoreEnvVar(
+      `${typeName}:{}`,
+      "repo-abc",
+      "/my/repo",
+    );
+    const custom = config as CustomDatastoreConfig;
+    assertEquals(
+      custom.cachePath,
+      join(getSwampDataDir(), "repos", "repo-abc"),
+    );
+  });
+});
+
+Deno.test("resolveDatastoreConfig: another bucket gets a cache of its own, and only looking makes none", async () => {
+  const type = `@test/ds-cache-${crypto.randomUUID()}`;
+  datastoreTypeRegistry.register({
+    type,
+    name: type,
+    description: type,
+    isBuiltIn: false,
+    createProvider: () =>
+      createStubProvider({ resolveCachePath: () => undefined }),
+  });
+  try {
+    await withTempHome(async (home) => {
+      const cacheOf = async (bucket: string, claimCache = true) => {
+        const config = await resolveDatastoreConfig(
+          {
+            swampVersion: "0.1.0",
+            initializedAt: "2024-01-01",
+            repoId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            datastore: { type, config: { bucket } },
+          },
+          undefined,
+          home,
+          { claimCache },
+        );
+        return (config as CustomDatastoreConfig).cachePath!;
+      };
+      await cacheOf("one", false);
+      assertEquals(
+        await Deno.stat(join(home, "repos")).catch(() => null),
+        null,
+      );
+      const one = await cacheOf("one");
+      const two = await cacheOf("two");
+      assertEquals(two.startsWith(`${one}-`), true);
+      assertEquals(await cacheOf("one"), one);
+      assertEquals(await cacheOf("two", false), two);
+    });
+  } finally {
+    datastoreTypeRegistry.invalidateType(type);
+  }
 });
 
 Deno.test("resolveCachePath: concrete return is used as-is", async () => {
@@ -820,26 +882,36 @@ Deno.test("resolveDatastoreConfig: resolves env expression in repoId", async () 
         }),
     });
   }
-  await withMockedEnv({
-    SWAMP_DATASTORE: undefined,
-    SWAMP_TEST_REPO_ID: "b24851d1-696e-4f07-8daf-1649cab9cd45",
-  }, async () => {
-    const marker: RepoMarkerData = {
-      swampVersion: "0.1.0",
-      initializedAt: "2024-01-01",
-      repoId: "${{ env.SWAMP_TEST_REPO_ID }}",
-      datastore: {
-        type: typeName,
-        config: {},
-      },
-    };
-    const config = await resolveDatastoreConfig(marker, undefined, "/tmp/test");
-    const custom = config as CustomDatastoreConfig;
-    assertEquals(
-      custom.cachePath,
-      join(getSwampDataDir(), "repos", "b24851d1-696e-4f07-8daf-1649cab9cd45"),
-    );
-  });
+  await withTempHome(() =>
+    withMockedEnv({
+      SWAMP_DATASTORE: undefined,
+      SWAMP_TEST_REPO_ID: "b24851d1-696e-4f07-8daf-1649cab9cd45",
+    }, async () => {
+      const marker: RepoMarkerData = {
+        swampVersion: "0.1.0",
+        initializedAt: "2024-01-01",
+        repoId: "${{ env.SWAMP_TEST_REPO_ID }}",
+        datastore: {
+          type: typeName,
+          config: {},
+        },
+      };
+      const config = await resolveDatastoreConfig(
+        marker,
+        undefined,
+        "/tmp/test",
+      );
+      const custom = config as CustomDatastoreConfig;
+      assertEquals(
+        custom.cachePath,
+        join(
+          getSwampDataDir(),
+          "repos",
+          "b24851d1-696e-4f07-8daf-1649cab9cd45",
+        ),
+      );
+    })
+  );
 });
 
 Deno.test("resolveRepoId: resolves an expression, keeps a literal as written and leaves none as none", async () => {
@@ -899,7 +971,7 @@ Deno.test("resolveDatastoreConfig: repoId UUID validation rejects non-UUID", asy
 });
 
 Deno.test("resolveDatastoreConfig: plain UUID repoId passes through unchanged", async () => {
-  await withMockedEnv({ SWAMP_DATASTORE: undefined }, async () => {
+  await withTempHome(async () => {
     const typeName = "@test/ds-repoid-plain";
     if (!datastoreTypeRegistry.has(typeName)) {
       datastoreTypeRegistry.register({
@@ -1390,5 +1462,23 @@ Deno.test("resolveSetupConfigExpressions: a config without expressions is return
   await withMarkerRepo(undefined, async (repoDir) => {
     const config = { bucket: "my-bucket", nested: { list: ["a", 1, true] } };
     assertEquals(await resolveSetupConfigExpressions(repoDir, config), config);
+  });
+});
+
+Deno.test("checkUnmigratedNamespaceData: ignores run logs only in the checkout's own datastore", async () => {
+  await withTempHome(async (dir) => {
+    const own = join(dir, ".swamp");
+    const elsewhere = join(dir, "elsewhere");
+    for (const root of [own, elsewhere]) {
+      await Deno.mkdir(join(root, "workflow-runs"), { recursive: true });
+      await Deno.writeTextFile(join(root, "workflow-runs", "run.log"), "log");
+    }
+    const check = (path: string) =>
+      checkUnmigratedNamespaceData(
+        { type: "filesystem", path, namespace: "team" },
+        dir,
+      );
+    assertEquals(await check(own), []);
+    assertEquals(await check(elsewhere), ["workflow-runs"]);
   });
 });

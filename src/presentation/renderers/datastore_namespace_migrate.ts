@@ -43,7 +43,7 @@ class LogNamespaceMigrateRenderer implements Renderer<NamespaceMigrateEvent> {
         if (e.data.directories.length === 0 && logs) {
           writeOutput(
             e.data.confirm
-              ? `Put ${logs} run log(s) back in the checkout.`
+              ? `Run logs put back in the checkout: ${logs}`
               : `${logs} run log(s) in the namespace directory belong in the ` +
                 `checkout. ${yellow("Add --confirm to put them back.")}`,
           );
@@ -105,7 +105,15 @@ class LogNamespaceMigrateRenderer implements Renderer<NamespaceMigrateEvent> {
         writeOutput(lines.join("\n"));
       },
       completed: (e) => {
-        if (e.data.migratedDirectories.length === 0) return;
+        const failed = (e.data.runLogsNotReturned ?? []).map((f) =>
+          yellow(
+            `  ⚠ Run logs still in ${f.source}, not put back in ${f.destination}: ${f.error}`,
+          )
+        );
+        if (e.data.migratedDirectories.length === 0) {
+          if (failed.length > 0) writeOutput(failed.join("\n"));
+          return;
+        }
 
         const direction = e.data.reverse ? "Reverse migration" : "Migration";
         const lines = [
@@ -123,6 +131,8 @@ class LogNamespaceMigrateRenderer implements Renderer<NamespaceMigrateEvent> {
             `  Run logs put back in the checkout: ${e.data.runLogsReturned}`,
           );
         }
+
+        for (const line of failed) lines.push(line);
 
         if (e.data.isExtensionDatastore) {
           lines.push(

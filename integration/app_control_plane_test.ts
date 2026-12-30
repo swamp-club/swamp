@@ -114,6 +114,7 @@ Deno.test("localAppDeps: a v2 custom datastore is sent to the server", async () 
       createLock: () => ({}),
       createVerifier: () => ({}),
       resolveDatastorePath: (repoDir: string) => repoDir,
+      resolveCachePath: (repoDir: string) => join(repoDir, ".cache"),
     }),
   } as never);
   try {
