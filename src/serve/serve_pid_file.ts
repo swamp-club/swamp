@@ -94,6 +94,28 @@ export async function probeServePid(
     : "reused";
 }
 
+/** a serve that follows another in one folder leaves the file to it, so a local reload still reaches the serve that leads */
+export async function pidFileNamesAnotherServe(
+  pidPath: string,
+  ownPid: number,
+  deps: ServePidProbeDeps,
+): Promise<boolean> {
+  let text: string;
+  try {
+    text = await Deno.readTextFile(pidPath);
+  } catch {
+    return false;
+  }
+  const pid = Number(text.trim());
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === ownPid) return false;
+  const verdict = await probeServePid(
+    pid,
+    await readServePidSidecar(pidPath),
+    deps,
+  );
+  return verdict === "match" || verdict === "unknown";
+}
+
 export function processExists(pid: number): boolean {
   try {
     Deno.kill(pid, 0);

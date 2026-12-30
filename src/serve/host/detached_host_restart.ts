@@ -90,7 +90,7 @@ export async function restartDetachedHost(
   const { pid } = record.record;
   if (await deps.insideUpdateUnit()) {
     throw new Error(
-      `The serve host (pid ${pid}) started in the background was left running, since this update runs in a systemd unit that stops every process it starts when it ends. The next swamp serve restarts it if it serves no other workspace; otherwise restart it with swamp serve host stop, then swamp serve.`,
+      `The serve host (pid ${pid}) started in the background was left running, since this update runs in a systemd unit that stops every process it starts when it ends. The next swamp serve --via-host restarts it if it serves no other workspace; otherwise restart it with swamp serve host stop, then swamp serve --via-host.`,
     );
   }
   const kept = await deps.readLaunchEnv();
@@ -99,14 +99,14 @@ export async function restartDetachedHost(
   if (kept.kind !== "found") {
     throw markErrorPaths(
       new Error(
-        `The serve host (pid ${pid}) started in the background was left running, since its launch environment ${kept.path} is refused: ${kept.reason}. Restart it with swamp serve host stop, then swamp serve.`,
+        `The serve host (pid ${pid}) started in the background was left running, since its launch environment ${kept.path} is refused: ${kept.reason}. Restart it with swamp serve host stop, then swamp serve --via-host.`,
       ),
       [kept.path],
     );
   }
   if (!await deps.execPathPresent()) {
     throw new Error(
-      `The serve host (pid ${pid}) started in the background was left running, since the updated swamp binary cannot be found. Restart it with swamp serve host stop, then swamp serve.`,
+      `The serve host (pid ${pid}) started in the background was left running, since the updated swamp binary cannot be found. Restart it with swamp serve host stop, then swamp serve --via-host.`,
     );
   }
   // the allowlist again, so a file changed since the host wrote it adds nothing to the new host
@@ -130,7 +130,7 @@ export async function restartDetachedHost(
       return "not_running";
     case "still-draining":
       throw new Error(
-        `The serve host (pid ${pid}) was asked to restart after the update and is still draining; it stops, and the next swamp serve starts a host with the new version.`,
+        `The serve host (pid ${pid}) was asked to restart after the update and is still draining; it stops, and the next swamp serve --via-host starts a host with the new version.`,
       );
     case "unreadable":
       throw new Error(
@@ -147,11 +147,11 @@ export async function restartDetachedHost(
       return "restarted";
     case "refuse":
       throw new Error(
-        `The serve host was stopped for the update, and a new one was refused (${started.why}); the next swamp serve starts one.`,
+        `The serve host was stopped for the update, and a new one was refused (${started.why}); the next swamp serve --via-host starts one.`,
       );
     case "unstarted":
       throw new Error(
-        `The serve host was stopped for the update, and a new one could not be started: ${started.reason}; the next swamp serve starts one.`,
+        `The serve host was stopped for the update, and a new one could not be started: ${started.reason}; the next swamp serve --via-host starts one.`,
       );
     case "fail":
       throw new Error(
@@ -159,7 +159,7 @@ export async function restartDetachedHost(
           started.why === "exited"
             ? "exited before it listened"
             : "did not listen in time"
-        }; the next swamp serve starts one.${
+        }; the next swamp serve --via-host starts one.${
           started.logTail.length === 0
             ? ""
             : ` The end of its log:\n${started.logTail.join("\n")}`

@@ -20,7 +20,7 @@ built. [One approval for OAuth](#one-approval-for-oauth) (steps 28 to 32) is
 built only for a workspace that waits on an approval (step 31). It describes how
 one address hosts several serves, which [promoting a local
 workspace](./workspace-promotion.md) to a server assumes. [Serve via a
-host](./serve-via-host.md) plans running a repo's `swamp serve` as a workspace
+host](./serve-via-host.md) covers `swamp serve --via-host`, which runs a repo as a workspace
 of one persistent host per user, whose root is always `host-root`.
 
 ## Outcome
@@ -168,8 +168,8 @@ exclusive kernel lock on `.host-lock` there while it runs
 releases when the process dies, and a second host exits naming it. The file
 has no `.lock` suffix, so no workspace's own lock can be it.
 
-Planned ([serve via a host](./serve-via-host.md)): the state folder gains what
-a gated `swamp serve` needs to attach to the host. `<name>.owner-lock` is a
+The state folder also holds what `swamp serve --via-host` needs to attach to the
+host ([serve via a host](./serve-via-host.md)). `<name>.owner-lock` is a
 kernel lock the terminal that started a workspace holds; the host stops an
 attached workspace once it can take that lock. `<name>.env.json` holds that
 terminal's environment for the workspace. `logs/host.log` holds the host's log.
@@ -352,7 +352,7 @@ is held back, and the OAuth client secret with it, except `SWAMP_CA_CERT`, the
 operator's outbound trust. The host warns at startup for each one it holds back.
 `SWAMP_SERVE_CERT_FILE` and `SWAMP_SERVE_KEY_FILE` are set empty, which outranks
 a `tls:` block in the repo's `serve.yaml`: the host terminates TLS and polls
-`/ready` over plain loopback HTTP. Planned: a workspace a gated `swamp serve`
+`/ready` over plain loopback HTTP. A workspace `swamp serve --via-host`
 attached gets its owner's environment from a file in the state folder in place
 of the host's, through the same rules and under its `.swamp/serve.env` ([serve
 via a host](./serve-via-host.md#environment)).
@@ -426,7 +426,7 @@ and `--json` adds a `root_workspace` event and a `rootWorkspace` field on
 
 `host.yaml` also takes `root:`, naming a repo to be the root in place of
 `host-root`, at `/` with its own dashboard. Such a host takes no attached repo:
-a gated `swamp serve` is refused with the `swamp workspace import` and resume
+`swamp serve --via-host` is refused with the `swamp workspace import` and resume
 commands and the repo's address at `/w/<name>`
 ([Serve via a host](./serve-via-host.md#the-root)).
 
@@ -915,7 +915,7 @@ root's on Unix, enabled with `sudo`, and the enabling administrator's on
 Windows, run as LocalSystem. Its warning names `--club-api-key-file` and a
 `swamp auth login` run as that account. A key in one workspace's
 `.swamp/serve.env` serves that workspace only, and never `host-root`, whose
-key is `--club-api-key-file`'s. A gated `swamp serve` runs its
+key is `--club-api-key-file`'s. `swamp serve --via-host` runs its
 own check before it attaches
 ([First-time OAuth approval](./serve-via-host.md#first-time-oauth-approval)),
 and with a stored login reaches its foreground grant only on the fallback.
@@ -1033,8 +1033,8 @@ per workspace in the state folder, under its name:
   and, for one a create wrote, the new repo's `repoId`. A workspace without
   one is listed and not started, and its status file says
   `wanted: suspended`. Only `wanted` is required, so an operator can suspend or
-  resume a workspace by editing that one line while the host runs. Planned:
-  an optional `start: attached`, written by a gated `swamp serve`, makes the
+  resume a workspace by editing that one line while the host runs. An
+  optional `start: attached`, written by `swamp serve --via-host`, makes the
   workspace run only while its owner lock is held
   ([serve via a host](./serve-via-host.md#which-workspaces-need-an-owner)).
 - **Status**, `<name>.status.yaml`, written by the host: `state`
@@ -1765,10 +1765,15 @@ Promoting a local workspace builds on issues 13 and 15. See
   [The host](#the-host)). A new or removed workspace is not seen until the
   registry can be read again.
 - **A registered repo that another serve already runs.** While a `swamp serve`
-  started outside the host holds the repo's datastore writer, the host's serve
-  for it exits 75 at startup. The host retries without end, since that exit
-  never leads to `failed`, and the status file shows `backoff` with the reason.
-  Stop the other serve, or suspend the workspace.
+  started outside the host holds the repo's datastore writer and publishes no
+  address, the host's serve for it exits 75 at startup
+  (`unreachableServeLeader` in `src/domain/datastore_v3/serve_leader.ts`). The host
+  retries without end, since that exit never leads to `failed`, and the status
+  file shows `backoff` with the reason. Stop the other serve, or suspend the
+  workspace. A serve that advertises an address is followed as the leader of a
+  team instead, and the host's serve exits 75 with the cause when it has no
+  connection to that address after 30 s (`hostedFollowerGivesUp` in
+  `src/serve/follower_ready.ts`).
 - **Behind a TLS listener, a workspace reaches the root at its public
   address.** Redeeming a sign-in code then needs the host to reach its own
   public name. Split DNS, hairpin NAT or a proxy that cannot reach that name

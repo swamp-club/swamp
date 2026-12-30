@@ -207,7 +207,7 @@ Table notes:
 
 ### Under a serve host
 
-With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve` runs no serve of its
+`swamp serve --via-host`, an opt-in preview, runs no serve of its
 own: it attaches its repo to a running `swamp serve host` as the workspace
 `/w/<name>`, refusing every serve flag, serve variable and `.swamp/serve.yaml`
 listener key, and owns it until Ctrl-C. See
@@ -2148,7 +2148,8 @@ failed-attempt or IP-burst limits (`refusedUnauthorizable`). The worker data
 plane, webhook deliveries to a configured endpoint and federation requests
 still pass on to the leader, which checks them. Clients retry `not_ready` for
 about 30 s; a first catch-up has no time bound, and `/ready` stays 503 until it
-ends.
+ends. A serve host's workspace is the exception: with no connection to its
+leader after 30 s it exits 75, and the host retries it.
 
 An admitted follower is held the same way while its read model settles: after a
 restore that moved it, a replay re-applies every commit in order, so until a
@@ -2805,7 +2806,9 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   `PIDFile=` keep working) and the PID with its start time and executable name
   to `.swamp/serve.pid.json`, installs
   the SIGHUP handler, and removes both at shutdown while they still name this
-  process (`src/serve/serve_pid_file.ts`). `swamp serve reload` sends the
+  process (`src/serve/serve_pid_file.ts`). A serve that starts by following
+  another serve of the same folder leaves the files to it while that serve runs,
+  and writes its own once it takes over. `swamp serve reload` sends the
   signal locally, or issues the admin-only `serve.reload` request with
   `--server`, which works on every serve whether or not it was started with
   `--hot-reload`. Before a local signal it checks the PID: no process refuses

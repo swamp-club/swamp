@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { FollowerCatchUpState } from "./follower_feed.ts";
+
 export const FOLLOWER_READY_WAIT_MS = 30_000;
 
 export const FOLLOWER_READY_RETRY_MS = 250;
@@ -63,4 +65,19 @@ export async function awaitFirstFollowerCatchUp(
     }
     await pause(retry);
   }
+}
+
+/**
+ * why a hosted workspace's serve stops waiting for its leader: a connection
+ * still down after the first wait has a cause that waiting does not fix, while
+ * a copy catching up over a live one keeps going
+ */
+export function hostedFollowerGivesUp(
+  feed: Pick<FollowerCatchUpState, "live" | "lastFailure">,
+  leaderAddress: string | undefined,
+): string | undefined {
+  if (feed.live) return undefined;
+  const at = leaderAddress === undefined ? "" : ` at ${leaderAddress}`;
+  const cause = feed.lastFailure ?? "no connection to it was made";
+  return `Another swamp serve${at} leads this workspace's datastore, and this workspace cannot follow it: ${cause}. Fix the connection or stop that serve: the serve host keeps trying.`;
 }

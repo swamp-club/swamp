@@ -225,10 +225,10 @@ Deno.test("WorkspacesView: the selected workspace's details end with its log", (
   assertStringIncludes(html, "Loading log");
 });
 
-Deno.test("WorkspacesView: no workspaces shows the empty state with swamp serve to copy", () => {
+Deno.test("WorkspacesView: no workspaces shows the empty state with swamp serve --via-host to copy", () => {
   const html = render({ list: [] });
   assertStringIncludes(html, "No workspaces yet");
-  assertStringIncludes(html, "swamp serve");
+  assertStringIncludes(html, "swamp serve --via-host");
   assert(!html.includes("<table"));
 });
 
@@ -262,8 +262,8 @@ Deno.test("WorkspacesView: a legend behind the Held by header explains every Hel
     }
     for (
       const expected of [
-        "Terminal: started by swamp serve ; it stops when that terminal exits.",
-        "Stopped by its terminal: its swamp serve was stopped with Ctrl-C.",
+        "Terminal: started by swamp serve --via-host ; it stops when that terminal exits.",
+        "Stopped by its terminal: its swamp serve --via-host was stopped with Ctrl-C.",
         "Terminal closed: its terminal exited, so the host stopped it.",
         "Background: runs until suspended.",
         "Not running: suspended, being removed, or not yet started by the host.",

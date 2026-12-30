@@ -20,6 +20,7 @@
 import { assert, assertStringIncludes } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { FollowerFeed } from "../src/serve/follower_feed.ts";
+import { hostedFollowerGivesUp } from "../src/serve/follower_ready.ts";
 import { LeaderLink } from "../src/serve/leader_link.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import {
@@ -107,5 +108,11 @@ Deno.test({
         "the failure",
       );
       assertStringIncludes(feed.staleReason(leader) ?? "", "UnknownIssuer");
+      const why = hostedFollowerGivesUp(
+        feed.describeCatchUp(),
+        leader?.address,
+      );
+      assertStringIncludes(why ?? "", "UnknownIssuer");
+      assertStringIncludes(why ?? "", "https://localhost:");
     }),
 });

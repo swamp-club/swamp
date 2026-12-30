@@ -24,6 +24,8 @@
  */
 
 import { UserError } from "../errors.ts";
+import type { ProcessVerdict } from "./process_liveness.ts";
+import type { FenceRecord, WriterLeaseState } from "./writer_lease.ts";
 
 export const SERVE_NOT_LEADER_CODE = "serve_not_leader";
 
@@ -187,6 +189,55 @@ export async function followerCleartextRefusal(
     teamMode: true,
     allowCleartext,
   });
+}
+
+export interface FollowedLease {
+  readonly fence: number;
+  readonly state: WriterLeaseState;
+  readonly record?: Pick<FenceRecord, "holder" | "pid" | "role">;
+  /** judged from this machine */
+  readonly process?: ProcessVerdict;
+}
+
+export interface FollowedLeaderReads {
+  readonly lease: () => Promise<FollowedLease | null>;
+  readonly leader: () => Promise<Uint8Array | null>;
+}
+
+export type UnreachableServe = Pick<FenceRecord, "holder" | "pid">;
+
+/**
+ * a follower whose leader publishes no address never catches up, wherever that
+ * leader runs, so one whose process cannot be judged counts; a read that fails
+ * is not judged, so an outage never stops a start
+ */
+export async function unreachableServeLeader(
+  reads: FollowedLeaderReads,
+): Promise<UnreachableServe | undefined> {
+  let lease: FollowedLease | null;
+  let recorded: Uint8Array | null;
+  try {
+    lease = await reads.lease();
+    if (
+      lease?.state !== "held" || lease.record?.role !== "serve" ||
+      lease.process === "gone"
+    ) {
+      return undefined;
+    }
+    recorded = await reads.leader();
+  } catch {
+    return undefined;
+  }
+  const leader = recorded === null ? undefined : parseServeLeader(recorded);
+  // a record from another fence is an earlier leader's, so its address is too
+  if (leader?.fence === lease.fence && leader.address !== undefined) {
+    return undefined;
+  }
+  return { holder: lease.record.holder, pid: lease.record.pid };
+}
+
+export function hostedFollowRefusal(other: UnreachableServe): string {
+  return `Another swamp serve (${other.holder}, pid ${other.pid}) already serves this workspace's datastore. Stop that serve, or suspend its workspace with swamp serve workspace suspend if a serve host runs it: the serve host keeps trying, and this workspace starts once that serve has stopped.`;
 }
 
 /** an address that does not parse is not judged: it names no node to reach */

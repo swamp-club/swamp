@@ -50,6 +50,8 @@ function jsonOf(event: AttachedStartEvent): Record<string, unknown> {
 
 function logLine(event: AttachedStartEvent): string | null {
   switch (event.kind) {
+    case "deprecated-variable":
+      return yellow(event.message);
     case "starting-host":
       return yellow(
         `No serve host is running; starting one in the background. It keeps running after this command ends, until you run swamp serve host stop. Its log is ${
@@ -76,7 +78,7 @@ function logLine(event: AttachedStartEvent): string | null {
       );
     case "restart-interrupted":
       return yellow(
-        "Interrupted while the serve host restarted for this version, so there may be no host running. Run swamp serve again to start one.",
+        "Interrupted while the serve host restarted for this version, so there may be no host running. Run swamp serve --via-host again to start one.",
       );
     case "host-lost":
       return yellow(

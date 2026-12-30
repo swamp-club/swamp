@@ -9,6 +9,7 @@ no compatibility promised.
 ## Contents
 
 - [Start a host](#start-a-host)
+- [Serve a repo through the host](#serve-a-repo-through-the-host)
 - [Secure the root](#secure-the-root)
 - [Manage workspaces](#manage-workspaces)
 - [OAuth](#oauth)
@@ -48,12 +49,13 @@ first start and uses it as the root. State lives in `<data dir>/host/`; one host
 runs per state folder.
 
 `root:` names a repo of your own to serve at `<address>` instead. It keeps
-working, but a host that sets it can't take attached repos: `swamp serve` run to
-attach (below) is refused and registers nothing. Follow the refusal's numbered
-steps in order: import the repo, delete `root:`, start or restart the host, set
-`auth.mode` in `host-root`'s `.swamp/serve.yaml` to what the old root's set and
-restart, then `swamp serve workspace resume <name> --server <address>` and point
-clients at `<address>/w/<name>`.
+working, but a host that sets it can't take attached repos:
+`swamp serve --via-host` (below) is refused and registers nothing. Follow the
+refusal's numbered steps in order: import the repo, delete `root:`, start or
+restart the host, set `auth.mode` in `host-root`'s `.swamp/serve.yaml` to what
+the old root's set and restart, then
+`swamp serve workspace resume <name> --server <address>` and point clients at
+`<address>/w/<name>`.
 
 - `host-root` starts in auth mode `none` and now controls the host, so skipping
   the auth step leaves anyone on the machine able to manage it; behind a proxy
@@ -68,24 +70,36 @@ enabled with `--user`. A host started before an update keeps no record until it
 is restarted: `status` can't see it, and `stop` exits non-zero saying how to
 stop it by hand.
 
-With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve` in a repo serves it
-through the running host instead of on its own port: it registers the repo as a
-workspace (as `swamp workspace import` would), prints `<address>/w/<name>` once
-ready and follows the workspace's log until Ctrl-C, which stops the workspace.
-No `swamp serve host` command reads the variable.
+## Serve a repo through the host
 
-- With no host running, `swamp serve` starts one in the background and keeps it
-  running after Ctrl-C, until you run `swamp serve host stop`. Its output goes
-  to `<data dir>/host/logs/host.log`; a start that fails prints the end of that
+`swamp serve --via-host` (preview) in a repo serves it through the running host
+instead of on its own port: it registers the repo as a workspace (as
+`swamp workspace import` would), prints `<address>/w/<name>` once ready and
+follows the workspace's log until Ctrl-C, which stops the workspace. Plain
+`swamp serve` is unchanged. The flag has no variable or `serve.yaml` key;
+`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1` is deprecated in its favour.
+
+- Stop the repo's own `swamp serve` first, also one in a container. Until it
+  stops, the workspace stays in `backoff`, saying to stop it, then starts by
+  itself. If the reason names a connection or certificate error instead, that
+  serve has an `--advertise-address` the workspace can't reach: fix it or stop
+  that serve. If the v3 datastore is claimed at the old address, also run
+  `swamp datastore release` there and claim it again with
+  `--address <address>/w/<name>`.
+- Clients move to the new address, on `host.yaml`'s port (8080 by default)
+  instead of 9090.
+- With no host running, it starts one in the background and keeps it running
+  after Ctrl-C, until you run `swamp serve host stop`. Its output goes to
+  `<data dir>/host/logs/host.log`; a start that fails prints the end of that
   log. In a container where swamp is PID 1 it refuses instead: make
   `swamp serve host` the entrypoint.
-- After an update, `swamp serve` restarts an older background host that serves
-  no other workspace, and with `update.restart-daemons` on a background update
-  restarts it too, except under the systemd autoupdate unit, which would kill
-  the new host. An older host still serving workspaces is attached to with a
-  warning, or refused if the update replaced its binary: run
-  `swamp serve host stop`, then `swamp serve` again.
-- If the background host dies, `swamp serve` starts it again once and keeps
+- After an update, `swamp serve --via-host` restarts an older background host
+  that serves no other workspace, and with `update.restart-daemons` on a
+  background update restarts it too, except under the systemd autoupdate unit,
+  which would kill the new host. An older host still serving workspaces is
+  attached to with a warning, or refused if the update replaced its binary: run
+  `swamp serve host stop`, then `swamp serve --via-host` again.
+- If the background host dies, the command starts it again once and keeps
   serving; a second death within 10 minutes exits with the end of
   `logs/host.log`. It waits through a restart, exits on `swamp serve host stop`,
   waits 30 s for a daemon-run host that crashed or was restarted, and exits for
@@ -96,9 +110,9 @@ No `swamp serve host` command reads the variable.
 - A non-empty `SWAMP_DATASTORE` is refused too: a workspace always uses the
   datastore in its `.swamp.yaml`, so set that with `swamp datastore setup`
   instead.
-- A second `swamp serve` in the same repo prints the address and state and
-  exits; if the first terminal is gone, or the workspace is `failed`, it takes
-  over.
+- A second `swamp serve --via-host` in the same repo prints the address and
+  state and exits; if the first terminal is gone, or the workspace is `failed`,
+  it takes over.
 
 ## Secure the root
 

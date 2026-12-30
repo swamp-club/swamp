@@ -18,11 +18,16 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import fc from "fast-check";
 import { UserError } from "../errors.ts";
+import type { ProcessVerdict } from "./process_liveness.ts";
+import type { WriterLeaseState } from "./writer_lease.ts";
 import {
   advertiseAddressInCleartext,
   cleartextTeamRefusal,
+  type FollowedLease,
   followerCleartextRefusal,
+  hostedFollowRefusal,
   normalizeAdvertiseAddress,
   parseServeLeader,
   retryableServeRefusal,
@@ -32,6 +37,8 @@ import {
   ServeFollowerBehindError,
   type ServeLeader,
   ServeNotLeaderError,
+  type UnreachableServe,
+  unreachableServeLeader,
 } from "./serve_leader.ts";
 
 const leader: ServeLeader = {
@@ -346,5 +353,118 @@ Deno.test("cleartextTeamRefusal: an uppercase HTTP scheme is still plain http", 
       allowCleartext: false,
     }) ?? "",
     "HTTP://10.0.0.5:9090",
+  );
+});
+
+const LEASE: FollowedLease = {
+  fence: 7,
+  state: "held",
+  record: { holder: "ada@box", pid: 4242, role: "serve" },
+  process: "alive",
+};
+
+const { address: _address, ...LEADER } = leader;
+
+function unreachableOf(
+  lease: FollowedLease | null,
+  leader: ServeLeader | null,
+): Promise<UnreachableServe | undefined> {
+  return unreachableServeLeader({
+    lease: () => Promise.resolve(lease),
+    leader: () =>
+      Promise.resolve(leader === null ? null : serializeServeLeader(leader)),
+  });
+}
+
+const OTHER: UnreachableServe = { holder: "ada@box", pid: 4242 };
+
+Deno.test("unreachableServeLeader: a serve that holds the lease and names no address is unreachable, also when its process cannot be judged from here", async () => {
+  const { process: _, ...unjudged } = LEASE;
+  for (const lease of [LEASE, { ...LEASE, process: "unknown" }, unjudged]) {
+    assertEquals(await unreachableOf(lease as FollowedLease, LEADER), OTHER);
+  }
+});
+
+Deno.test("hostedFollowRefusal: names the other serve and how to stop it", () => {
+  const refusal = hostedFollowRefusal(OTHER);
+  assertStringIncludes(refusal, "ada@box, pid 4242");
+  assertStringIncludes(refusal, "Stop that serve, or suspend its workspace");
+});
+
+Deno.test("unreachableServeLeader: a missing or unreadable leader record, or one from another fence, names no address", async () => {
+  const address = "https://node-1.internal:9090";
+  assertEquals(await unreachableOf(LEASE, null), OTHER);
+  assertEquals(
+    await unreachableOf(LEASE, { ...LEADER, fence: 6, address }),
+    OTHER,
+  );
+  assertEquals(
+    await unreachableServeLeader({
+      lease: () => Promise.resolve(LEASE),
+      leader: () => Promise.resolve(new TextEncoder().encode("not json")),
+    }),
+    OTHER,
+  );
+});
+
+Deno.test("unreachableServeLeader: a lease no running serve holds is followed", async () => {
+  const { role: _, ...command } = LEASE.record!;
+  const { record: __, ...unrecorded } = LEASE;
+  const cases: (FollowedLease | null)[] = [
+    null,
+    { ...LEASE, state: "expired" },
+    { ...LEASE, state: "released" },
+    { ...LEASE, process: "gone" },
+    { ...LEASE, record: command },
+    unrecorded,
+  ];
+  for (const lease of cases) {
+    assertEquals(await unreachableOf(lease, LEADER), undefined);
+  }
+});
+
+Deno.test("unreachableServeLeader: a read that fails never stops a start", async () => {
+  const fail = () => Promise.reject(new Error("unreachable"));
+  assertEquals(
+    await unreachableServeLeader({
+      lease: fail,
+      leader: () => Promise.resolve(null),
+    }),
+    undefined,
+  );
+  assertEquals(
+    await unreachableServeLeader({
+      lease: () => Promise.resolve(LEASE),
+      leader: fail,
+    }),
+    undefined,
+  );
+});
+
+Deno.test("unreachableServeLeader: never judges a leader unreachable that names an address under the lease's fence", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: 1 }),
+      fc.webUrl(),
+      fc.constantFrom<WriterLeaseState>("held", "expired", "released"),
+      fc.constantFrom<ProcessVerdict | undefined>(
+        "alive",
+        "gone",
+        "unknown",
+        undefined,
+      ),
+      async (fence, address, state, process) => {
+        const lease: FollowedLease = {
+          fence,
+          state,
+          record: LEASE.record!,
+          ...(process === undefined ? {} : { process }),
+        };
+        assertEquals(
+          await unreachableOf(lease, { ...LEADER, fence, address }),
+          undefined,
+        );
+      },
+    ),
   );
 });

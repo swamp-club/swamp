@@ -84,7 +84,7 @@ export async function refuseRootKey(
   if (registered?.name === ROOT_WORKSPACE_NAME) {
     throw refusal(
       root,
-      `${opening} ${root} is host-root's own folder, which the host serves at ${address} without root: too: remove root: from ${source}, restart the host, then run swamp serve again.`,
+      `${opening} ${root} is host-root's own folder, which the host serves at ${address} without root: too: remove root: from ${source}, restart the host, then run swamp serve --via-host again.`,
     );
   }
 
@@ -118,7 +118,7 @@ export async function refuseRootKey(
     `Point its clients at ${
       config.childAddress(name)
     }. A client still set to ${address} reaches host-root, not this repo.`,
-    "Run swamp serve again.",
+    "Run swamp serve --via-host again.",
   ];
   throw refusal(
     root,

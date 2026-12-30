@@ -120,8 +120,8 @@ export function ActivityView(
         Workspace changes and sign-ins on this host's root
         {read.kind === "read"
           ? ` since ${formatShortDateTime(read.activity.since)}`
-          : " in the last 24 hours"}. A terminal's swamp serve starts its
-        workspace without a request to the root, so that start is not here.
+          : " in the last 24 hours"}. A terminal's swamp serve --via-host starts
+        its workspace without a request to the root, so that start is not here.
       </p>
       {read.kind === "loading"
         ? <div className="loading">Loading</div>

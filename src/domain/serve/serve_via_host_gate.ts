@@ -19,8 +19,17 @@
 
 export const SERVE_VIA_HOST_GATE_VARIABLE = "SWAMP_EXPERIMENTAL_SERVE_VIA_HOST";
 
-export function isServeViaHostEnabled(
+export const SERVE_VIA_HOST_VARIABLE_DEPRECATED =
+  `${SERVE_VIA_HOST_GATE_VARIABLE} is deprecated and will soon be ignored: run swamp serve --via-host instead.`;
+
+/** what asked for the attached start: --via-host, or the deprecated variable */
+export type ServeViaHostOptIn = "flag" | "variable";
+
+/** null is a direct serve */
+export function serveViaHostOptIn(
+  flag: boolean,
   env: (name: string) => string | undefined,
-): boolean {
-  return env(SERVE_VIA_HOST_GATE_VARIABLE) === "1";
+): ServeViaHostOptIn | null {
+  if (flag) return "flag";
+  return env(SERVE_VIA_HOST_GATE_VARIABLE) === "1" ? "variable" : null;
 }
