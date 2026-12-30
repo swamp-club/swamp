@@ -39,8 +39,8 @@ export async function initTracing(
   const endpoint = config?.endpoint !== undefined
     ? resolveOtlpEndpoint("traces", { genericEndpoint: config.endpoint })
     : resolveOtlpEndpoint("traces");
-  const exporterKind = config?.exporterKind ??
-    envGet("OTEL_TRACES_EXPORTER") ?? "otlp";
+  const exporterKind = (config?.exporterKind ??
+    envGet("OTEL_TRACES_EXPORTER") ?? "otlp").trim().toLowerCase();
 
   if (!endpoint && exporterKind !== "console") {
     return undefined;

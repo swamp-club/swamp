@@ -675,8 +675,9 @@ Then open `http://localhost:16686` and search for the `swamp` service.
 Signal-specific endpoint values are complete URLs and take precedence over the
 shared base URL. Signal-specific headers replace, rather than merge with, the
 shared headers. Empty signal-specific values fall back to the shared setting.
-The metrics variables establish the same configuration contract for future
-native metrics support; swamp currently emits traces and logs only.
+The trace and log exporter names are case-insensitive. The metrics variables
+establish the same configuration contract for future native metrics support;
+swamp currently emits traces and logs only.
 
 For a backend such as Axiom that routes each signal to a different dataset:
 

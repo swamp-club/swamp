@@ -35,6 +35,20 @@ Deno.test("initLogs: disabled when OTEL_LOGS_EXPORTER=none even with an endpoint
   await shutdownLogs();
 });
 
+Deno.test("initLogs: the exporter name ignores case and surrounding spaces", async () => {
+  for (const exporterKind of ["NONE", "None", " none "]) {
+    const provider = await initLogs({
+      endpoint: "http://localhost:4318",
+      exporterKind,
+    });
+    await shutdownLogs();
+    assertEquals(provider, undefined, exporterKind);
+  }
+  const provider = await initLogs({ exporterKind: "CONSOLE" });
+  await shutdownLogs();
+  assertExists(provider);
+});
+
 Deno.test("initLogs: enabled (returns a provider) when an endpoint is set", async () => {
   const provider = await initLogs({
     endpoint: "http://localhost:4318",

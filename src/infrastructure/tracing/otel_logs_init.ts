@@ -88,8 +88,8 @@ export async function initLogs(
   const endpoint = config?.endpoint !== undefined
     ? resolveOtlpEndpoint("logs", { genericEndpoint: config.endpoint })
     : resolveOtlpEndpoint("logs");
-  const exporterKind = config?.exporterKind ??
-    Deno.env.get("OTEL_LOGS_EXPORTER") ?? "otlp";
+  const exporterKind = (config?.exporterKind ??
+    Deno.env.get("OTEL_LOGS_EXPORTER") ?? "otlp").trim().toLowerCase();
 
   if (exporterKind === "none") {
     return undefined;
