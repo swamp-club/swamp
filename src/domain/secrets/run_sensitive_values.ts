@@ -300,6 +300,12 @@ export class RunSensitiveValues implements SecretSink, UnreadReferenceLookup {
     return this.maskDeep(value, this.displaySecrets);
   }
 
+  /** the display view with every value the run read from a vault masked too */
+  maskedForOutput(value: unknown): unknown {
+    const shown = this.maskedForDisplay(value);
+    return this.redactor?.maskShown(shown) ?? shown;
+  }
+
   private maskDeep(value: unknown, secrets: MaskList): unknown {
     if (typeof value === "string") {
       let result = this.withSentinelStandIns(value, () => "***");

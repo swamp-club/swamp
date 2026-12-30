@@ -55,6 +55,18 @@ export interface UnpublishedVersionView {
   reason: "conflict" | "unauthorized" | "deferred";
 }
 
+/** the code of a warning, on stderr and in a run's result */
+export const VAULT_VALUE_STORED_WARNING = "vault_value_stored";
+
+export interface RunWarningView {
+  warning: string;
+  /** the behavior that raised it, which a nested run names as its own */
+  modelName: string;
+  message: string;
+  job?: string;
+  step?: string;
+}
+
 export interface ModelMethodRunView {
   modelId: string;
   modelName: string;
@@ -70,4 +82,5 @@ export interface ModelMethodRunView {
   methodArguments?: Record<string, unknown>;
   initiatedBy?: string;
   unpublishedVersions?: UnpublishedVersionView[];
+  runWarnings?: RunWarningView[];
 }

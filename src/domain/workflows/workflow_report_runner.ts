@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { SecretRedactor } from "../secrets/mod.ts";
 import type { Logger } from "@logtape/logtape";
 import type { DataHandle } from "../models/model.ts";
 import type { DataArtifactRef } from "../models/model_output.ts";
@@ -64,6 +65,8 @@ export interface WorkflowReportArgs {
   unifiedDataRepo: UnifiedDataRepository;
   definitionRepository: DefinitionRepository;
   emitEvent?: (event: WorkflowExecutionEvent) => void;
+  /** masks what the events show; the stored report keeps its content */
+  redactor: SecretRedactor | undefined;
 }
 
 /**
@@ -119,8 +122,8 @@ export class WorkflowReportRunner {
           kind: "report_completed",
           reportName: name,
           scope,
-          markdown,
-          json,
+          markdown: args.redactor?.redact(markdown) ?? markdown,
+          json: args.redactor?.maskShown(json) ?? json,
         });
         for (const handle of reportDataHandles) {
           collected.push({
@@ -137,7 +140,7 @@ export class WorkflowReportRunner {
           kind: "report_failed",
           reportName: name,
           scope,
-          error,
+          error: args.redactor?.redact(error) ?? error,
         });
         if (dataHandles) {
           for (const handle of dataHandles) {

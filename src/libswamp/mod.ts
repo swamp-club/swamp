@@ -145,6 +145,7 @@ export {
   toRunData,
   type WaitKeyHolder,
   withRunStepOutputs,
+  withRunWarnings,
   workflowExecutionFailed,
   workflowNotFound,
   workflowRun,
@@ -305,12 +306,15 @@ export {
   type ModelReconnectPlan,
   modelReconnectPlan,
 } from "./models/reconnect.ts";
+export { RunWarnings } from "./models/run_warnings.ts";
 export {
   type DataArtifactView,
   type ModelMethodRunView,
   type ModelReportView,
   type ReportResultView,
+  type RunWarningView,
   type UnpublishedVersionView,
+  VAULT_VALUE_STORED_WARNING,
 } from "./models/model_method_run_view.ts";
 
 export {

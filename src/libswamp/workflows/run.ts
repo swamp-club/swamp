@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RunWarnings } from "../models/run_warnings.ts";
 import { receiptForRunView } from "../../domain/workflows/signal_wait.ts";
 import type { RunHandover } from "../../domain/workflows/run_handover.ts";
 import type { FanOutGatePrompt } from "../../domain/workflows/fan_out_gates.ts";
@@ -867,7 +868,11 @@ export function toRunData(
           if (verbose) {
             const artifacts = extractStepArtifacts(step, resolved);
             if (artifacts) {
-              stepData.artifacts = artifacts;
+              const { exitCode, ...content } = artifacts;
+              stepData.artifacts = {
+                ...run.maskOutput(content),
+                ...(exitCode !== undefined ? { exitCode } : {}),
+              };
             }
           }
 
@@ -878,7 +883,9 @@ export function toRunData(
               name: a.name,
               version: a.version,
               tags: a.tags,
-              attributes: run.mask(resolved?.attributesByDataId[a.dataId]),
+              attributes: run.maskOutput(
+                resolved?.attributesByDataId[a.dataId],
+              ),
               ...(omitted.has(a.dataId)
                 ? { attributesOmitted: true as const }
                 : {}),
@@ -943,7 +950,7 @@ export function toRunData(
           }
 
           if (resolved?.outputs) {
-            stepData.outputs = run.mask(resolved.outputs);
+            stepData.outputs = run.maskOutput(resolved.outputs);
           }
           if (resolved?.attributesOmitted !== undefined) {
             stepData.outputsPartial = true;
@@ -1008,6 +1015,22 @@ export function toRunData(
       }
       : {}),
   };
+}
+
+/** the event, its result naming the warnings this process has seen */
+export function withRunWarnings(
+  event: WorkflowRunEvent,
+  warnings: RunWarnings,
+): WorkflowRunEvent {
+  switch (event.kind) {
+    case "completed":
+    case "cancelled":
+    case "suspended":
+    case "parked":
+      return { ...event, run: warnings.on(event.run) };
+    default:
+      return event;
+  }
 }
 
 /**
@@ -1093,7 +1116,11 @@ export function mapWorkflowExecutionEvent(
       } = event;
       return published;
     }
-    case "step_completed":
+    case "step_completed": {
+      // as in step_failed: the completed event is what shows stored data
+      const { dataHandles: _dataHandles, runId: _runId, ...published } = event;
+      return published;
+    }
     case "model_resolved":
     case "method_executing": {
       // runId names the run that owns the step, for the telemetry bridge.
@@ -1288,6 +1315,7 @@ export async function* workflowRun(
             // workflow-scope, arrive before the completed event, so the
             // accumulated list is attached there
             const reportResults: ReportResultView[] = [];
+            const warnings = new RunWarnings();
             const outputsRepo = deps.resolveCompletedOutputs
               ? deps.dataRepo
               : undefined;
@@ -1360,6 +1388,8 @@ export async function* workflowRun(
                 });
               }
 
+              warnings.note(event);
+
               let mapped = mapWorkflowExecutionEvent(
                 event,
                 deps.runRepo,
@@ -1384,7 +1414,7 @@ export async function* workflowRun(
                 };
               }
 
-              yield mapped;
+              yield withRunWarnings(mapped, warnings);
             }
           } catch (error) {
             if (

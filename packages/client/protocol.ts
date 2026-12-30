@@ -1574,6 +1574,15 @@ export type ModelMethodRunEvent =
 
 // ── Completed event payload types ────────────────────────────────────────
 
+/** Raised while the run went on; absent from an older serve's result. */
+interface RunWarningView {
+  warning: string;
+  modelName: string;
+  message: string;
+  job?: string;
+  step?: string;
+}
+
 export interface WorkflowRunView {
   id: string;
   workflowId: string;
@@ -1599,6 +1608,7 @@ export interface WorkflowRunView {
   }>;
   duration?: number;
   path?: string;
+  runWarnings?: RunWarningView[];
 }
 
 export interface ModelMethodRunView {
@@ -1617,6 +1627,7 @@ export interface ModelMethodRunView {
     attributes?: Record<string, unknown>;
     tags?: Record<string, string>;
   }>;
+  runWarnings?: RunWarningView[];
 }
 
 // replies to app requests mirror libswamp's shapes; lists are already filtered to what the caller may read
@@ -2499,6 +2510,8 @@ export interface WorkflowHistoryRunView {
   duration?: number;
   path?: string;
   reports?: ReportResultView[];
+  /** Never set: history does not keep what a run warned of. */
+  runWarnings?: RunWarningView[];
   workflowDataArtifacts?: DataArtifactRefData[];
   initiatedBy?: string;
   /** Set when serve knew the initiator's username; initiatedBy keeps the id. */

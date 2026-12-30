@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStrictEquals } from "@std/assert";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import { SecretRedactor } from "./secret_redactor.ts";
@@ -277,4 +277,79 @@ Deno.test("SecretRedactor.shownSecretsIn: names the shown-only values a text hol
   assertEquals(redactor.shownSecretsIn("in us-east-1, stored-one"), [
     "us-east-1",
   ]);
+});
+
+Deno.test("SecretRedactor.maskShown: masks text and keys anywhere, a number only when whole, and never a boolean or null", () => {
+  const redactor = new SecretRedactor();
+  redactor.addSecret("marked-value");
+  redactor.addShownSecret("shown-value");
+  redactor.addShownSecret("48151");
+  redactor.addShownSecret("true");
+  const value = {
+    text: "a shown-value and a marked-value",
+    list: ["shown-value", 48151, 481510, 0.48151],
+    on: true,
+    none: null,
+    missing: undefined,
+    "shown-value": { inner: "marked-value" },
+  };
+  const before = structuredClone(value);
+  assertEquals(
+    redactor.maskShown(value),
+    {
+      text: "a *** and a ***",
+      list: ["***", "***", 481510, 0.48151],
+      on: true,
+      none: null,
+      missing: undefined,
+      "***": { inner: "***" },
+    } as unknown as typeof value,
+  );
+  assertEquals(value, before);
+});
+
+Deno.test("SecretRedactor.maskShown: keys that mask to one name are numbered past the ones already there", () => {
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("first-value");
+  redactor.addShownSecret("second-value");
+  assertEquals<Record<string, number>>(
+    redactor.maskShown<Record<string, number>>({
+      "first-value": 1,
+      "second-value": 2,
+      "*** (2)": 3,
+      "***": 4,
+    }),
+    { "*** (2)": 3, "***": 4, "*** (3)": 1, "*** (4)": 2 },
+  );
+});
+
+Deno.test("SecretRedactor.maskShown: a __proto__ key stays a plain field", () => {
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("shown-value");
+  const masked = redactor.maskShown(
+    JSON.parse('{"__proto__":{"x":"shown-value"}}'),
+  );
+  assertEquals(JSON.stringify(masked), '{"__proto__":{"x":"***"}}');
+});
+
+Deno.test("SecretRedactor.maskShown: a run that read no secret gets the same value back", () => {
+  const value = { text: "plain" };
+  assertStrictEquals(new SecretRedactor().maskShown(value), value);
+});
+
+Deno.test("SecretRedactor.maskShown: a value with its own JSON form is masked in that form", () => {
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("2026-12-30");
+  assertEquals<unknown>(
+    redactor.maskShown({
+      kept: new Date(0),
+      hidden: new Date("2026-12-30T00:00:00.000Z"),
+      link: new URL("https://example.com/a"),
+    }),
+    {
+      kept: "1970-01-01T00:00:00.000Z",
+      hidden: "***T00:00:00.000Z",
+      link: "https://example.com/a",
+    },
+  );
 });

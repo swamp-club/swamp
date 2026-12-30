@@ -230,6 +230,44 @@ export class SecretRedactor {
   }
 
   /**
+   * a JSON value as a run shows it. A number is matched whole and becomes text;
+   * booleans stay. Keys that mask to the same text are numbered, so no field is
+   * lost
+   */
+  maskShown<T>(value: T): T {
+    return (this.hasSecrets ? this.maskedShown(value) : value) as T;
+  }
+
+  private maskedShown(value: unknown): unknown {
+    if (typeof value === "string") return this.redact(value);
+    if (typeof value === "number") {
+      return this.isSecret(String(value)) ? "***" : value;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.maskedShown(item));
+    }
+    if (value === null || typeof value !== "object") return value;
+    if ("toJSON" in value && typeof value.toJSON === "function") {
+      return this.maskedShown(value.toJSON());
+    }
+    const entries = Object.entries(value);
+    const taken = new Set(
+      entries.map(([key]) => key).filter((key) => this.redact(key) === key),
+    );
+    const result: Record<string, unknown> = {};
+    for (const [key, item] of entries) {
+      let shown = this.redact(key);
+      if (shown !== key) {
+        const base = shown;
+        for (let n = 2; taken.has(shown); n++) shown = `${base} (${n})`;
+        taken.add(shown);
+      }
+      result[shown] = this.maskedShown(item);
+    }
+    return result;
+  }
+
+  /**
    * matches whole, for writers that emit a value unquoted such as a number,
    * where masking a substring would break the syntax
    */

@@ -221,11 +221,6 @@ function createFakeVaultService(): any {
   return {};
 }
 
-// deno-lint-ignore no-explicit-any
-function createFakeRedactor(): any {
-  return { maskSentinelsOf: () => {} };
-}
-
 function createTestDeps(
   definition: Definition | null,
   modelDef: ModelDefinition | undefined,
@@ -251,7 +246,7 @@ function createTestDeps(
     createRunLog: () =>
       Promise.resolve({
         logFilePath: "/tmp/test.log",
-        redactor: createFakeRedactor(),
+        redactor: new SecretRedactor(),
         cleanup: () => {},
       }),
   };

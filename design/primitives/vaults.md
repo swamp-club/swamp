@@ -1553,6 +1553,19 @@ Implementation: `src/domain/vaults/run_vault_access.ts`,
   `vault_value_stored_warning` once per spec and method run, naming the field.
   Marking the field `sensitive` moves the value into a vault; marking the
   argument `sensitive` masks it.
+- What a run prints or sends to a client masks every vault value it read: the
+  data and reports in its result, a step's outputs, and report events. In JSON a
+  number that is a vault value becomes the text `***`, and a key holding one is
+  masked, numbered if two mask to the same text. Stored data is unchanged, so a
+  later step and `data get` read the real value. A run's `runWarnings` list each
+  `vault_value_stored_warning`, a nested run's included.
+- Only the process that read a value can mask it. A resumed run shows data its
+  steps stored before the pause as it is stored, without their warnings, and
+  `workflow history get` shows stored data. Names, paths and tags of data are not
+  masked. A worker is not told what a nested run read, so a step that stores such
+  a value shows it masked but raises no warning.
+- A step's data handles stay inside swamp: `step_completed` and `step_failed`
+  leave them out when published, and the run's result shows stored data.
 - A worker follows the same rules. Serve decides which references are marked,
   from its own schemas.
 - The redactor ignores values under three characters, and does not recognise a

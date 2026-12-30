@@ -685,6 +685,18 @@ export class ModelInvocationService {
         },
       );
       childContext._invocationTracking = childTracking;
+      const outer = callerContext._onVaultValueStored ?? callerContext.onEvent;
+      if (outer) {
+        const modelName = childDefinition.name;
+        childContext._onVaultValueStored = (event) =>
+          outer(
+            event.modelName !== undefined ? event : {
+              ...event,
+              modelName,
+              message: `${modelName}: ${event.message}`,
+            },
+          );
+      }
 
       const callerModelDef = modelRegistry.get(callerContext.modelType);
       childContext._invocationProvenance = {

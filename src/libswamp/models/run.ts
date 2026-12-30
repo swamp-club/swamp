@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RunWarnings } from "./run_warnings.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
   ALTERED_BY_RUN,
@@ -524,6 +525,66 @@ export interface ModelMethodRunInput {
   instanceId?: string;
   /** refuse the run as stale unless the behavior's record still matches */
   anchor?: FiringAnchor;
+  /** for swamp's own readers of a record it wrote; its events are never shown */
+  unmasked?: true;
+  /** handed the finished run unmasked, for swamp's own use; never show it */
+  onStoredRun?: (run: ModelMethodRunView) => void;
+}
+
+/**
+ * every event of a run passes here, so stored data and reports a run shows
+ * have the vault values it read masked, whoever consumes them
+ */
+function shownEvent(
+  event: ModelMethodRunEvent,
+  redactor: SecretRedactor,
+  warnings: RunWarnings,
+): ModelMethodRunEvent {
+  warnings.note(event);
+  switch (event.kind) {
+    case "report_completed":
+      return {
+        ...event,
+        markdown: redactor.redact(event.markdown),
+        json: redactor.maskShown(event.json),
+      };
+    case "report_failed":
+      return { ...event, error: redactor.redact(event.error) };
+    case "completed":
+    case "cancelled": {
+      const { dataArtifacts, reports } = event.run;
+      return {
+        ...event,
+        run: warnings.on({
+          ...event.run,
+          dataArtifacts: dataArtifacts.map((artifact) => ({
+            ...artifact,
+            attributes: redactor.maskShown(artifact.attributes),
+          })),
+          ...(reports !== undefined
+            ? {
+              reports: Object.fromEntries(
+                Object.entries(reports).map(([name, report]) => [name, {
+                  ...report,
+                  ...(report.markdown !== undefined
+                    ? { markdown: redactor.redact(report.markdown) }
+                    : {}),
+                  ...(report.json !== undefined
+                    ? { json: redactor.maskShown(report.json) }
+                    : {}),
+                  ...(report.error !== undefined
+                    ? { error: redactor.redact(report.error) }
+                    : {}),
+                }]),
+              ),
+            }
+            : {}),
+        }),
+      };
+    }
+    default:
+      return event;
+  }
 }
 
 export async function* modelMethodRun(
@@ -531,13 +592,16 @@ export async function* modelMethodRun(
   deps: ModelMethodRunDeps,
   input: ModelMethodRunInput,
 ): AsyncGenerator<ModelMethodRunEvent> {
+  const warnings = new RunWarnings();
+  // set before the run can read a vault, so no earlier event holds a value
+  let shownBy: SecretRedactor | undefined;
   let methodProgress: RunProgress | undefined;
   // Everything before setup, as the `prepare` diagnostic phase. Ended when
   // setup starts; ended here when the run stops before it.
   let prepare: DiagnosticPhaseHandle | undefined;
   let finished = false;
   try {
-    yield* withUnitOfWork(ctx, () =>
+    const events = withUnitOfWork(ctx, () =>
       withGeneratorTraceContext(
         input.traceparent,
         input.tracestate,
@@ -1104,6 +1168,7 @@ export async function* modelMethodRun(
               definition.id,
             );
             const { logFilePath, redactor } = runLog;
+            shownBy = redactor;
             // every sensitive value this run resolves for an expression is
             // recorded here and forwarded to the run's redactor; the registry
             // it carries is the run's typed-secrets switch
@@ -2395,6 +2460,12 @@ export async function* modelMethodRun(
           })(),
         ),
       ));
+    for await (const event of events) {
+      if (event.kind === "completed") input.onStoredRun?.(event.run);
+      yield shownBy === undefined || input.unmasked
+        ? event
+        : shownEvent(event, shownBy, warnings);
+    }
     finished = true;
   } catch (error) {
     prepare?.fail(error);

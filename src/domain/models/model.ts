@@ -34,7 +34,10 @@ import type { DataRange } from "../expressions/provenance_map.ts";
 import type { SecretRedactor } from "../secrets/mod.ts";
 import { assertModelSecretsMetadataValid } from "./secret_destinations.ts";
 import { assertNoDataGlobalArguments } from "./data_field_extractor.ts";
-import type { MethodExecutionEvent } from "./method_events.ts";
+import type {
+  MethodExecutionEvent,
+  VaultValueStoredEvent,
+} from "./method_events.ts";
 import type { WokenChain } from "./lifecycle.ts";
 import { CalVer } from "./calver.ts";
 import {
@@ -406,6 +409,9 @@ export interface MethodContext {
   ) => Promise<WorkflowGateResult>;
 
   _invocationTracking?: InvocationTracking;
+
+  /** a nested run has no onEvent; this one warning still reaches the outer run */
+  _onVaultValueStored?: (event: VaultValueStoredEvent) => void;
 
   _currentOutputId?: string;
 

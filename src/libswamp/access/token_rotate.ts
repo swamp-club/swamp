@@ -94,6 +94,7 @@ export async function createServerTokenRotateDeps(
       if (input.durationMs !== undefined) inputs.durationMs = input.durationMs;
       if (input.vaultName !== undefined) inputs.vaultName = input.vaultName;
       return modelMethodRun(ctx, runDeps, {
+        unmasked: true,
         modelIdOrName: input.token.name,
         lockedDefinitionId: input.token.id,
         methodName: "rotate",

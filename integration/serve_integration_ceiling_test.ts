@@ -878,6 +878,51 @@ Deno.test("directory: on the detached path serve always uses, a revoke applies b
   });
 });
 
+for (const detached of [true, false]) {
+  Deno.test(`directory: the audit names an integration's state when its run read the same text from a vault (detached: ${detached})`, async () => {
+    await withServeRepo(async (repo) => {
+      await createVault(repo.repoDir, "same", "active");
+      const ctx = createServeCtx(repo, undefined, { detached });
+      const events: AuditEvent[] = [];
+      (ctx as { auditEmitter?: unknown }).auditEmitter = {
+        emit: (event: AuditEvent) => events.push(event),
+        durableStalled: false,
+      };
+      const type = "@swamp/integration";
+      const frames = await sendRequest(
+        ctx,
+        {
+          type: "model.method.run",
+          id: crypto.randomUUID(),
+          payload: {
+            modelIdOrName: type,
+            typeArg: type,
+            definitionName: integrationDefinitionName("app"),
+            methodName: "register",
+            inputs: {
+              id: "app",
+              name: "${{ vault.get('same', 'password') }}",
+              ceiling: { version: 1, ceiling: [] },
+              credentialHash: await integrationCredentialHash(
+                "swi1.app.secret",
+              ),
+            },
+          },
+        },
+        CALLER,
+        { client: "direct:token" },
+      );
+      assertEquals(errorFrame(frames), undefined, JSON.stringify(frames));
+      assert(JSON.stringify(frames).includes('"state":"***"'), "still masked");
+      const details = events.map((event) => event.detail ?? "");
+      assert(
+        details.some((text) => text.startsWith("state=active ceiling=")),
+        JSON.stringify(events),
+      );
+    });
+  });
+}
+
 Deno.test("the record: model delete and data delete refuse it, so a revoked id stays reserved", async () => {
   await withServeRepo(async (repo) => {
     const directory = new IntegrationDirectory(

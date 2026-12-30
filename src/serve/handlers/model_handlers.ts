@@ -470,9 +470,9 @@ function integrationRunNotes(
     executedDefinition(target)?.type.normalized ?? payload.typeArg ?? "",
   );
   return {
-    note(event: { kind: string; run?: unknown }): void {
-      if (!isIntegrationRun || event.kind !== "completed") return;
-      const detail = integrationAuditDetail(event.run);
+    note(run: unknown): void {
+      if (!isIntegrationRun) return;
+      const detail = integrationAuditDetail(run);
       if (detail) recordAuditedDetail(socket, requestId, detail);
     },
     async settle(): Promise<void> {
@@ -1318,11 +1318,11 @@ export async function handleModelMethodRun(
                       tracestate: payload.tracestate,
                       initiatedBy,
                       instanceId: ctx.instanceId,
+                      onStoredRun: (run) => integrationRun?.note(run),
                     }),
                 )
               ) {
                 if (socket.readyState !== WebSocket.OPEN) break;
-                integrationRun?.note(event);
                 const serialized = serializeEvent(
                   event as { kind: string; [key: string]: unknown },
                 );
@@ -1712,10 +1712,10 @@ export async function handleModelMethodRun(
                       tracestate: payload.tracestate,
                       initiatedBy,
                       instanceId: ctx.instanceId,
+                      onStoredRun: integrationRun.note,
                     }),
                 )
               ) {
-                integrationRun.note(event);
                 const serialized = serializeEvent(
                   event as { kind: string; [key: string]: unknown },
                 );

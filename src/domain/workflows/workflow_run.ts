@@ -1700,6 +1700,14 @@ export class WorkflowRun implements TriggerEvaluationContext {
     return (this._sensitiveValues?.maskedForDisplay(value) ?? value) as T;
   }
 
+  /**
+   * for stored data in a run's own output: masks also the vault values stored
+   * data keeps. Only the process that read them knows them
+   */
+  maskOutput<T>(value: T): T {
+    return (this._sensitiveValues?.maskedForOutput(value) ?? value) as T;
+  }
+
   maskedInputs(): Record<string, unknown> {
     return this.mask(this._inputs) as Record<string, unknown>;
   }

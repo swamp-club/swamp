@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
 import type { StepStart } from "../../domain/workflows/step_start.ts";
 import { ServeUnreachableError } from "../../infrastructure/datastore_v3/serve_upstream_errors.ts";
 import {
@@ -2447,6 +2448,28 @@ Deno.test("workflowRun: a run cancelled while its suspended runs are read for su
   // The execution service records a run cancelled before its first step as
   // cancelled; it is handed the aborted signal to do so.
   assertEquals(captured.options?.signal, controller.signal);
+});
+
+Deno.test("toRunData: a step's output text is masked and its exit code is not, though it equals a vault value", () => {
+  const workflow = Workflow.create({
+    name: "exit-code",
+    jobs: [Job.create({
+      name: "main",
+      steps: [Step.create({ name: "s", task: StepTask.model("m", "run") })],
+    })],
+  });
+  const run = WorkflowRun.create(workflow);
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("101");
+  run.attachSensitiveValues(new RunSensitiveValues(redactor));
+  run.start();
+  const s = run.getJob("main")!.getStep("s")!;
+  s.start();
+  s.succeed({ stdout: "out 101", stderr: "err 101", exitCode: 101 });
+  assertEquals(
+    toRunData(run, undefined, true).jobs[0].steps[0].artifacts,
+    { stdout: "out ***", stderr: "err ***", exitCode: 101 },
+  );
 });
 
 Deno.test("toRunData: inputs, a step error and assert text are shown through the run's mask, recorded values and a typed run's sentinels alike (typed-secrets 4.4)", () => {

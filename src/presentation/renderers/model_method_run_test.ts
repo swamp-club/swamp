@@ -524,6 +524,7 @@ Deno.test("JsonModelMethodRunRenderer: vault single-quote warning goes to stderr
       methodName: "run",
       event: {
         type: "vault_value_stored_warning",
+        modelName: "nested-model",
         message: "Resource 'cfg' stores text",
       },
     });
@@ -556,7 +557,7 @@ Deno.test("JsonModelMethodRunRenderer: vault single-quote warning goes to stderr
       },
       {
         warning: "vault_value_stored",
-        modelName: "test-model",
+        modelName: "nested-model",
         message: "Resource 'cfg' stores text",
       },
       {

@@ -85,7 +85,9 @@ import {
   deferCompletedForOutputs,
   mapWorkflowExecutionEvent,
   resolveCompletedRunOutputs,
+  withRunWarnings,
 } from "../../libswamp/workflows/run.ts";
+import { RunWarnings } from "../../libswamp/models/run_warnings.ts";
 import type { WorkflowRunEvent } from "../../libswamp/workflows/run.ts";
 import { createEphemeralStore } from "../../infrastructure/persistence/ephemeral_store.ts";
 import { withGeneratorTraceContext } from "../../infrastructure/tracing/mod.ts";
@@ -400,6 +402,7 @@ export async function resumeRunLocally(
       traceparent,
       tracestate,
       (async function* () {
+        const warnings = new RunWarnings();
         for await (
           const { event, stepOutputs } of deferCompletedForOutputs(
             service.resume(workflowName, run.id, {
@@ -423,11 +426,10 @@ export async function resumeRunLocally(
               : undefined,
           )
         ) {
-          yield mapWorkflowExecutionEvent(
-            event,
-            runRepo,
-            undefined,
-            stepOutputs,
+          warnings.note(event);
+          yield withRunWarnings(
+            mapWorkflowExecutionEvent(event, runRepo, undefined, stepOutputs),
+            warnings,
           );
         }
       })(),

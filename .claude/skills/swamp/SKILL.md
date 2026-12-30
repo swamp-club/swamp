@@ -31,7 +31,8 @@ swamp behavior run <name> <method> --input k=v --json
 The result is in `dataArtifacts[].attributes` of the run's JSON (for example
 `| jq '.dataArtifacts[].attributes'`). No `swamp help`, `type search` or
 `extension search` is needed for this, and no `data query` unless an entry has
-no `attributes` or has `attributesOmitted: true`.
+no `attributes` or has `attributesOmitted: true`. A `***` there hides a vault
+value: `swamp data get` shows what was stored.
 
 ## Core Concepts
 
