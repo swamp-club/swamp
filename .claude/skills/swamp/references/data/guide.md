@@ -158,7 +158,9 @@ a file), then garbage-collect the old versions. `.swamp.yaml`
 
 Where a team shares the datastore, a prune leaves out data others recorded, or
 may have, and lists it under `leftOut` (exit 0). `--include-others` deletes it
-too, for everyone: use it only when whoever recorded it agrees.
+too, for everyone: use it only when whoever recorded it agrees. `recordedBy`
+names the last writer of each record still kept. A serve without sign-in cannot
+tell its members apart, so do not rely on `leftOut` there.
 
 `swamp data gc` and `swamp data prune` operate on `.swamp/data/` (the data
 catalog). `swamp run gc` operates on `.swamp/outputs/` (workflow-run history and

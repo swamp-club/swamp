@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ModelType } from "../models/model_type.ts";
+import type { UserError } from "../errors.ts";
 import type { Definition } from "./definition.ts";
 
 /** what can be done about the definition of a create that was refused */
@@ -34,7 +35,10 @@ export type RefusedCreateFound =
   | { readonly kind: "offline" }
   /** a person changed the file, so which content they want is not known */
   | { readonly kind: "edited"; readonly path: string }
-  | { readonly kind: "unreadable" };
+  /** no usable copy of the definition is left in this checkout */
+  | { readonly kind: "unreadable" }
+  /** whether it was refused cannot be told now, so nothing may run */
+  | { readonly kind: "unknown"; readonly error: UserError };
 
 /** the creates this checkout had refused whose data landed all the same */
 export interface RefusedCreateRecovery {

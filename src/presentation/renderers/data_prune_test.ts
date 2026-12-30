@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import type { DataPruneData } from "../../libswamp/data/prune.ts";
 import { createDataPruneRenderer, prunedByOlderServe } from "./data_prune.ts";
@@ -54,4 +55,60 @@ Deno.test("data prune JSON: what was left out is absent, not empty, when an olde
   };
   assertEquals("leftOut" in printed(), false);
   assertEquals(printed([]).leftOut, []);
+});
+
+Deno.test("data prune: when everything was left out it says so, and lists only what no preview listed (swamp-club#6652)", async () => {
+  const item = (modelId: string) => ({
+    type: "test/x",
+    modelId,
+    dataNames: [],
+    versionCount: 1,
+    reason: "recorded_by_others" as const,
+    recordedBy: ["user:alice"],
+  });
+  const printed = async (
+    data: Partial<DataPruneData>,
+    shown?: DataPruneData["leftOut"],
+  ) => {
+    const records: LogRecord[] = [];
+    await configure({
+      reset: true,
+      sinks: { kept: (record) => records.push(record) },
+      loggers: [
+        { category: ["data"], sinks: ["kept"], lowestLevel: "info" },
+        { category: ["logtape", "meta"], sinks: [], lowestLevel: "fatal" },
+      ],
+    });
+    try {
+      createDataPruneRenderer("log", shown).handlers().completed({
+        kind: "completed",
+        data: { modelsReclaimed: 0, dryRun: false, ...data } as DataPruneData,
+      });
+    } finally {
+      await reset();
+    }
+    return records.map(({ message }) => message.map(String).join("")).join(
+      "\n",
+    );
+  };
+  const leftOut = [item("one")];
+  const all = await printed({ leftOut });
+  assertStringIncludes(
+    all,
+    "Nothing was reclaimed: all orphaned data is left out unless --include-others",
+  );
+  assertStringIncludes(all, "--include-others");
+  assertEquals(all.includes("Prune complete"), false);
+  assertStringIncludes(
+    await printed({ leftOut, dryRun: true }),
+    "would reclaim nothing",
+  );
+  const again = await printed({ leftOut, modelsReclaimed: 1 }, leftOut);
+  assertStringIncludes(again, "Prune complete");
+  assertEquals(again.includes("Left out"), false);
+  assertStringIncludes(
+    await printed({ leftOut: [...leftOut, item("two")] }, leftOut),
+    "Left out 2",
+  );
+  assertStringIncludes(await printed({ leftOut: [] }), "Prune complete");
 });

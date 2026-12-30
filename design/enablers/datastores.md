@@ -764,9 +764,15 @@ log knows which member forwarded each record (`dataRecordersOf`):
   it: its files stay until a full rebuild of the read model.
 
 A team means the checkout writes through serve, serve answers the request, or
-the datastore is claimed. Without one nothing is left out, and an older serve
-prunes as it did before; the CLI warns when a serve does not say what it left
-out.
+the datastore is claimed. Without one only data recorded under a member's name
+is left out (swamp-club#6652), so a prune reads who wrote each orphan there too.
+An older serve prunes as it did before; the CLI
+warns when a serve does not say what it left out.
+
+A serve without sign-in records every caller as `@anonymous`, so it cannot tell
+members apart: on a claimed datastore it leaves out all they forwarded, on an
+unclaimed one it takes it. `recordedBy` names the last writer of each record
+still kept, not everyone who ever wrote one.
 
 Reclamation is irreversible and based on inference: a definition can be briefly
 absent during a branch switch or migration. So prune runs only when invoked,
@@ -4133,6 +4139,17 @@ gets:
   of the lists of runs. Upkeep still sees it: rebuilds, and the reaper by run id.
 - The set is kept per checkout and namespace: one namespace's refresh says
   nothing of another's.
+- **An outbox that cannot be read** (swamp-club#6652) leaves the set unknown. A
+  context that does not hold the writer lock warns once and reads on; what was
+  known stays hidden. A writer stops, and until a refresh succeeds nothing is
+  recorded under any behavior (`refused_creates_unknown`) and a prune leaves out
+  every orphan and refuses `--include-others`. A definition can still be
+  created, but its run is refused. A newer outbox schema and a failed read of the log stop a reader
+  too. Catch-up reads the set again while it is unknown.
+- Each refresh takes a number before it reads, and one older than the last
+  published is dropped, also when it failed.
+- A run whose data is under a refused id with no readable queued copy, or one of
+  another type, is refused and says so. Nothing is guessed from the file.
 - `catalog_refused_reads_rules_test.ts` lists every catalog query, every caller
   of a shared one and every definition read, and whether it leaves these out.
 
