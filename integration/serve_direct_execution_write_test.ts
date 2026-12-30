@@ -370,3 +370,40 @@ Deno.test("serve direct execution: a restricted type's definition is saved only 
     });
   });
 });
+
+Deno.test("serve workflow run: a direct step's other argument over models/ holds for that step only", async () => {
+  await withRegionType(async (type, ran) => {
+    await withServeRepo(async (repo) => {
+      const path = await authored(repo, type);
+      const before = await Deno.readTextFile(path);
+      await repo.repoContext.workflowRepo.save(Workflow.create({
+        name: "w",
+        jobs: [Job.create({
+          name: "main",
+          steps: [Step.create({
+            name: "ping",
+            task: StepTask.directExecution(type.normalized, NAME, "ping", {}, {
+              region: "eu",
+            }),
+          })],
+        })],
+      }));
+      const frames = await sendRequest(
+        createServeCtx(repo, [
+          grant({}),
+          grant({ resource: { kind: "workflow", pattern: "*" } }),
+        ]),
+        {
+          type: "workflow.run",
+          id: crypto.randomUUID(),
+          payload: { workflowIdOrName: "w" },
+        },
+      );
+      assertEquals(runErrorCode(frames), undefined);
+      assertEquals(ran, ["ping"]);
+      assertEquals(await Deno.readTextFile(path), before);
+      const [output] = await repo.repoContext.outputRepo.findAll(type);
+      assertEquals(output.provenance.runOnlyArguments, ["region"]);
+    });
+  });
+});
