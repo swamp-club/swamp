@@ -674,7 +674,9 @@ Cancelling a run whose process already died also cancels the method runs it left
 running (`alsoCancelled`); any it could not settle, and that process's workflow
 runs, are listed for `swamp run doctor --fix` (`alsoLeft`). Run that rather than
 cancelling the left run's behavior, which would stop whichever live run holds
-its lock.
+its lock. An `alsoLeft` entry with a `hostname` ran on another host, and
+`run doctor` leaves it alone: settle a workflow run with
+`swamp workflow cancel --run <id>`.
 
 ## Workflow Example
 

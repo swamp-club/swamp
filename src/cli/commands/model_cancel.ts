@@ -623,12 +623,17 @@ function deadSameProcessWorkflows(
 
 type LeftBecause = "lock_held" | "not_settled" | "workflow_run";
 
-/** what a cancel found in a dead process and left for run doctor --fix */
-function leftAlongside(
+interface LeftRun {
+  run: ActiveRun;
+  because: LeftBecause;
+}
+
+/** what a cancel found in a dead process and did not settle */
+export function leftAlongside(
   outcomes: readonly MethodRunCancelOutcome[],
   workflows: readonly ActiveRun[],
-): Array<{ run: ActiveRun; because: LeftBecause }> {
-  const left: Array<{ run: ActiveRun; because: LeftBecause }> = [];
+): LeftRun[] {
+  const left: LeftRun[] = [];
   for (const { run, status, deferred, alongside } of outcomes) {
     if (alongside !== true || status === "cancelled") continue;
     left.push({
@@ -640,16 +645,27 @@ function leftAlongside(
   return left;
 }
 
-function leftFields(
-  { run, because }: { run: ActiveRun; because: LeftBecause },
+export function leftFields(
+  { run, because }: LeftRun,
+  here: ProcessHost = localOwnerLiveness(),
 ) {
-  return { ...sharedRunFields(run), leftBecause: because };
+  return {
+    ...sharedRunFields(run),
+    leftBecause: because,
+    // run doctor here settles only a run without it
+    ...(onOtherHost(run, here) ? { hostname: run.hostname } : {}),
+  };
 }
 
-function reportAlongside(
+function onOtherHost(run: ActiveRun, here: ProcessHost): boolean {
+  return run.placementFrom(here) === "other_host";
+}
+
+export function reportAlongside(
   logger: ReturnType<typeof createContext>["logger"],
   outcomes: readonly MethodRunCancelOutcome[],
   workflows: readonly ActiveRun[],
+  here: ProcessHost = localOwnerLiveness(),
 ): void {
   const cancelled = outcomes.filter((o) =>
     o.alongside === true && o.status === "cancelled"
@@ -664,21 +680,23 @@ function reportAlongside(
     }
   }
   const left = leftAlongside(outcomes, workflows);
+  warnLeftHere(logger, left.filter(({ run }) => !onOtherHost(run, here)));
+  warnLeftOnOtherHost(
+    logger,
+    left.filter(({ run }) => onOtherHost(run, here)),
+  );
+}
+
+function warnLeftHere(
+  logger: ReturnType<typeof createContext>["logger"],
+  left: readonly LeftRun[],
+): void {
   if (left.length === 0) return;
   logger
     .warn`Left ${left.length} run(s) its dead process was running; once no other process holds their locks, run 'swamp run doctor --fix' to settle them:`;
   for (const { run, because } of left) {
     if (because === "workflow_run") {
       const name = run.workflowName ?? "unknown";
-      if (run.placementFrom(localOwnerLiveness()) === "other_host") {
-        logger
-          .warn`  workflow ${name} (${run.id}): run doctor leaves a run of another host alone`;
-        // a plain message, so the command is not quoted as interpolated values
-        logger.warn(
-          `    To settle it: swamp workflow cancel --run ${run.id}`,
-        );
-        continue;
-      }
       logger
         .warn`  workflow ${name} (${run.id}): a method run cancel does not settle a workflow run`;
       continue;
@@ -692,6 +710,32 @@ function reportAlongside(
       logger
         .warn`  ${type}/${method} (${run.id}): its record could not be settled`;
     }
+  }
+}
+
+function warnLeftOnOtherHost(
+  logger: ReturnType<typeof createContext>["logger"],
+  left: readonly LeftRun[],
+): void {
+  if (left.length === 0) return;
+  logger
+    .warn`Left ${left.length} run(s) its dead process was running on another host, which 'swamp run doctor --fix' here leaves alone:`;
+  for (const { run, because } of left) {
+    if (because === "workflow_run") {
+      logger.warn`  workflow ${run.workflowName ?? "unknown"} (${run.id})`;
+      // plain messages, so a command is not quoted as interpolated values
+      logger.warn(`    To settle it: swamp workflow cancel --run ${run.id}`);
+      continue;
+    }
+    logger
+      .warn`  ${run.modelType ?? "unknown"}/${
+      run.methodName ?? "unknown"
+    } (${run.id})`;
+    logger.warn(
+      because === "lock_held"
+        ? "    Another process holds its behavior's lock: cancel it again once that process finishes"
+        : `    Its record could not be settled: run 'swamp run doctor --fix' on ${run.hostname}`,
+    );
   }
 }
 
@@ -950,7 +994,9 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
               deferred,
               alsoStopped: alsoStopped.map(sharedRunFields),
               alsoCancelled,
-              alsoLeft: leftAlongside(outcomes, deadWorkflows).map(leftFields),
+              alsoLeft: leftAlongside(outcomes, deadWorkflows).map((left) =>
+                leftFields(left)
+              ),
               reason: reason ?? null,
             }));
           } else {
@@ -1067,7 +1113,9 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
             alsoCancelled: outcomes.filter((o) =>
               o.alongside === true && o.status === "cancelled"
             ).map(({ run }) => methodRunFields(run)),
-            alsoLeft: leftAlongside(outcomes, deadWorkflows).map(leftFields),
+            alsoLeft: leftAlongside(outcomes, deadWorkflows).map((left) =>
+              leftFields(left)
+            ),
           }));
         } else if (deferred === true) {
           warnDeferred(cliCtx.logger, 1);

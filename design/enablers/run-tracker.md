@@ -337,7 +337,12 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    reports, saying when to try again, and settle one that has aged out unless
    serve owned the workflow run, which only serve cancels
    (`judgeOwnerForCancel`, swamp-club#6648). A cancel is the only local command
-   that settles a run of another host, since someone asked for it. `swamp workflow cancel` and
+   that settles a run of another host, since someone asked for it. Every such
+   check compares a heartbeat with this machine's clock. That holds because
+   processes that share a tracker share a machine, and containers on it share its
+   clock whatever their hostnames: the tracker is a SQLite database in WAL mode,
+   which is unsafe on a network filesystem, so sharing one repository
+directory between machines is not safe. An external datastore can be shared. `swamp workflow cancel` and
    `swamp behavior cancel` cancel the outputs of an owner they killed after its
    grace with `OWNER_STOPPED_STEP_ERROR`, as the step is recorded. A step
    output saved before its row was registered has no row and stays
