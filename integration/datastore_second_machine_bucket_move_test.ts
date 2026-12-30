@@ -448,6 +448,67 @@ Deno.test("bucket move: setup names the cache an earlier config change made for 
   });
 });
 
+Deno.test({
+  name:
+    "bucket move: an earlier cache setup cannot read is kept, never taken for empty",
+  // reading a file as a directory reports differently there
+  ignore: Deno.build.os === "windows",
+  fn: () =>
+    twoMachines(async (a, b) => {
+      const old = (await b.run(() => b.config())).cachePath!;
+      await a.setup("new");
+      await b.takeConfigOf(a);
+      await b.pull();
+      await Deno.remove(old, { recursive: true });
+      await Deno.writeTextFile(old, "unreadable as a directory");
+      const kept = (await b.setup("old")).flatMap((e) =>
+        e.kind === "warning" && e.data.code === "previous_cache_kept"
+          ? [e.data.path]
+          : []
+      );
+      assertEquals(kept.length, 2);
+      assertEquals(
+        await Deno.readTextFile(kept[1]),
+        "unreadable as a directory",
+      );
+    }),
+});
+
+Deno.test("bucket move: setup that loses the cache directory it picked stages beside the one it got", async () => {
+  await twoMachines(async (a, b, bucket) => {
+    await a.setup("new");
+    await b.takeConfigOf(a);
+    await b.pull();
+    const other = join(b.root, "home", "repos", "other");
+    await b.setup("third", {
+      deps: { claimCacheDirectory: () => Promise.resolve({ path: other }) },
+    });
+    assertEquals(await b.records(other), ["one", "two"]);
+    assertEquals(bucket("third").files.size, 2);
+  });
+});
+
+Deno.test("bucket move: setup that refuses claims no cache", async () => {
+  await twoMachines(async (a, b) => {
+    await a.setup("new");
+    await b.takeConfigOf(a);
+    await b.pull();
+    let claims = 0;
+    await assertRejects(() =>
+      b.setup("third", {
+        deps: {
+          hydrateOutgoingCache: () => Promise.reject(new Error("offline")),
+          claimCacheDirectory: () => {
+            claims++;
+            return Promise.reject(new Error("claimed"));
+          },
+        },
+      })
+    );
+    assertEquals(claims, 0);
+  });
+});
+
 Deno.test("bucket move: a config that cannot be written leaves the old bucket's cache in place and in use", async () => {
   await twoMachines(async (a) => {
     const path = (await a.run(() => a.config())).cachePath;

@@ -144,6 +144,7 @@ import {
   claimCacheDirectory,
   defaultCacheDirectory,
   handOverCacheDirectory,
+  holdsFiles,
   pickCacheDirectory,
 } from "../../infrastructure/persistence/cache_directory.ts";
 import {
@@ -157,7 +158,6 @@ import {
   mayAdoptRootTokens,
   readBucketRootPlane,
 } from "../../infrastructure/persistence/root_token_secrets_adoption.ts";
-import { dirHasFiles } from "../../infrastructure/persistence/directory_merge.ts";
 import { pullWholeDatastore } from "../../infrastructure/persistence/whole_pull.ts";
 import {
   readNamespaceManifest,
@@ -1703,19 +1703,15 @@ export async function* datastoreSetupExtension(
           yield unresolved;
           return;
         }
-        if (providerCachePath === undefined && input.format !== 3) {
-          const carried = input.outgoingCachePath !== undefined &&
-            !input.skipMigration;
-          // records leaving the default directory make way for the new cache
-          // there, so a cache kept on another disk stays on it
-          cachePath = carried &&
-              await isSamePath(
-                input.outgoingCachePath!,
-                defaultCacheDirectory(input.repoId),
-              )
-            ? defaultCacheDirectory(input.repoId)
-            : (await deps.claimCacheDirectory(input.repoId, location)).path;
-        }
+        // records leaving the default directory make way for the new cache there,
+        // so a cache kept on another disk stays on it
+        const reusesDefault = providerCachePath === undefined &&
+          input.outgoingCachePath !== undefined && !input.skipMigration &&
+          await isSamePath(
+            input.outgoingCachePath,
+            defaultCacheDirectory(input.repoId),
+          );
+        if (reusesDefault) cachePath = defaultCacheDirectory(input.repoId);
         // set only when the records move off a bucket to another datastore
         let outgoingRoot: string | undefined;
         if (input.outgoingCachePath !== undefined && !input.skipMigration) {
@@ -1797,6 +1793,20 @@ export async function* datastoreSetupExtension(
           return;
         }
 
+        // not before here: a setup that refused or chose format 3 claims nothing
+        if (providerCachePath === undefined && !reusesDefault) {
+          const claimed = await deps.claimCacheDirectory(
+            input.repoId,
+            location,
+          );
+          if (claimed.path !== cachePath) {
+            cachePath = claimed.path;
+            if (staging.cache) {
+              await staging.cache.discard();
+              staging.cache = await deps.stageCache(cachePath);
+            }
+          }
+        }
         const syncCachePath = staging.cache?.path ?? cachePath;
         const syncService = provider.createSyncService?.(
           input.repoDir,
@@ -2302,17 +2312,14 @@ export async function* datastoreSetupExtension(
             if (undeleted) yield previousCacheKept(undeleted);
             if (
               earlierOwn && earlierOwn.path !== cachePath &&
-              earlierOwn.heldByAnother === undefined
+              earlierOwn.isNew !== true
             ) yield previousCacheKept(earlierOwn.path);
           } else if (input.outgoingCachePath !== undefined) {
             yield previousCacheKept(input.outgoingCachePath);
             // an earlier cache of this bucket may hold changes never pushed
             const earlier = staging.cache?.outgoingPath;
             if (swap && earlier !== undefined) {
-              // one that cannot be read is kept, never taken for empty
-              const kept = await dirHasFiles(earlier).catch((error) =>
-                  !(error instanceof Deno.errors.NotFound)
-                )
+              const kept = await holdsFiles(earlier)
                 ? earlier
                 : await swap.commit();
               if (kept) {

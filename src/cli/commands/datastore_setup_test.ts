@@ -23,6 +23,7 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
+import { join } from "@std/path";
 import {
   cacheOfUnresolvedDatastore,
   outgoingBucket,
@@ -146,8 +147,11 @@ Deno.test("cacheOfUnresolvedDatastore: with two caches it refuses to guess, unle
   try {
     await withMockedEnv({ SWAMP_HOME: home }, async () => {
       const one = (await claimCacheDirectory("repo", "1".repeat(16))).path;
+      await Deno.writeTextFile(join(one, "record"), "1");
       assertEquals(await cacheOfUnresolvedDatastore("repo", false), one);
       const two = (await claimCacheDirectory("repo", "2".repeat(16))).path;
+      assertEquals(await cacheOfUnresolvedDatastore("repo", false), one);
+      await Deno.writeTextFile(join(two, "record"), "1");
       const error = await assertRejects(
         () => cacheOfUnresolvedDatastore("repo", false),
         UserError,

@@ -318,7 +318,7 @@ export async function* datastoreNamespaceMigrate(
             const error = err instanceof Error ? err.message : String(err);
             runLogsNotReturned.push({ source, destination, error });
             ctx.logger
-              .warn`Failed to put run logs in ${source} back in ${destination}: ${error}`;
+              .debug`Failed to put run logs in ${source} back in ${destination}: ${error}`;
           }
           // what left the source, as a merge skips a log the checkout has gained
           runLogsReturned += before - await held().catch(() => before);

@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertNotEquals } from "@std/assert";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { z } from "zod";
 import {
   cacheDirectoriesOf,
@@ -53,10 +53,7 @@ Deno.test("claimCacheDirectory: a cache with no record keeps its path and become
     const shared = defaultCacheDirectory(REPO);
     await Deno.mkdir(shared, { recursive: true });
     await Deno.writeTextFile(join(shared, "kept"), "1");
-    assertEquals(await claimCacheDirectory(REPO, ONE), {
-      path: shared,
-      created: false,
-    });
+    assertEquals(await claimCacheDirectory(REPO, ONE), { path: shared });
     assertEquals(await Deno.readTextFile(join(shared, "kept")), "1");
     assertEquals(await claim(ONE), shared);
   });
@@ -65,25 +62,69 @@ Deno.test("claimCacheDirectory: a cache with no record keeps its path and become
 Deno.test("claimCacheDirectory: another datastore gets its own directory, and going back returns to the first", async () => {
   await withHome(async () => {
     const shared = await claim(ONE);
+    await Deno.writeTextFile(join(shared, "kept"), "1");
     const moved = await claimCacheDirectory(REPO, TWO);
     assertEquals(moved, {
       path: `${shared}-${TWO}`,
+      isNew: true,
       heldByAnother: shared,
-      created: true,
     });
-    assertEquals((await claimCacheDirectory(REPO, TWO)).created, false);
+    assertEquals(await claimCacheDirectory(REPO, TWO), { path: moved.path });
     assertEquals(await claim(ONE), shared);
+    assertEquals(await cacheDirectoriesOf(REPO), [shared]);
+    await Deno.writeTextFile(join(moved.path, "kept"), "1");
     assertEquals(await cacheDirectoriesOf(REPO), [shared, moved.path]);
     assertEquals([shared, moved.path].map(isNamedForDatastore), [false, true]);
   });
 });
 
-Deno.test("claimCacheDirectory: a deleted default directory is free again", async () => {
+Deno.test("claimCacheDirectory: an owned directory is no one else's while it is missing", async () => {
   await withHome(async () => {
     const shared = await claim(ONE);
     await Deno.remove(shared);
-    assertEquals(await claim(TWO), shared);
-    assertNotEquals(await claim(ONE), shared);
+    assertEquals(await claimCacheDirectory(REPO, TWO), {
+      path: `${shared}-${TWO}`,
+      isNew: true,
+    });
+    assertEquals(await claim(ONE), shared);
+  });
+});
+
+Deno.test("claimCacheDirectory: a process that loses the claim after picking the directory leaves it to the winner", async () => {
+  await withHome(async () => {
+    const shared = defaultCacheDirectory(REPO);
+    const link = Deno.link;
+    // the other process records itself between this one's look and its claim
+    Deno.link = async (from, to) => {
+      Deno.link = link;
+      await Deno.writeTextFile(
+        record(),
+        JSON.stringify({ version: 1, location: ONE }),
+      );
+      await Deno.remove(shared);
+      return await link(from, to);
+    };
+    try {
+      assertEquals(await claim(TWO), `${shared}-${TWO}`);
+    } finally {
+      Deno.link = link;
+    }
+    assertEquals(await claim(ONE), shared);
+  });
+});
+
+Deno.test("claimCacheDirectory: without hard links the first claim still wins", async () => {
+  await withHome(async () => {
+    const link = Deno.link;
+    Deno.link = () => Promise.reject(new Error("not supported"));
+    try {
+      const shared = await claim(ONE);
+      assertEquals(shared, defaultCacheDirectory(REPO));
+      assertEquals(await claim(TWO), `${shared}-${TWO}`);
+      assertEquals(await claim(ONE), shared);
+    } finally {
+      Deno.link = link;
+    }
   });
 });
 
@@ -100,12 +141,23 @@ Deno.test("claimCacheDirectory: datastores claiming at once never share a direct
   });
 });
 
-Deno.test("claimCacheDirectory: a damaged record counts as none and is replaced", async () => {
+Deno.test("claimCacheDirectory: a directory whose record is damaged is trusted by no datastore", async () => {
   await withHome(async () => {
     const shared = await claim(ONE);
-    await Deno.writeTextFile(record(), "{");
-    assertEquals(await claim(TWO), shared);
-    assertEquals((await pickCacheDirectory(REPO, TWO)).path, shared);
+    for (const damaged of ["{", "{}"]) {
+      await Deno.writeTextFile(record(), damaged);
+      for (const location of [ONE, TWO]) {
+        assertEquals(await claim(location), `${shared}-${location}`);
+      }
+    }
+  });
+});
+
+Deno.test("pickCacheDirectory: a data directory that cannot be read is no error", async () => {
+  await withHome(async () => {
+    await Deno.writeTextFile(dirname(defaultCacheDirectory(REPO)), "a file");
+    await pickCacheDirectory(REPO, ONE);
+    await claimCacheDirectory(REPO, ONE);
   });
 });
 

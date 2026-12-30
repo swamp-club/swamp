@@ -17,7 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { isCheckoutLocalDatastore } from "../../infrastructure/persistence/checkout_run_logs.ts";
 import { Command } from "@cliffy/command";
 import { ensureDir, walk } from "@std/fs";
 import { dirname, join } from "@std/path";
@@ -45,6 +44,7 @@ import {
 } from "../context.ts";
 import { resolveDatastoreForRepo } from "../repo_context.ts";
 import { datastoreBasePath } from "../resolve_datastore.ts";
+import { isCheckoutLocalDatastore } from "../../infrastructure/persistence/checkout_run_logs.ts";
 import {
   RepoMarkerRepository,
 } from "../../infrastructure/persistence/repo_marker_repository.ts";

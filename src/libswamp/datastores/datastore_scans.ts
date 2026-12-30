@@ -17,7 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { staysInCheckout } from "../../infrastructure/persistence/checkout_run_logs.ts";
 import { join } from "@std/path";
 import type { Namespace } from "../../domain/data/namespace.ts";
 import {
@@ -30,6 +29,7 @@ import {
   isCustomDatastoreConfig,
 } from "../../domain/datastore/datastore_config.ts";
 import { v3RenameTraces } from "../../infrastructure/datastore_v3/stray_rename_markers.ts";
+import { staysInCheckout } from "../../infrastructure/persistence/checkout_run_logs.ts";
 import { dirHasFiles } from "../../infrastructure/persistence/directory_merge.ts";
 import type {
   CatalogDataName,

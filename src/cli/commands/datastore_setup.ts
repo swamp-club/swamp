@@ -96,8 +96,9 @@ export async function cacheOfUnresolvedDatastore(
       `The current datastore could not be opened, and this repository has ` +
         `more than one local cache (${caches.join(", ")}), so setup cannot ` +
         `tell which one holds its records. Nothing was changed. Install the ` +
-        `current datastore's extension and run setup again, or leave the ` +
-        `records there with --skip-migration.`,
+        `current datastore's extension and run setup again. To leave the ` +
+        `records there, run 'swamp datastore setup filesystem' with ` +
+        `--skip-migration.`,
     );
   }
   return caches.length === 1 ? caches[0] : defaultCacheDirectory(repoId);

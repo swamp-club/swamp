@@ -24,13 +24,16 @@ import { datastoreLocationKey } from "../../domain/datastore/datastore_target.ts
 import { redactSensitiveValues } from "../../domain/models/sensitive_field_extractor.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
+import { dirHasFiles } from "./directory_merge.ts";
 import { getSwampDataDir } from "./paths.ts";
 
 const logger = getSwampLogger(["datastore", "cache"]);
 
 export interface CacheDirectory {
   readonly path: string;
-  /** the default directory, when another datastore's cache holds it */
+  /** this datastore had no cache here yet */
+  readonly isNew?: true;
+  /** the default directory, when it holds another datastore's cache */
   readonly heldByAnother?: string;
 }
 
@@ -46,12 +49,10 @@ export function cacheLocationOf(
   );
 }
 
-/** every repository's cache lived here before a cache was tied to a datastore */
 export function defaultCacheDirectory(repoId: string | undefined): string {
   return join(getSwampDataDir(), "repos", repoId ?? "unknown");
 }
 
-/** whether the directory's name carries the datastore it belongs to */
 export function isNamedForDatastore(directory: string): boolean {
   return /-[0-9a-f]{16}$/.test(directory);
 }
@@ -62,9 +63,9 @@ function ownerRecordPath(directory: string): string {
 }
 
 /**
- * the directory for this repository's cache of one datastore. Sync bookkeeping
- * read against another remote skips its records or takes local ones for a
- * peer's deletions, so two locations never share a directory. Writes nothing.
+ * Sync bookkeeping read against another remote skips its records or takes local
+ * ones for a peer's deletions, so two locations never share a directory: one
+ * with an owner is no one else's, not even once deleted. Writes nothing.
  */
 export async function pickCacheDirectory(
   repoId: string | undefined,
@@ -75,8 +76,12 @@ export async function pickCacheDirectory(
   const owner = await readOwner(shared);
   if (owner === location) return { path: shared };
   if (await exists(own)) return { path: own };
-  if (owner === undefined || !await exists(shared)) return { path: shared };
-  return { path: own, heldByAnother: shared };
+  if (owner === undefined) return { path: shared };
+  return {
+    path: own,
+    isNew: true,
+    ...(await holdsFiles(shared) ? { heldByAnother: shared } : {}),
+  };
 }
 
 /**
@@ -86,37 +91,37 @@ export async function pickCacheDirectory(
 export async function claimCacheDirectory(
   repoId: string | undefined,
   location: string,
-): Promise<CacheDirectory & { readonly created: boolean }> {
-  let picked = await pickCacheDirectory(repoId, location);
+): Promise<CacheDirectory> {
+  const picked = await pickCacheDirectory(repoId, location);
   try {
-    const shared = defaultCacheDirectory(repoId);
+    await ensureDir(picked.path);
     if (
-      picked.path === shared && await readOwner(shared) !== location &&
-      !await recordOwner(shared, location)
+      picked.path === defaultCacheDirectory(repoId) &&
+      !await recordOwner(picked.path, location)
     ) {
-      picked = await pickCacheDirectory(repoId, location);
+      const own = await pickCacheDirectory(repoId, location);
+      await ensureDir(own.path);
+      return own;
     }
-    return { ...picked, created: await makeDirectory(picked.path) };
   } catch (error) {
     logger.debug`Could not claim the cache directory ${picked.path}: ${error}`;
-    return { ...picked, created: false };
   }
+  return picked;
 }
 
-/** other caches of the repository, for a caller that cannot tell which is meant */
+/** every cache directory of the repository that holds files */
 export async function cacheDirectoriesOf(
   repoId: string,
 ): Promise<string[]> {
-  const shared = defaultCacheDirectory(repoId);
+  const parent = dirname(defaultCacheDirectory(repoId));
   const found: string[] = [];
   try {
-    for await (const entry of Deno.readDir(dirname(shared))) {
-      if (entry.isFile) continue;
-      const suffix = entry.name.startsWith(repoId)
-        ? entry.name.slice(repoId.length)
-        : undefined;
-      if (suffix !== undefined && /^(-[0-9a-f]{16})?$/.test(suffix)) {
-        found.push(join(dirname(shared), entry.name));
+    for await (const entry of Deno.readDir(parent)) {
+      if (entry.isFile || !entry.name.startsWith(repoId)) continue;
+      const suffix = entry.name.slice(repoId.length);
+      const path = join(parent, entry.name);
+      if (/^(-[0-9a-f]{16})?$/.test(suffix) && await holdsFiles(path)) {
+        found.push(path);
       }
     }
   } catch (error) {
@@ -125,8 +130,18 @@ export async function cacheDirectoriesOf(
   return found.sort();
 }
 
-/** matches no datastore, so a move that dies half-way leaves no cache trusted */
+/** a directory that cannot be read may hold something */
+export async function holdsFiles(directory: string): Promise<boolean> {
+  try {
+    return await dirHasFiles(directory);
+  } catch (error) {
+    return !(error instanceof Deno.errors.NotFound);
+  }
+}
+
+// neither matches a datastore, so a directory marked so is trusted by none
 const CHANGING_HANDS = "moving";
+const UNREADABLE = "unreadable";
 
 export interface CacheHandOver {
   /** once the new datastore's cache is in place */
@@ -164,36 +179,34 @@ function ownerRecord(location: string): string {
   return JSON.stringify({ version: 1, location }) + "\n";
 }
 
-/** false when another process recorded a different datastore first */
+/** records the first owner only; false when the directory is another's */
 async function recordOwner(
   directory: string,
   location: string,
 ): Promise<boolean> {
   const path = ownerRecordPath(directory);
-  const content = ownerRecord(location);
-  await ensureDir(dirname(path));
-  const before = await readOwner(directory);
-  if (before === undefined) {
-    const temp = `${path}.${crypto.randomUUID()}.tmp`;
+  const temp = `${path}.${crypto.randomUUID()}.tmp`;
+  if (await readOwner(directory) === undefined) {
     try {
-      await Deno.writeTextFile(temp, content);
+      await Deno.writeTextFile(temp, ownerRecord(location));
       // a link appears whole and never replaces another process's record
       await Deno.link(temp, path);
-      return true;
     } catch (error) {
-      if (error instanceof Deno.errors.AlreadyExists) {
-        const winner = await readOwner(directory);
-        if (winner !== undefined) return winner === location;
+      if (!(error instanceof Deno.errors.AlreadyExists)) {
+        // a filesystem without hard links
+        await Deno.writeTextFile(path, ownerRecord(location), {
+          createNew: true,
+        }).catch((failure) => {
+          if (!(failure instanceof Deno.errors.AlreadyExists)) throw failure;
+        });
       }
     } finally {
       await Deno.remove(temp).catch(() => {});
     }
   }
-  await atomicWriteTextFile(path, content);
-  return true;
+  return await readOwner(directory) === location;
 }
 
-/** a record that cannot be read as one counts as none */
 async function readOwner(directory: string): Promise<string | undefined> {
   try {
     const parsed: unknown = JSON.parse(
@@ -202,20 +215,9 @@ async function readOwner(directory: string): Promise<string | undefined> {
     return typeof parsed === "object" && parsed !== null &&
         "location" in parsed && typeof parsed.location === "string"
       ? parsed.location
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function makeDirectory(path: string): Promise<boolean> {
-  await ensureDir(dirname(path));
-  try {
-    await Deno.mkdir(path);
-    return true;
+      : UNREADABLE;
   } catch (error) {
-    if (error instanceof Deno.errors.AlreadyExists) return false;
-    throw error;
+    return error instanceof Deno.errors.NotFound ? undefined : UNREADABLE;
   }
 }
 
@@ -223,8 +225,7 @@ async function exists(path: string): Promise<boolean> {
   try {
     await Deno.stat(path);
     return true;
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
-    throw error;
+  } catch {
+    return false;
   }
 }

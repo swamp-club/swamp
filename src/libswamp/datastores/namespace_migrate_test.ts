@@ -967,7 +967,6 @@ Deno.test("datastoreNamespaceMigrate: counts the run logs that left the namespac
         fileCount: path === stranded ? held : 0,
         totalBytes: 0,
       }),
-    // the checkout gained one of the three since they were counted
     mergeDirInto: () => {
       held = 1;
       return Promise.resolve({

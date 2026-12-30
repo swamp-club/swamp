@@ -14267,6 +14267,10 @@ and a different one makes local records look like a peer's deletions
   beside it in `{repoId}.datastore.json`. A cache from before the record is taken
   as the current datastore's, so an upgrade downloads nothing. If its bookkeeping
   was already another bucket's, nothing can tell: delete the cache.
+- Only a directory with no record can be claimed, by one exclusive create. An owned
+  directory stays its owner's even once deleted, and one whose record is damaged or
+  marks an unfinished move is trusted by no datastore. So processes that start at
+  once on different datastores never share one.
 - Any other datastore uses `~/.swamp/repos/{repoId}-{hash}/`. It starts empty, as
   on a new machine, and a warning names the older cache, which is left alone: a
   running serve may be using it, and it may hold changes never pushed.

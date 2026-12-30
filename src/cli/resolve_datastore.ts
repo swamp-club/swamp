@@ -150,13 +150,13 @@ async function repoCachePath(
   if (options?.claimCache === false) {
     return (await pickCacheDirectory(repoId, location)).path;
   }
-  const { path, created, heldByAnother } = await claimCacheDirectory(
+  const { path, isNew, heldByAnother } = await claimCacheDirectory(
     repoId,
     location,
   );
-  if (created && heldByAnother !== undefined) {
+  if (isNew && heldByAnother !== undefined) {
     logger
-      .warn`This repository now uses another datastore than its local cache ${heldByAnother} holds, so it has a new, empty cache. Run 'swamp datastore sync --pull' to fill it. The old cache is kept, and may hold changes that were never pushed.`;
+      .warn`This repository's datastore changed, so it now has a new, empty local cache. Run 'swamp datastore sync --pull' to fill it. The previous datastore's cache is kept at ${heldByAnother} and may hold changes that were never pushed.`;
   }
   return path;
 }
