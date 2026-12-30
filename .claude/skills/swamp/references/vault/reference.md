@@ -429,6 +429,10 @@ Any other vault value, such as a region or a port, is stored as written, and
 the argument or the resource field `sensitive` in the type, run the method
 again, then delete the earlier versions and rotate the secret.
 
+A masked value is found inside JSON text too, however deeply nested, but not
+once encoded another way, such as base64. If masking part of a field would break
+the JSON it holds, the whole field becomes `***`.
+
 A run's own output masks every vault value it read, so `***` in
 `dataArtifacts[].attributes`, a step's `outputs` or a report does not mean `***`
 was stored; `swamp data get` shows what was. A masked number becomes text. Each

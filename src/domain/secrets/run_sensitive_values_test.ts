@@ -379,3 +379,34 @@ Deno.test("RunSensitiveValues.maskedForDisplay: a value recorded after a mask ca
     "*** first-literal",
   );
 });
+
+Deno.test("RunSensitiveValues: a value escaped more than once is masked, stood in for and found", () => {
+  for (const secret of ['Kq"Kq', "Kq\nKq", "Kq\\Kq", 'Kq"\\\nKq']) {
+    const values = new RunSensitiveValues();
+    values.addSecret(secret, source);
+    const twice = (value: string) =>
+      JSON.stringify({ b: JSON.stringify({ s: value }) });
+    const text = twice(secret);
+    const standIn = twice("sensitive-prod-vault.db-password");
+    assertEquals(values.masked({ text }), { text: twice("***") });
+    assertEquals(values.maskedForDisplay([text]), [twice("***")]);
+    assertEquals(values.withPlaceholders(text), standIn);
+    assertEquals({ ...values.withPlaceholdersDeep({ text }) as object }, {
+      text: standIn,
+    });
+    assertEquals({ ...values.tagsWithPlaceholders({ text }) }, {
+      text: standIn,
+    });
+    assertEquals(values.occursIn(text), true);
+    assertEquals(values.withRecordedReplaced(text, () => "x"), twice("x"));
+  }
+});
+
+Deno.test("RunSensitiveValues.masked: a field whose JSON the mask would break is hidden whole", () => {
+  const values = new RunSensitiveValues();
+  values.addSecret("Kq\\", source);
+  assertEquals(values.masked([JSON.stringify({ s: 'Kq\\"x' }), "Kq\\ y"]), [
+    "***",
+    "*** y",
+  ]);
+});

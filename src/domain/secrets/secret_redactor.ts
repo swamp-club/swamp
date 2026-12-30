@@ -22,9 +22,11 @@ import {
   SENTINEL_MARK,
   SENTINEL_SOURCE,
 } from "../vaults/secret_bag_registry.ts";
+import { maskedField } from "./masked_field.ts";
+import { SecretPattern, unescapedOnce } from "./secret_pattern.ts";
 
 export class SecretRedactor {
-  private secrets: Set<string> = new Set();
+  private readonly secrets = new Map<string, SecretPattern>();
   private logOnly?: SecretRedactor;
   private shownOnly?: SecretRedactor;
   private readonly containers = new WeakSet<object>();
@@ -83,9 +85,14 @@ export class SecretRedactor {
 
   /** the shown-only values that text holds, for one writer to mask itself */
   shownSecretsIn(text: string): string[] {
-    return [...this.shownOnly?.secrets ?? []].filter((form) =>
-      text.includes(form)
-    );
+    return [...this.shownOnly?.secrets.values() ?? []]
+      .filter((secret) => secret.occursIn(text))
+      .map(({ value }) => value);
+  }
+
+  /** redactStored for one field, whose JSON text stays readable or is masked whole */
+  redactStoredField(text: string): string {
+    return maskedField(text, this.redactStored(text));
   }
 
   isStoredSecret(text: string): boolean {
@@ -108,13 +115,14 @@ export class SecretRedactor {
       return shown.has(String(value)) && !this.secrets.has(String(value));
     }
     const holds = (text: string) => {
-      for (const form of shown) if (text.includes(form)) return true;
+      for (const secret of shown.values()) {
+        if (secret.occursIn(text)) return true;
+      }
       return false;
     };
     return holds(value) && holds(this.redactStored(value));
   }
 
-  private readonly indentedSecrets = new Map<string, RegExp>();
   private readonly sentinels = new Set<SecretBagRegistry>();
   private readonly sentinelPattern = new RegExp(SENTINEL_SOURCE, "g");
 
@@ -141,54 +149,25 @@ export class SecretRedactor {
   }
 
   /**
-   * values under 3 characters are ignored to avoid false positives; the
-   * CRLF-normalised form is also registered because captured PowerShell output
-   * is normalised before redaction
+   * values under 3 characters are ignored to avoid false positives. Also
+   * registered: the CRLF-normalised form, as captured PowerShell output is
+   * normalised before redaction, and the unescaped form, as a method may decode
+   * a key kept on one line
    */
   addSecret(value: string): void {
     if (value.length < 3) return;
-    this.addForm(value);
-    const lineEndingsNormalised = value.replace(/\r(?=\n|$)/g, "");
-    if (
-      lineEndingsNormalised !== value && lineEndingsNormalised.length >= 3
-    ) {
-      this.addForm(lineEndingsNormalised);
-    }
+    for (
+      const form of [
+        value,
+        value.replace(/\r(?=\n|$)/g, ""),
+        unescapedOnce(value),
+      ]
+    ) if (form.length >= 3) this.addForm(form);
   }
 
   private addForm(value: string): void {
-    this.secrets.add(value);
-    if (value.includes("\n")) {
-      // Nested Error inspection indents the raw message/stack at every line.
-      // Permit that added horizontal whitespace without matching fragments of
-      // a secret on their own or changing the original value.
-      this.indentedSecrets.set(
-        value,
-        new RegExp(
-          value.split("\n").map((line) =>
-            line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-          ).join("\n[\\t ]*"),
-          "g",
-        ),
-      );
-    }
-    const jsonEscaped = JSON.stringify(value).slice(1, -1);
-    if (jsonEscaped !== value) {
-      this.secrets.add(jsonEscaped);
-    }
-    // LogTape and console.dir inspect strings instead of JSON-encoding them.
-    // Inspection can choose any quote style and uses escapes such as \x00.
-    // Enclosing text can change the chosen quotes, so register all styles.
-    const inspected = Deno.inspect(value, {
-      colors: false,
-      strAbbreviateSize: Infinity,
-      breakLength: Infinity,
-    });
-    const quote = inspected[0];
-    const body = inspected.slice(1, -1).replaceAll(`\\${quote}`, quote);
-    this.secrets.add(body);
-    for (const delimiter of ['"', "'", "`", "${"]) {
-      this.secrets.add(body.replaceAll(delimiter, `\\${delimiter}`));
+    if (!this.secrets.has(value)) {
+      this.secrets.set(value, new SecretPattern(value));
     }
   }
 
@@ -212,19 +191,12 @@ export class SecretRedactor {
       );
     }
     if (this.secrets.size > 0 || extras.some((extra) => extra?.secrets.size)) {
-      const sorted = Array.from(this.secrets);
+      const sorted = [...this.secrets.values()];
       for (const extra of extras) {
-        for (const form of extra?.secrets ?? []) sorted.push(form);
+        for (const secret of extra?.secrets.values() ?? []) sorted.push(secret);
       }
-      sorted.sort((a, b) => b.length - a.length);
-      for (const secret of sorted) {
-        let indented = this.indentedSecrets.get(secret);
-        for (const extra of extras) {
-          indented ??= extra?.indentedSecrets.get(secret);
-        }
-        if (indented) result = result.replace(indented, "***");
-        result = result.split(secret).join("***");
-      }
+      sorted.sort((a, b) => b.value.length - a.value.length);
+      for (const secret of sorted) result = secret.replaceIn(result, "***");
     }
     return result;
   }
@@ -239,7 +211,9 @@ export class SecretRedactor {
   }
 
   private maskedShown(value: unknown): unknown {
-    if (typeof value === "string") return this.redact(value);
+    if (typeof value === "string") {
+      return maskedField(value, this.redact(value));
+    }
     if (typeof value === "number") {
       return this.isSecret(String(value)) ? "***" : value;
     }

@@ -1286,6 +1286,9 @@ function redactOutsideVaultReferences(
   // The JSON shape, so dates and toJSON behave as they do in the bytes
   // that will be persisted.
   const shape: unknown = JSON.parse(JSON.stringify(data));
+  const references = writtenReferences(data, vaultedPaths, sensitiveOutput);
+  const redactText = (text: string): string =>
+    references.has(text) ? text : redactor.redactStoredField(text);
   // Text redaction also changes property names. Refuse sibling names that
   // would collide, rather than let a later name choose an unvaulted value
   // for a tagged field.
@@ -1296,7 +1299,7 @@ function redactOutsideVaultReferences(
       } else if (value !== null && typeof value === "object") {
         const names = new Set<string>();
         for (const [key, child] of Object.entries(value)) {
-          const name = redactor.redactStored(JSON.stringify(key));
+          const name = redactText(key);
           if (names.has(name)) {
             throw new Error(
               "Cannot persist sensitive data: redaction would merge object property names. Use distinct names that contain no secrets.",
@@ -1309,20 +1312,6 @@ function redactOutsideVaultReferences(
     };
     checkKeys(shape);
   }
-  const references = writtenReferences(data, vaultedPaths, sensitiveOutput);
-  const redactText = (text: string): string => {
-    if (references.has(text)) return text;
-    const literal = JSON.stringify(text);
-    const redacted = redactor.redactStored(literal);
-    if (redacted === literal) return text;
-    try {
-      const value: unknown = JSON.parse(redacted);
-      if (typeof value === "string") return value;
-    } catch {
-      // The mask took part of the literal's quoting or an escape.
-    }
-    return "***";
-  };
   const redactNode = (node: unknown): unknown => {
     if (typeof node === "string") return redactText(node);
     if (redactor.isStoredSecret(JSON.stringify(node))) return "***";

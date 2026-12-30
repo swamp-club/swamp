@@ -156,13 +156,10 @@ export function forEachNameWithoutSecrets(
   index: number,
   values: RunSensitiveValues,
 ): string {
-  let result = values.withForEachStandIns(name, index);
-  for (const { value } of values.list()) {
-    if (result.includes(value)) {
-      result = result.split(value).join(`sensitive-${index}`);
-    }
-  }
-  return result;
+  return values.withRecordedReplaced(
+    values.withForEachStandIns(name, index),
+    () => `sensitive-${index}`,
+  );
 }
 
 /**

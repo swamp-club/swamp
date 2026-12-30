@@ -19,13 +19,14 @@
 
 import {
   isIssuedEntry,
-  jsonEscaped,
   type RegistryEntry,
   SecretBagRegistry,
   type SecretReference,
   SENTINEL_MARK,
   SENTINEL_SOURCE,
 } from "../vaults/secret_bag_registry.ts";
+import { maskedField } from "./masked_field.ts";
+import { SecretPattern } from "./secret_pattern.ts";
 import type { SecretRedactor } from "./secret_redactor.ts";
 
 const SENTINEL_PATTERN = new RegExp(SENTINEL_SOURCE, "g");
@@ -104,6 +105,7 @@ export class RunSensitiveValues implements SecretSink, UnreadReferenceLookup {
   private readonly entries = new Map<string, SecretSource>();
   private readonly unread = new Map<string, UnreadSensitiveReference>();
   private readonly displayLiterals = new Set<string>();
+  private readonly patterns = new Map<string, SecretPattern>();
   private sorted: SensitiveEntry[] | undefined;
   private maskedSecrets: MaskList | undefined;
   private displaySecrets: MaskList | undefined;
@@ -201,9 +203,27 @@ export class RunSensitiveValues implements SecretSink, UnreadReferenceLookup {
     return this.entries.get(value);
   }
 
+  private patternOf(value: string): SecretPattern {
+    let pattern = this.patterns.get(value);
+    if (!pattern) this.patterns.set(value, pattern = new SecretPattern(value));
+    return pattern;
+  }
+
+  /** every recorded value in text, however escaped, becomes its stand-in */
+  withRecordedReplaced(
+    text: string,
+    standIn: (source: SecretSource) => string,
+  ): string {
+    let result = text;
+    for (const { value, source } of this.list()) {
+      result = this.patternOf(value).replaceIn(result, standIn(source));
+    }
+    return result;
+  }
+
   occursIn(text: string): boolean {
     for (const value of this.entries.keys()) {
-      if (text.includes(value)) return true;
+      if (this.patternOf(value).occursIn(text)) return true;
     }
     return false;
   }
@@ -221,17 +241,15 @@ export class RunSensitiveValues implements SecretSink, UnreadReferenceLookup {
   withPlaceholders(text: string): string {
     // Sentinels first: a recorded value that is a fragment of a sentinel
     // must not break the sentinel apart before it is recognised.
-    let result = this.withSentinelStandIns(
+    const result = this.withSentinelStandIns(
       text,
       (entry) =>
         isIssuedEntry(entry) ? this.placeholderFor(entry.reference) : "***",
     );
-    for (const { value, source } of this.list()) {
-      if (result.includes(value)) {
-        result = result.split(value).join(this.placeholderFor(source));
-      }
-    }
-    return result;
+    return this.withRecordedReplaced(
+      result,
+      (source) => this.placeholderFor(source),
+    );
   }
 
   /**
@@ -308,15 +326,12 @@ export class RunSensitiveValues implements SecretSink, UnreadReferenceLookup {
 
   private maskDeep(value: unknown, secrets: MaskList): unknown {
     if (typeof value === "string") {
-      let result = this.withSentinelStandIns(value, () => "***");
+      const text = this.withSentinelStandIns(value, () => "***");
+      let result = text;
       for (const secret of secrets.longestFirst) {
-        if (result.includes(secret)) result = result.split(secret).join("***");
-        const escaped = jsonEscaped(secret);
-        if (escaped !== secret && result.includes(escaped)) {
-          result = result.split(escaped).join("***");
-        }
+        result = this.patternOf(secret).replaceIn(result, "***");
       }
-      return result;
+      return maskedField(text, result);
     }
     if (typeof value === "number") {
       return secrets.all.has(String(value)) ? "***" : value;
