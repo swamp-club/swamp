@@ -75,7 +75,8 @@ class JsonDataPruneRenderer implements Renderer<DataPruneEvent> {
             bytesReclaimed: e.data.bytesReclaimed,
             dryRun: e.data.dryRun,
             reclaimedModels: e.data.reclaimedModels,
-            leftOut: e.data.leftOut ?? [],
+            // absent, not empty, from a serve that never asked whose data it is
+            leftOut: e.data.leftOut,
             walPagesTotal: e.data.walPagesTotal,
             walPagesCheckpointed: e.data.walPagesCheckpointed,
           },

@@ -18,7 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { prunedByOlderServe } from "./data_prune.ts";
+import type { DataPruneData } from "../../libswamp/data/prune.ts";
+import { createDataPruneRenderer, prunedByOlderServe } from "./data_prune.ts";
 
 Deno.test("data prune: a serve that does not say what it left out is warned about when it pruned something (swamp-club#6615)", () => {
   assertStringIncludes(
@@ -34,4 +35,23 @@ Deno.test("data prune: a serve that does not say what it left out is warned abou
     prunedByOlderServe({ modelsReclaimed: 2, leftOut: [] }),
     undefined,
   );
+});
+
+Deno.test("data prune JSON: what was left out is absent, not empty, when an older serve did not say (swamp-club#6615)", () => {
+  const printed = (leftOut?: DataPruneData["leftOut"]) => {
+    const lines: string[] = [];
+    const original = console.log;
+    console.log = (line: string) => lines.push(line);
+    try {
+      createDataPruneRenderer("json").handlers().completed({
+        kind: "completed",
+        data: { modelsReclaimed: 1, dryRun: true, leftOut } as DataPruneData,
+      });
+    } finally {
+      console.log = original;
+    }
+    return JSON.parse(lines.join("\n"));
+  };
+  assertEquals("leftOut" in printed(), false);
+  assertEquals(printed([]).leftOut, []);
 });
