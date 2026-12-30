@@ -2182,11 +2182,19 @@ export const ModelSearchReplySchema = dataOf(
           "lifecycle_type_unloaded",
           "adopt_not_permitted",
         ]).optional(),
+        pending: z.object({
+          method: text,
+          from: text,
+          to: text,
+          startedAt: text,
+        }).optional(),
       }).optional(),
+      autoCreated: z.literal(true).optional(),
     })),
     // each entry is read on its own, so a newer serve's code never fails the reply
     warnings: z.array(z.unknown()).optional(),
     state: z.array(z.string()).optional(),
+    includesAuto: z.literal(true).optional(),
   })),
 );
 

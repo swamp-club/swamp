@@ -27,6 +27,7 @@ import {
   type CommandSurface,
   DEFAULT_COMMAND_SURFACE,
   surfaceNounCapitalized,
+  surfaceNounPlural,
 } from "../../presentation/command_surface.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -62,6 +63,7 @@ import {
 import { modelRegistry } from "../../domain/models/model.ts";
 import {
   createLifecycleStatesDeps,
+  lifecycleTypes,
   lookUpLifecycleStates,
 } from "../../libswamp/models/lifecycle_states.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
@@ -99,7 +101,9 @@ async function createModelFetchPreview(
 
   return async (item: ModelSearchItem): Promise<ModelGetData> => {
     let result: ModelGetData | undefined;
-    await consumeStream(modelGet(libCtx, getDeps, item.name), {
+    // a name is looked up under models/ first, whatever the type
+    const idOrName = item.autoCreated ? item.id : item.name;
+    await consumeStream(modelGet(libCtx, getDeps, idOrName), {
       resolving: () => {},
       completed: (e) => {
         result = e.data;
@@ -202,12 +206,38 @@ export function stateSearchInput(
   return { state: states, adopt };
 }
 
+function refuseAutoAcrossWorkspaces(options: AnyOptions): void {
+  if (
+    options.auto === true &&
+    (options.allWorkspaces === true || options.workspace !== undefined)
+  ) {
+    throw new UserError(
+      "--auto cannot be combined with --all-workspaces or --workspace yet: it searches this repo only.",
+    );
+  }
+}
+
+/** nothing for a search by state, which always includes them */
+function autoLeftOutNote(
+  options: AnyOptions,
+  surface: CommandSurface,
+): { leftOutNote?: string } {
+  if (options.auto === true || options.state !== undefined) return {};
+  return {
+    leftOutNote: `Not searched: ${
+      surfaceNounPlural(surface)
+    } created by running a type; --auto includes them`,
+  };
+}
+
 export async function modelSearchAction(
   options: AnyOptions,
   query?: string,
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
 ): Promise<void> {
   const stateFilter = stateSearchInput(options);
+  refuseAutoAcrossWorkspaces(options);
+  const includeAuto = options.auto === true;
   if (options.allWorkspaces === true || options.workspace !== undefined) {
     await crossWorkspaceSearchAction(options, query, surface);
     return;
@@ -229,6 +259,7 @@ export async function modelSearchAction(
           query,
           includeInternal,
           ...(stateFilter === undefined ? {} : stateFilter),
+          ...(includeAuto ? { includeAuto } : {}),
         },
       },
       ModelSearchReplySchema,
@@ -239,12 +270,28 @@ export async function modelSearchAction(
         `The server at ${server} does not support --state: upgrade its swamp.`,
       );
     }
+    if (includeAuto && response.data.includesAuto === undefined) {
+      throw new UserError(
+        `The server at ${server} does not support --auto: upgrade its swamp.`,
+      );
+    }
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelSearchRenderer(
       searchOutputMode(ctx).mode,
       {},
       surface,
-      { interactive: false, remote: true },
+      {
+        interactive: false,
+        remote: true,
+        ...(stateFilter !== undefined &&
+            response.data.includesAuto === undefined
+          ? {
+            leftOutNote: `The server at ${server} leaves out ${
+              surfaceNounPlural(surface)
+            } created by running a type: upgrade its swamp to include them`,
+          }
+          : autoLeftOutNote(options, surface)),
+      },
     );
     await renderer.handlers().completed({
       kind: "completed",
@@ -264,6 +311,18 @@ export async function modelSearchAction(
 
   const deps: ModelSearchDeps = {
     findAllGlobal: () => repoContext.definitionRepo.findAllGlobal(),
+    findAutoDefinitions: (scope) =>
+      repoContext.definitionRepo.findAutoDefinitions(
+        scope === "all" ? undefined : lifecycleTypes(),
+      ),
+    // read from definitions: a folder may hold only a file no listing accepts
+    autoTypesNotInstalled: async () => {
+      const missing = (await repoContext.definitionRepo
+        .findAutoDefinitionTypes()).filter((type) => !modelRegistry.has(type));
+      const found = await repoContext.definitionRepo
+        .findAutoDefinitions(missing);
+      return [...new Set(found.map(({ type }) => type.normalized))];
+    },
     isInternalType: (type: string) => modelRegistry.isInternal(type),
     currentWorkspace: createCurrentWorkspaceLookup(repoDir),
     registeredWorkspaceNames: createRegisteredWorkspaceNamesLookup(),
@@ -285,13 +344,17 @@ export async function modelSearchAction(
     effectiveMode,
     await createModelSearchFetchers(repoContext.definitionRepo, surface),
     surface,
-    picker ? { pickerQuery: query ?? "" } : { interactive: false },
+    {
+      ...(picker ? { pickerQuery: query ?? "" } : { interactive: false }),
+      ...autoLeftOutNote(options, surface),
+    },
   );
   await consumeStream(
     modelSearch(libCtx, deps, {
       query: picker ? undefined : query,
       scopeQuery: query,
       includeInternal,
+      includeAuto,
       ...(stateFilter ?? {}),
     }),
     renderer.handlers(),
@@ -340,6 +403,10 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
       .example("Filter by tag", `${syntax.invocation} aws tag:env=prod`)
       .example("Include internal types", `${syntax.invocation} --all`)
       .example(
+        `Include ${syntax.surface}s created by running a type`,
+        `${syntax.invocation} --auto`,
+      )
+      .example(
         "Search every registered workspace",
         `${syntax.invocation} aws --all-workspaces`,
       )
@@ -357,6 +424,10 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
         "Repository directory (env: SWAMP_REPO_DIR)",
       )
       .option("--all", `Include internal ${syntax.surface} types`)
+      .option(
+        "--auto",
+        `Include ${syntax.surface}s created by running a type; --state always does`,
+      )
       .option(
         "--all-workspaces",
         "Search every registered workspace instead of this repo",

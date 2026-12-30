@@ -168,6 +168,7 @@ async function found(repo: Repo, type: ModelType, definition: Definition) {
     findAllByIdGlobal: all(await defs.findAllByIdGlobal(id)),
     findAll: has(await auto.findAll(type)),
     findAllIncludingAuto: has(await defs.findAllIncludingAuto(type)),
+    findAutoDefinitions: all(await defs.findAutoDefinitions([type])),
     findAllGlobal: all(await auto.findAllGlobal()),
     findAllIncludingAutoGlobal: all(await defs.findAllIncludingAutoGlobal()),
     snapshotById: (await (await defs.snapshotById()).find(type, id)) !== null,

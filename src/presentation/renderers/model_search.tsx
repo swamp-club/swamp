@@ -120,6 +120,8 @@ export type ModelSearchRenderer = SearchRenderer<
 export interface ModelSearchRendererOptions extends SearchRendererOptions {
   /** the picker's starting input, for results not already filtered by it */
   pickerQuery?: string;
+  /** what this search left out, printed in log mode; JSON never carries it */
+  leftOutNote?: string;
 }
 
 // ids are UUIDs, which most hex-letter queries match as a subsequence
@@ -178,6 +180,7 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
                 results: filtered,
                 warnings: searchScopeWarningsJson(e.data.warnings, this.place),
                 ...(e.data.state === undefined ? {} : { state: e.data.state }),
+                ...(e.data.includesAuto ? { includesAuto: true } : {}),
               },
               null,
               2,
@@ -213,6 +216,7 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
               results,
               warnings: searchScopeWarningsJson(e.data.warnings, this.place),
               ...(e.data.state === undefined ? {} : { state: e.data.state }),
+              ...(e.data.includesAuto ? { includesAuto: true } : {}),
             },
             null,
             2,
@@ -231,12 +235,15 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
   private readonly fetchPreview: ModelPreviewFetcher | undefined;
   private readonly surface: CommandSurface;
   private readonly pickerQuery: string | undefined;
+  private readonly leftOutNote: string | undefined;
 
   constructor(
     fetchPreview: ModelPreviewFetcher | undefined,
     surface: CommandSurface,
     pickerQuery: string | undefined,
+    leftOutNote: string | undefined,
   ) {
+    this.leftOutNote = leftOutNote;
     this.fetchPreview = fetchPreview;
     this.surface = surface;
     this.pickerQuery = pickerQuery;
@@ -279,6 +286,7 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
         }
         // the picker owns the alternate screen, so warnings go to scrollback after it
         writeSearchScopeWarnings(e.data.warnings);
+        writeLeftOutNote(this.leftOutNote);
       },
       error: (e) => {
         throw carryModelWording(e.error, new UserError(e.error.message));
@@ -330,6 +338,7 @@ export function createModelSearchRenderer(
               e.data.warnings,
               options.remote ? "server" : "local",
             ),
+          afterList: () => writeLeftOutNote(options.leftOutNote),
           toError: (error) =>
             carryModelWording(error, new UserError(error.message)),
         });
@@ -338,8 +347,17 @@ export function createModelSearchRenderer(
         fetchers.preview,
         surface,
         options.pickerQuery,
+        options.leftOutNote,
       );
   }
+}
+
+function writeLeftOutNote(note: string | undefined): void {
+  if (note !== undefined) writeOutput(dim(note));
+}
+
+function autoCreatedText(item: ModelSearchItem): string {
+  return item.autoCreated ? " (auto)" : "";
 }
 
 /** the state a filtered row shows; empty when the search was not filtered by state */
@@ -347,7 +365,13 @@ export function modelSearchStateText(item: ModelSearchStateItem): string {
   const lifecycle = item.lifecycle;
   if (lifecycle === undefined) return "";
   if (lifecycle.state === null) {
-    return `state: unknown (${esc(lifecycle.reason ?? "")})`;
+    const pending = lifecycle.pending;
+    return `state: unknown (${esc(lifecycle.reason ?? "")})` +
+      (pending === undefined
+        ? ""
+        : ` ${esc(pending.method)} started ${
+          esc(pending.startedAt)
+        }; a run may still be in progress`);
   }
   return `state: ${esc(lifecycle.state)}` +
     (lifecycle.reason === "adopt_not_permitted"
@@ -363,7 +387,8 @@ export function renderModelResultLine(
   const state = modelSearchStateText(item);
   return (
     <Text>
-      {esc(item.name)} <Text dimColor>({esc(item.type)})</Text>
+      {esc(item.name)}{" "}
+      <Text dimColor>({esc(item.type)}){autoCreatedText(item)}</Text>
       {state === "" ? null : <Text color="cyan">{` ${state}`}</Text>}
     </Text>
   );
@@ -461,7 +486,7 @@ function renderModelScrollback(
 ): string {
   if (!detail) {
     const state = modelSearchStateText(item);
-    return `${esc(item.name)} (${esc(item.type)})` +
+    return `${esc(item.name)} (${esc(item.type)})${autoCreatedText(item)}` +
       (state === "" ? "" : ` ${state}`);
   }
 

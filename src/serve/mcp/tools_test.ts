@@ -1415,3 +1415,39 @@ Deno.test("workflow decision tools: schemas retain receipt keys and cancel does 
     false,
   );
 });
+
+Deno.test("behavior_search: includeAuto reaches serve's search, and what it left out is worded without a CLI flag", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        query: "",
+        results: [{ name: "a", autoCreated: true }],
+        warnings: [
+          { code: "adopt_left_out_auto", count: 1 },
+          { code: "types_not_installed", types: ["@test/gone"] },
+        ],
+      },
+    },
+  });
+  const result = await tool("behavior_search").run(
+    { includeAuto: true },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent, [{
+    type: "model.search",
+    payload: { includeAuto: true },
+  }]);
+  assertEquals(result.structuredContent?.results, [
+    { name: "a", autoCreated: true },
+  ]);
+  assertEquals(
+    (result.structuredContent?.warnings as { message: string }[])
+      .map((warning) => warning.message),
+    [
+      "adopt was not run for 1 behavior created by running a type, so a state shown with no record is the initial one",
+      "Behaviors of these types are left out, because the types are not installed and their states cannot be read: @test/gone",
+    ],
+  );
+});

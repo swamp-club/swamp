@@ -372,7 +372,81 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   async findAllIncludingAuto(type: ModelType): Promise<Definition[]> {
     const primary = await this.findAll(type);
     if (!this.secondaryBaseDir) return primary;
-    const autoDir = this.getTypeDir(type, this.secondaryBaseDir);
+    const auto = await this.unshadowedAutoDefinitions(
+      type,
+      this.secondaryBaseDir,
+      () => Promise.resolve(primary),
+    );
+    await warnUnreadableLeftOut(
+      this.unreadableContent,
+      this.getTypeDir(type, this.secondaryBaseDir),
+    );
+    return [...primary, ...auto];
+  }
+
+  /**
+   * the auto-definitions findAllIncludingAuto lists for each type; without
+   * types, for every type that has one
+   */
+  async findAutoDefinitions(
+    types?: readonly ModelType[],
+  ): Promise<{ definition: Definition; type: ModelType; auto: true }[]> {
+    const autoBaseDir = this.secondaryBaseDir;
+    if (!autoBaseDir) return [];
+    const found: { definition: Definition; type: ModelType; auto: true }[] = [];
+    for (const type of types ?? await this.findAutoDefinitionTypes()) {
+      const auto = await this.unshadowedAutoDefinitions(
+        type,
+        autoBaseDir,
+        // findAllGlobal has already warned about a broken file in models/
+        () => this.scanTypeDir(this.getTypeDir(type), true, false),
+      );
+      for (const definition of auto) {
+        found.push({ definition, type, auto: true });
+      }
+    }
+    for (
+      const dir of types?.map((type) => this.getTypeDir(type, autoBaseDir)) ??
+        [autoBaseDir]
+    ) {
+      await warnUnreadableLeftOut(this.unreadableContent, dir);
+    }
+    return found;
+  }
+
+  /** the types whose folder holds a file, opening none: it may be one no listing accepts */
+  async findAutoDefinitionTypes(): Promise<ModelType[]> {
+    const types: ModelType[] = [];
+    const walk = async (dir: string, segments: string[]): Promise<void> => {
+      let entries: Deno.DirEntry[];
+      try {
+        entries = await readDirSorted(dir);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) return;
+        throw error;
+      }
+      if (
+        segments.length > 0 &&
+        entries.some((entry) => entry.isFile && entry.name.endsWith(".yaml"))
+      ) {
+        types.push(ModelType.create(segments.join("/")));
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory) {
+          await walk(join(dir, entry.name), [...segments, entry.name]);
+        }
+      }
+    };
+    if (this.secondaryBaseDir) await walk(this.secondaryBaseDir, []);
+    return types;
+  }
+
+  // primaryOf runs only when the type has an auto-definition to compare
+  private async unshadowedAutoDefinitions(
+    type: ModelType,
+    autoBaseDir: string,
+    primaryOf: () => Promise<Definition[]>,
+  ): Promise<Definition[]> {
     const scan = startDiagnosticPhase("definition_scan", {
       "swamp.diagnostic.scan_root": "auto",
       "swamp.diagnostic.scan_strategy": "full_listing",
@@ -382,14 +456,17 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     try {
       // no recorded paths: an auto-definition must never become where findById
       // looks ahead of a primary one with the same id
-      auto = await scan.run(() => this.scanTypeDir(autoDir, false));
+      auto = await scan.run(() =>
+        this.scanTypeDir(this.getTypeDir(type, autoBaseDir), false)
+      );
       scan.tally.add("definitions", auto.length);
       scan.end();
     } catch (error) {
       scan.fail(error);
       throw error;
     }
-    await warnUnreadableLeftOut(this.unreadableContent, autoDir);
+    if (auto.length === 0) return [];
+    const primary = await primaryOf();
     const primaryIds = new Set<string>(primary.map((d) => d.id));
     const primaryNames = new Set(primary.map((d) => d.name));
     const unshadowed = auto.filter((d) =>
@@ -412,12 +489,13 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       const answered = await this.findById(type, d.id as DefinitionId);
       if (answered && !primaryNames.has(answered.name)) listed.push(answered);
     }
-    return [...primary, ...listed];
+    return listed;
   }
 
   private async scanTypeDir(
     dir: string,
     primary: boolean,
+    warn = true,
   ): Promise<Definition[]> {
     const definitions: Definition[] = [];
 
@@ -437,7 +515,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
             const data = await this.readFound(path);
             if (data === undefined) continue;
             if (data === null) {
-              warnEmptyDefinitionFile(path);
+              if (warn) warnEmptyDefinitionFile(path);
               continue;
             }
             const definition = Definition.fromData(data);
@@ -459,6 +537,9 @@ export class YamlDefinitionRepository implements DefinitionRepository {
                 [path, ...errorPaths(error)],
               );
             }
+            // retention or a delete took it since the folder was listed
+            if (!primary && error instanceof Deno.errors.NotFound) continue;
+            if (!warn) continue;
             currentDiagnosticTally().add("broken_files");
             const msg = error instanceof Error ? error.message : String(error);
             logger.warn`Skipping broken definition file ${path}: ${msg}`;
@@ -1180,7 +1261,14 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     await this.collectAllDefinitions(this.baseDir, [], found, false);
     if (this.secondaryBaseDir) {
       const auto: { definition: Definition; type: ModelType }[] = [];
-      await this.collectAllDefinitions(this.secondaryBaseDir, [], auto, false);
+      await this.collectAllDefinitions(
+        this.secondaryBaseDir,
+        [],
+        auto,
+        false,
+        undefined,
+        true,
+      );
       for (const entry of auto) found.push({ ...entry, auto: true });
       await warnUnreadableLeftOut(
         this.unreadableContent,
@@ -1357,7 +1445,9 @@ export class YamlDefinitionRepository implements DefinitionRepository {
 
   /**
    * `hinted` is given only for the primary directory: each name's first file in
-   * walk order becomes its primary name hint, as findByNameGlobal's walk would
+   * walk order becomes its primary name hint, as findByNameGlobal's walk would.
+   * `goneIsAbsent` is for the auto-definitions, which retention may delete
+   * during the walk
    */
   private async collectAllDefinitions(
     currentDir: string,
@@ -1365,6 +1455,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     results: { definition: Definition; type: ModelType }[],
     recordPaths = true,
     hinted?: Set<string>,
+    goneIsAbsent = false,
   ): Promise<void> {
     try {
       for (const entry of await readDirSorted(currentDir)) {
@@ -1378,6 +1469,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
             pathSegments,
             entry.isSymlink,
             recordPaths,
+            goneIsAbsent && !entry.isSymlink,
           );
           if (found) {
             results.push(found);
@@ -1397,6 +1489,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
             results,
             recordPaths,
             hinted,
+            goneIsAbsent,
           );
         }
       }
@@ -1430,6 +1523,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     pathSegments: string[],
     isSymlink: boolean,
     recordPaths: boolean,
+    goneIsAbsent = false,
   ): Promise<{ definition: Definition; type: ModelType } | null> {
     try {
       if (isSymlink) {
@@ -1467,6 +1561,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           [fullPath, ...errorPaths(error)],
         );
       }
+      if (goneIsAbsent && error instanceof Deno.errors.NotFound) return null;
       currentDiagnosticTally().add("broken_files");
       const msg = error instanceof Error ? error.message : String(error);
       logger.warn`Skipping broken definition file ${fullPath}: ${msg}`;

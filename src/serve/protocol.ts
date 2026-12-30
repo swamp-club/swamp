@@ -402,6 +402,8 @@ export interface DataListPayload {
 export interface ModelSearchPayload {
   query?: string;
   includeInternal?: boolean;
+  /** also behaviors created by running a type; a search by state always does */
+  includeAuto?: boolean;
   /** only behaviors in one of these lifecycle states; experimental */
   state?: string[];
   /** with state, runs adopt where the caller may run the behavior */

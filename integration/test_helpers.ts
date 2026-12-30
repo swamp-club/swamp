@@ -245,3 +245,14 @@ export async function runCliCommand(
     };
   });
 }
+
+/** a search prints JSON unless stdin is a terminal */
+export async function withTerminalStdin<T>(fn: () => Promise<T>): Promise<T> {
+  const original = Deno.stdin.isTerminal;
+  Deno.stdin.isTerminal = () => true;
+  try {
+    return await fn();
+  } finally {
+    Deno.stdin.isTerminal = original;
+  }
+}

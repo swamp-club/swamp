@@ -216,6 +216,8 @@ export const REQUEST_CATALOG: RequestCatalog = {
     args: {
       query: "Words to match. Leave it out to list every behavior.",
       state: "Only behaviors in one of these lifecycle states.",
+      includeAuto:
+        "Also search behaviors created by running a type; a search by state always does.",
     },
     // adopt runs the type's own code
     leaveOut: ["adopt", "includeInternal"],

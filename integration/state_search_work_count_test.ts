@@ -18,6 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import { modelSearchAction } from "../src/cli/commands/model_search.ts";
+import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
+import { captureLog } from "../src/presentation/renderers/search_list_test_helpers.ts";
+import { initializeTestRepo } from "./test_helpers.ts";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
 import { z } from "zod";
@@ -181,6 +185,72 @@ Deno.test("lookUpLifecycleStates: lifecycle-less behaviors cost no reads or type
     modelRegistry.invalidateType(lifecycleType);
     modelRegistry.invalidateType(plainType);
     catalog.close();
+    await Deno.remove(repoDir, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+});
+
+Deno.test("behavior search: plain search opens no auto-definition, --state only those of types that may carry a lifecycle, --auto every one", async () => {
+  const repoDir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-auto-count-" }),
+  );
+  const lifecycleType = ModelType.create(
+    `@test/count-life-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const plainType = ModelType.create(
+    `@test/count-plain-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  register(lifecycleType, true);
+  register(plainType, false);
+  const readTextFile = Deno.readTextFile;
+  try {
+    await initializeTestRepo(repoDir);
+    const { repoContext } = await requireInitializedRepoUnlocked({
+      repoDir,
+      outputMode: "json",
+    });
+    for (const [type, count] of [[lifecycleType, 3], [plainType, 5]] as const) {
+      for (let i = 0; i < count; i++) {
+        await repoContext.autoDefinitionRepo.save(
+          type,
+          Definition.create({ name: `${count}-${i}` }),
+        );
+      }
+    }
+    repoContext.catalogStore.close();
+    const autoDir = join(repoDir, ".swamp", "auto-definitions");
+    const search = async (options: Record<string, unknown>) => {
+      let opened = 0;
+      Deno.readTextFile = (path, readOptions) => {
+        if (String(path).startsWith(autoDir)) opened++;
+        return readTextFile(path, readOptions);
+      };
+      try {
+        const lines = await withMockedEnv(
+          {
+            SWAMP_CONFIG_DIR: join(repoDir, "config"),
+            SWAMP_SERVE_URL: undefined,
+            SWAMP_SERVER_URL: undefined,
+          },
+          () =>
+            captureLog(() =>
+              modelSearchAction({ repoDir, json: true, ...options })
+            ),
+        );
+        const found = JSON.parse(lines.join("\n")).results.length;
+        return { opened, found };
+      } finally {
+        Deno.readTextFile = readTextFile;
+      }
+    };
+
+    assertEquals(await search({}), { opened: 0, found: 0 });
+    assertEquals(await search({ state: "draft" }), { opened: 3, found: 3 });
+    assertEquals(await search({ auto: true }), { opened: 8, found: 8 });
+  } finally {
+    modelRegistry.invalidateType(lifecycleType);
+    modelRegistry.invalidateType(plainType);
     await Deno.remove(repoDir, { recursive: true }).catch((error) => {
       if (Deno.build.os !== "windows") throw error;
     });

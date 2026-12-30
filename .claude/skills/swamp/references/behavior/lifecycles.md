@@ -182,19 +182,28 @@ swamp behavior search --state draft --adopt   # run adopt for behaviors with no 
 swamp behavior search --state unknown         # behaviors whose state cannot be determined
 ```
 
-- Each result carries `lifecycle: { state, noRecord?, reason? }`. A behavior
-  with no `_lifecycle` record is in `initial` (`noRecord: true`), or in its
-  adopted state with `--adopt`.
+- Results include behaviors created by running a type (`autoCreated: true`), so
+  a factory's items are found here. `--adopt` never runs for them
+  (`adopt_left_out_auto` counts them).
+- Each result carries `lifecycle: { state, noRecord?, reason?, pending? }`. A
+  behavior with no `_lifecycle` record is in `initial` (`noRecord: true`), or in
+  its adopted state with `--adopt`.
 - `state: null` means unknown; `reason` is `lifecycle_changed`,
   `lifecycle_invalid`, `lifecycle_transition_lost`, `lifecycle_not_selected` or
   `lifecycle_type_unloaded`, the same codes the gate refuses with.
+- `lifecycle_transition_lost` covers a run still in progress too: search cannot
+  tell them apart. `pending` has the move's `method`, `from`, `to` and
+  `startedAt`. Before `lifecycle set`, check that no run is going.
+- A `types_not_installed` warning means the result is incomplete: install the
+  extensions of the types it names, then search again.
 - A `--state` name no lifecycle in the repo declares returns a warning, not an
   error. Check the spelling against `swamp behavior type describe`.
 - Through serve (`--server`) and MCP `behavior_search`, results include only
   behaviors the principal may read. `--adopt` runs only where the principal may
   run the method; other rows carry `reason: adopt_not_permitted`. Against a
   serve too old for state search, the CLI refuses rather than show an unfiltered
-  list.
+  list. A serve that leaves out behaviors created by running a type is named in
+  a line under the results; in JSON, `includesAuto` is then absent.
 - Plain search reads nothing extra. `--state` reads the `_lifecycle` record of
   each lifecycle behavior, never of behaviors without a lifecycle.
 - `--state` cannot be combined with `--all-workspaces` or `--workspace`.

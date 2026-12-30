@@ -337,6 +337,9 @@ a bump also runs `deno run cli-parity` between the `--no-bundle` and default
 builds of the bumped commit and `deno run bench-startup` on both; see
 [contributing/startup-benchmarks.md](contributing/startup-benchmarks.md).
 
+The behavior search benchmark is in
+[contributing/behavior-search-benchmark.md](contributing/behavior-search-benchmark.md).
+
 ### Commands
 
 ```bash

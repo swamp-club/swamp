@@ -1,7 +1,7 @@
 ---
 audience: maintainer, operator
 enables: [behaviors, serve]
-last-verified: 2026-12-14 @ 96eaf652
+last-verified: 2026-12-30 @ 8a5f07ffe
 ---
 
 # Finding behaviors by lifecycle state
@@ -32,8 +32,14 @@ search reads no lifecycle data and its output is unchanged.
 A behavior whose type has no lifecycle never matches a state. `--state unknown`
 selects behaviors whose type has a lifecycle but whose state cannot be
 determined. In `--json`, such a row carries the reason as a code:
-`lifecycle_changed`, `lifecycle_invalid`, `lifecycle_transition_lost` or
-`not_selected`.
+`lifecycle_changed`, `lifecycle_invalid`, `lifecycle_transition_lost`,
+`lifecycle_not_selected` or `lifecycle_type_unloaded`.
+
+A state search covers the behaviors under `models/` and the auto-definitions,
+the ones running a method by type creates (swamp-club#6152). Their rows carry
+`autoCreated: true`, and log mode marks them `(auto)`. Plain search leaves them
+out unless `--auto` is given, and in log mode says so. See
+[Auto-definitions](#auto-definitions).
 
 A behavior with no record is in its lifecycle's `initial` state, as the gate
 reads it. Its row is marked as having no record. See
@@ -103,6 +109,51 @@ memory:
 No read is added per behavior. A type without a lifecycle is never in the
 candidate set.
 
+## Auto-definitions
+
+A search by state reads the auto-definitions of the types that may carry a
+lifecycle (`ModelRegistry.lifecycleBearingTypes`, bearing and unverified) and no
+others, since no other type can be in a state. `--auto` without a state reads
+every type's. A search with neither opens no file under auto-definitions.
+`YamlDefinitionRepository.findAutoDefinitions` lists them by the rule of
+`findAllIncludingAuto`, which serve's timers and triggers use: a definition
+under `models/` shadows one with its id or name in its type, and of several
+sharing an id the one `findById` answers is listed. So whatever serve can fire a
+timer for is a candidate of a state search. A file retention deletes during the
+scan is left out without a warning.
+
+- **Adopt never runs for them.** With `--adopt`, such a row shows the initial
+  state, marked as having no record, and the warning `adopt_left_out_auto` says
+  how many there are.
+- **Types not installed.** The state of an auto-definition whose type is not
+  installed cannot be read, so the warning `types_not_installed` names those
+  types. The search never looks complete when it is not. The names come
+  from definitions that were read, never from folder names: a folder may hold
+  only a file no listing accepts.
+- **Shared names.** A name is looked up under `models/` first, whatever the
+  type. An auto-definition an older swamp left under the name of a behavior of
+  another type is listed, but `behavior run <name>` reaches the one under
+  `models/`. `doctor datastores` lists such pairs. The picker's preview looks an
+  auto-definition up by its id.
+- **Other workspaces.** `--auto` and `--state` search the current repo only. See
+  [Cross-workspace behavior search](./cross-workspace-behavior-search.md).
+
+The dashboard asks for neither, so its Behaviors page lists `models/` only.
+
+**Measured** on an Apple M5 Max with `scripts/bench_behavior_search_auto.ts`:
+the whole command in seconds, median of 5, warm extension catalog, 5,000
+auto-definitions. In the factory one in 14 is an item with a lifecycle and a
+record. In the worst case all are.
+
+| Search           | Factory | Worst case | Factory, through serve | Worst case, through serve |
+| ---------------- | ------- | ---------- | ---------------------- | ------------------------- |
+| plain            | 0.31    | 0.31       | 0.32                   | 0.32                      |
+| `--state review` | 0.41    | 1.36       | 0.43                   | 1.41                      |
+| `--auto`         | 0.68    | 0.69       | 0.79                   | 0.79                      |
+
+Before, `--state review` took 0.32 and found none of them. A cold catalog adds
+about 0.1 to 0.2.
+
 ## Attached lifecycles
 
 Each candidate, with or without a record, is resolved with
@@ -114,7 +165,7 @@ gate never disagree.
   that lifecycle does not have, shows as `unknown` with `lifecycle_changed`.
 - An attached lifecycle that no longer selects the definition leaves it
   without a lifecycle. If it still has records, it shows as `unknown` with
-  `not_selected`.
+  `lifecycle_not_selected`.
 - A lifecycle that cannot be used shows as `unknown` with `lifecycle_invalid`.
 
 `resolveLifecycle` is in `src/domain/models/lifecycle.ts`.
@@ -143,8 +194,11 @@ The filter sees exactly what `data query` sees:
 - another checkout's transitions once this checkout syncs;
 - on serve, serve's own catalog.
 
-A run in progress may show its pending transition as lost while its body
-runs, as `behavior get` does. The filter takes no lock.
+A run in progress shows its pending transition as lost while its body runs, as
+`behavior get` does. Search cannot tell the two apart: the mark a run leaves is
+held in its own process, which may be on another computer. So such a row carries
+`pending`, the move's `method`, `from`, `to` and `startedAt`, and log mode says a
+run may still be in progress. The filter takes no lock.
 
 ## Adopt
 
@@ -180,15 +234,21 @@ Serve runs a search and then keeps only the behaviors the principal can read
 (`filterByResources` in `src/serve/handlers/model_handlers.ts`). The state
 filter runs inside that readable set. Counts and totals are computed after it.
 So neither a behavior's state nor its existence reaches a principal without
-`read` on it.
+`read` on it. Auto-definitions pass the same filter before the lookup, `adopt`
+and the warnings see them. `types_not_installed` names a type only when the principal
+may read one of its definitions.
+
+A reply that searched auto-definitions carries `includesAuto`. Without it the
+serve is an older one: the CLI refuses `--auto`, and shows a `--state` result
+with a line saying that these behaviors were left out.
 
 `data.query` through serve already authorizes each item by its owning
 behavior. A CEL `data.lifecycleStates` called through serve uses the same
 readable set.
 
-MCP gets the filter as a `state` parameter on its `behavior_search` tool. That
-tool dispatches `model.search`, so the same filtering applies
-(`src/serve/mcp/tools.ts`).
+MCP gets the filter as a `state` parameter on its `behavior_search` tool, and
+`includeAuto` for `--auto`. That tool dispatches `model.search`, so the same
+filtering applies (`src/serve/mcp/tools.ts`).
 
 ## Delivery
 

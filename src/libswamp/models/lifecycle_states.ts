@@ -57,6 +57,11 @@ export interface BehaviorLifecycleState {
   state: string | null;
   noRecord?: true;
   reason?: LifecycleStateReason;
+  /**
+   * with lifecycle_transition_lost, the move that has no record: its run may
+   * still be in progress
+   */
+  pending?: { method: string; from: string; to: string; startedAt: string };
 }
 
 export interface LifecycleStatesDefinition {
@@ -64,6 +69,8 @@ export interface LifecycleStatesDefinition {
   name: string;
   type: string;
   tags: Readonly<Record<string, string>>;
+  /** made by running its type by name; adopt never runs for it */
+  autoCreated?: true;
 }
 
 export interface LifecycleStatesDeps {
@@ -102,6 +109,8 @@ export interface LifecycleStatesResult {
    * the states it would declare are unknown
    */
   undeclared: string[];
+  /** auto-definitions adopt would have run for, had they been in models/ */
+  adoptLeftOut?: number;
 }
 
 export interface LifecycleStatesInput {
@@ -249,6 +258,7 @@ export async function lookUpLifecycleStates(
     reason,
   });
 
+  let adoptLeftOut = 0;
   for (const definition of candidates) {
     const source = sources.get(definition.type)!;
     const k = key(definition.type, definition.id);
@@ -271,8 +281,13 @@ export async function lookUpLifecycleStates(
     // unread: its state is none of the named ones and unknown was not asked,
     // so it cannot match whatever its intent says
     if (hasRecord && record === undefined) continue;
-    if (isUnrecordedIntent(intents.get(k), record ?? undefined)) {
-      keep(definition, unknown(LIFECYCLE_ERROR_CODES.transitionLost));
+    const intent = intents.get(k);
+    if (isUnrecordedIntent(intent, record ?? undefined)) {
+      const { method, from, to, startedAt } = intent;
+      keep(definition, {
+        ...unknown(LIFECYCLE_ERROR_CODES.transitionLost),
+        pending: { method, from, to, startedAt },
+      });
       continue;
     }
     if (record !== undefined) {
@@ -285,6 +300,14 @@ export async function lookUpLifecycleStates(
       } else {
         keep(definition, { state: record.state });
       }
+      continue;
+    }
+    if (
+      input.adopt === true && resolved.lifecycle.adopt !== undefined &&
+      definition.autoCreated
+    ) {
+      adoptLeftOut++;
+      keep(definition, { state: resolved.lifecycle.initial, noRecord: true });
       continue;
     }
     if (
@@ -314,7 +337,13 @@ export async function lookUpLifecycleStates(
     }
     keep(definition, { state: resolved.lifecycle.initial, noRecord: true });
   }
-  return { states: matches, undeclared };
+  return { states: matches, undeclared, adoptLeftOut };
+}
+
+/** every type a behavior in a lifecycle state can have */
+export function lifecycleTypes(): ModelType[] {
+  const { bearing, unverified } = modelRegistry.lifecycleBearingTypes();
+  return [...bearing, ...unverified].map((type) => ModelType.create(type));
 }
 
 export function createLifecycleStatesDeps(
