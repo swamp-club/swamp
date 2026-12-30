@@ -32,6 +32,7 @@ import {
   withSpan,
 } from "../src/infrastructure/tracing/mod.ts";
 import { SecretRedactor } from "../src/domain/secrets/mod.ts";
+import { withMockedFetch } from "@swamp-club/swamp-testing";
 
 interface OtlpLogRecord {
   body?: { stringValue?: string };
@@ -157,4 +158,48 @@ Deno.test("OTel logs: initializeLogging exports correlated, redacted records to 
     await Deno.remove(tmpDir, { recursive: true });
     globalThis.fetch = savedFetch;
   }
+});
+
+Deno.test("OTel logs: records keep their trace ids when the traces exporter is none", async () => {
+  const captured: { url: string; body: string }[] = [];
+  let wantTrace = "";
+
+  await withMockedFetch(async (request) => {
+    captured.push({ url: request.url, body: await request.text() });
+    return new Response(null, { status: 200 });
+  }, async () => {
+    try {
+      await shutdownLogs();
+      await initTracing({
+        endpoint: "http://collector.test",
+        exporterKind: "none",
+      });
+      await initializeLogging({
+        jsonMode: true,
+        _reset: true,
+        _logsConfig: {
+          endpoint: "http://collector.test",
+          exporterKind: "otlp",
+        },
+      });
+
+      await withSpan("swamp.model.method.run", {}, (span) => {
+        wantTrace = span.spanContext().traceId;
+        getSwampLogger(["model", "method", "run", "my-model", "execute"])
+          .info`logged inside an unexported span`;
+        return Promise.resolve();
+      });
+    } finally {
+      await shutdownLogs();
+      await shutdownTracing();
+    }
+  });
+
+  const record = collectLogRecords(captured).find((r) =>
+    r.body?.stringValue === "logged inside an unexported span"
+  );
+  assert(record, "log record was not exported");
+  assert(/^(?!0{32})[0-9a-f]{32}$/.test(wantTrace), "span had no trace id");
+  assertEquals(record.traceId, wantTrace);
+  assertEquals(captured.filter(({ url }) => url.endsWith("/v1/traces")), []);
 });

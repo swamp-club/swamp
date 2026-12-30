@@ -632,9 +632,10 @@ long-running `swamp serve` daemons. Secrets registered for a run are redacted
 from log bodies and attributes before they leave the process, just as they are
 in the persisted per-run log files.
 
-Opt out with `OTEL_LOGS_EXPORTER=none` (traces stay on). For high-volume
-`swamp serve`, set `OTEL_BLRP_USE=1` to batch log exports instead of sending one
-request per line.
+Opt out with `OTEL_LOGS_EXPORTER=none` (traces stay on). For logs without
+traces, set `OTEL_TRACES_EXPORTER=none`; log records keep their trace ids. For
+high-volume `swamp serve`, set `OTEL_BLRP_USE=1` to batch log exports instead of
+sending one request per line.
 
 ```bash
 # Export both traces and correlated logs to a collector

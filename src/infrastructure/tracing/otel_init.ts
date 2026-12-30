@@ -86,9 +86,10 @@ export async function initTracing(
     e: ConstructorParameters<typeof SimpleSpanProcessor>[0],
   ) => useBatch ? new BatchSpanProcessor(e) : new SimpleSpanProcessor(e);
 
+  // "none" keeps the provider, so logs still carry trace ids
   if (exporterKind === "console") {
     provider.addSpanProcessor(wrapProcessor(new ConsoleSpanExporter()));
-  } else {
+  } else if (exporterKind !== "none") {
     // native fetch exporter, since Node http/https modules fail TLS in compiled
     // binaries
     const { FetchOtlpExporter } = await import("./fetch_otlp_exporter.ts");
