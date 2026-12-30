@@ -1,6 +1,6 @@
 ---
 audience: maintainer
-last-verified: 2026-12-30 @ 2e3158e25
+last-verified: 2026-12-30 @ 8a5f07ffe
 ---
 
 # Behavior search benchmark

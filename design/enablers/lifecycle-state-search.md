@@ -1,7 +1,7 @@
 ---
 audience: maintainer, operator
 enables: [behaviors, serve]
-last-verified: 2026-12-30 @ 2e3158e25
+last-verified: 2026-12-30 @ 8a5f07ffe
 ---
 
 # Finding behaviors by lifecycle state
@@ -139,6 +139,20 @@ scan is left out without a warning.
   [Cross-workspace behavior search](./cross-workspace-behavior-search.md).
 
 The dashboard asks for neither, so its Behaviors page lists `models/` only.
+
+**Measured** on an Apple M5 Max with `scripts/bench_behavior_search_auto.ts`:
+the whole command in seconds, median of 5, warm extension catalog, 5,000
+auto-definitions. In the factory one in 14 is an item with a lifecycle and a
+record. In the worst case all are.
+
+| Search           | Factory | Worst case | Factory, through serve | Worst case, through serve |
+| ---------------- | ------- | ---------- | ---------------------- | ------------------------- |
+| plain            | 0.31    | 0.31       | 0.32                   | 0.32                      |
+| `--state review` | 0.41    | 1.36       | 0.43                   | 1.41                      |
+| `--auto`         | 0.68    | 0.69       | 0.79                   | 0.79                      |
+
+Before, `--state review` took 0.32 and found none of them. A cold catalog adds
+about 0.1 to 0.2.
 
 ## Attached lifecycles
 
