@@ -39,6 +39,7 @@ import {
   InitiatorCheck,
   isAppStartedRun,
 } from "../../domain/models/initiator_check.ts";
+import { LinkedInitiator } from "../../domain/models/linked_initiator.ts";
 import { FAN_OUT_EVENT_KINDS } from "../../domain/workflows/execution_events.ts";
 import type { IntegrationDirectory } from "../../domain/access/integration_directory.ts";
 import type { DelegationDirectory } from "../../domain/access/delegation_directory.ts";
@@ -1960,6 +1961,42 @@ export function checkedInitiator(
   // cached arguments may be another person's
   if (request.lastEvaluated === true) return undefined;
   return new InitiatorCheck(clientConditionValue(caller.client));
+}
+
+/**
+ * the one place that decides that an app started a run under a person's link. A
+ * link made by an MCP sign-in never counts: an AI app acts there, on its own
+ */
+export function linkedInitiator(
+  socket: WebSocket,
+  principal: Principal | null,
+  ctx: Pick<ConnectionContext, "authConfig" | "delegationDirectory">,
+  request: Parameters<typeof checkedInitiator>[3],
+): LinkedInitiator | undefined {
+  if (ctx.authConfig.mode === "none" || principal?.kind !== "user") {
+    return undefined;
+  }
+  const { client, delegation, agent } = accessCallerOf(socket, principal);
+  const app = integrationOfClient(client);
+  if (
+    app.kind !== "integration" || delegation === undefined ||
+    agent !== undefined || dispatchedSockets.has(socket)
+  ) return undefined;
+  if (isAppStartedRun(request.runtimeTags)) return undefined;
+  if (request.lockHolderTokens !== undefined) return undefined;
+  if (request.lastEvaluated === true) return undefined;
+  const directory = ctx.delegationDirectory;
+  const record = directory?.recordOf(delegation);
+  if (
+    directory?.standingOf(delegation).kind !== "standing" ||
+    record?.oauth !== undefined || record?.consentedAt === undefined ||
+    record.integrationId !== app.id || record.person?.sub !== principal.id
+  ) return undefined;
+  return new LinkedInitiator({
+    app: app.id,
+    link: delegation,
+    consentedAt: record.consentedAt,
+  });
 }
 
 /**

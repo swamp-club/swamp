@@ -97,6 +97,33 @@ does not refuse it: with auth mode token, everybody may have a minted one.
 It trusts installed extensions, which can build a context themselves, and it is
 checked once: revoking the token during the run does not take it away.
 
+### A linked initiator
+
+`context.initiatorLinked` is present when an integration started exactly this run
+under a delegation that stands. It names the integration, the delegation and when
+the person consented, and nothing the app claims of them, such as a chat name.
+`linkedInitiator`, beside `checkedInitiator`, decides it for the same four calls.
+
+It is a field of its own because it proves less: that the person linked the app,
+not that they clicked. A compromised app can act for everyone linked to it, so a
+method has to accept an app on purpose. A method that reads `initiatorChecked`
+alone never accepts one, and a run never has both.
+
+It repeats every exclusion of `checkedInitiator` and is absent, too, when:
+
+- the delegation has an `oauth` part. An MCP sign-in is a delegation with an
+  integration client as well, but an AI app acts there. Its token is good only at
+  `/mcp`, whose requests are marked; the record is asked all the same;
+- the directory cannot show the record, or shows another app or person on it.
+
+It travels no further than `initiatorChecked` does. An app can therefore start a
+workflow that nests another, which then sees neither field, so a method that must
+keep apps out asks for `initiatorChecked` and does not refuse `initiatorLinked`.
+
+It is checked once. An end recorded on another node counts here when this node
+next reads the datastore, and one made on swamp-club when the leader next asks,
+which it cannot during an outage there.
+
 ### Server-token authentication
 
 Server tokens use the `<name>.<secret>` format. To authenticate an HTTP or

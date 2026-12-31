@@ -24,6 +24,7 @@
 import type { MethodContext } from "./model.ts";
 import { resolveExtensionFile } from "../extensions/extension_file_resolver.ts";
 import { InitiatorCheck } from "./initiator_check.ts";
+import { LinkedInitiator } from "./linked_initiator.ts";
 import { isUuid } from "./model_lookup.ts";
 import type { UnifiedDataRepository } from "../data/repositories.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
@@ -82,6 +83,7 @@ export interface MethodInvocationContext {
   serve?: MethodContext["serve"];
   calledBy?: MethodContext["calledBy"];
   initiatorChecked?: InitiatorCheck;
+  initiatorLinked?: LinkedInitiator;
   /**
    * Extension-files root for `ctx.extensionFile()`. Read from
    * `ModelDefinition.extensionFilesRoot` at each call site. Undefined for
@@ -103,6 +105,7 @@ export function buildMethodContext(
   const initiatorChecked = InitiatorCheck.forMethod(
     invocation.initiatorChecked,
   );
+  const initiatorLinked = LinkedInitiator.forMethod(invocation.initiatorLinked);
   return {
     signal: invocation.signal,
     repoDir: invocation.repoDir,
@@ -152,6 +155,7 @@ export function buildMethodContext(
     ...(invocation.calledBy !== undefined &&
       { calledBy: invocation.calledBy }),
     ...(initiatorChecked !== undefined && { initiatorChecked }),
+    ...(initiatorLinked !== undefined && { initiatorLinked }),
   };
 }
 

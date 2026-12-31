@@ -114,3 +114,35 @@ Deno.test("initiatorChecked rules: every request serve sends for someone is mark
 Deno.test("initiatorChecked rules: serve knows the tag the dashboard puts on an app's runs", () => {
   assert(isAppStartedRun({ [APP_RUN_TAG]: "@acme/cost" }));
 });
+
+Deno.test("initiatorLinked rules: the same files name it, only linkedInitiator makes it, and nothing reads it as a check", async () => {
+  const naming: string[] = [];
+  const makes: string[] = [];
+  const asks: string[] = [];
+  for await (const path of productionSourceFiles(SRC_DIR)) {
+    const source = await Deno.readTextFile(path);
+    const file = repoRelative(path);
+    if (/\binitiatorLinked\b/.test(source)) naming.push(file);
+    for (const _ of source.matchAll(/new LinkedInitiator\(/g)) makes.push(file);
+    for (const _ of source.matchAll(/= linkedInitiator\(/g)) asks.push(file);
+    assert(
+      !/initiatorChecked\s*(?:\?\?|\|\||[:=])\s*[\w.?]*initiatorLinked/.test(
+        source,
+      ),
+      `${file} gives a linked app's run as a checked one`,
+    );
+  }
+  assertEquals(naming.sort(), MAY_NAME_IT);
+  assertEquals(makes, ["src/serve/handlers/shared.ts"]);
+  assertEquals(asks.sort(), [
+    "src/serve/handlers/model_handlers.ts",
+    "src/serve/handlers/model_handlers.ts",
+    "src/serve/handlers/workflow_handlers.ts",
+  ]);
+  const shared = await Deno.readTextFile(
+    join(SRC_DIR, "serve/handlers/shared.ts"),
+  );
+  const start = shared.indexOf("export function checkedInitiator(");
+  const checked = shared.slice(start, shared.indexOf("\n}\n", start));
+  assert(start !== -1 && !/linked/i.test(checked));
+});

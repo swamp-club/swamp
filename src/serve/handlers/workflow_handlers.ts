@@ -321,6 +321,7 @@ import {
   isAppRequestId,
   isAuthorized,
   LibSwampStreamError,
+  linkedInitiator,
   lockTimeoutErrorForClient,
   paginate,
   pushChangedToRemote,
@@ -567,6 +568,7 @@ export async function handleWorkflowRun(
   const initiatedByUsername = connectionActorIdentity(socket, principal, ctx)
     ?.username;
   const initiatorChecked = checkedInitiator(socket, principal, ctx, payload);
+  const initiatorLinked = linkedInitiator(socket, principal, ctx, payload);
   // captured now, while the socket's memberships are at hand: the run's vault
   // operations are decided for this principal
   const vaultAccess = requestRunVaultScope(ctx, socket, principal);
@@ -638,6 +640,7 @@ export async function handleWorkflowRun(
           initiatedBy,
           initiatedByUsername,
           initiatorChecked,
+          initiatorLinked,
           client: getConnectionClient(socket),
           instanceId: ctx.instanceId,
         },
@@ -798,6 +801,7 @@ export async function handleWorkflowRun(
           initiatedBy,
           initiatedByUsername,
           initiatorChecked,
+          initiatorLinked,
           client: getConnectionClient(socket),
           instanceId: ctx.instanceId,
           handover: ctx.handover?.forRun(() => buffer.highSeq),

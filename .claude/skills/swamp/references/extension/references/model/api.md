@@ -787,6 +787,49 @@ execute: async (args, context) => {
 
 In a unit test, pass `initiatorChecked` to `createModelTestContext`.
 
+### initiatorLinked — know that a linked app started this run for a person
+
+A person can link an app to `swamp serve`, such as a chat bot, and the app then
+acts as them. Swamp sets `context.initiatorLinked` when such an app started
+exactly this run and the person's link stood. `context.initiatedBy` is that
+person. `initiatorChecked` stays `undefined`: a run never has both.
+
+```typescript
+execute: async (args, context) => {
+  const { initiatorChecked, initiatorLinked } = context;
+  const viaApp = initiatorLinked && args.acceptedApps.includes(
+    initiatorLinked.app,
+  );
+  if (context.calledBy || !(initiatorChecked || viaApp)) {
+    throw new Error("answer must come from the person, or an accepted app");
+  }
+  // ...
+},
+```
+
+- Shape: `{ app: string, link: string, consentedAt: string }`, read-only. `app`
+  is the integration's ID, `link` the delegation's ID, which
+  `swamp access delegation show` takes, and `consentedAt` when the person last
+  agreed.
+- **It proves that the person linked the app, not that they clicked.** Whoever
+  takes over the app can act for everybody who linked it. So accept only apps
+  your user names, and never let one app stand in for several people unless they
+  chose that.
+- **It is not a kind of `initiatorChecked`.** Decide on it separately, and
+  record which app it was.
+- An app can start a workflow that starts yours, and yours then sees neither
+  field. So refusing a run that has `initiatorLinked` does not keep an app out:
+  ask for `initiatorChecked` where only a person may act.
+- `undefined` for an AI app that signed in over MCP, an agent, a swamp app, an
+  ended or suspended link, and wherever `initiatorChecked` is lost: a resumed
+  run, a nested workflow, `runModel`, `asCaller`, a worker and
+  `--last-evaluated`.
+- It is checked once, when the run starts. Ending the link during the run does
+  not take it away.
+- On swamp versions without it, it is `undefined`.
+
+In a unit test, pass `initiatorLinked` to `createModelTestContext`.
+
 ### definitionRepository — check whether a behavior exists
 
 The data reads above see only what a behavior has written, so they cannot find
@@ -844,6 +887,7 @@ if (holder && holder.type.normalized !== "@myorg/helper") {
 | `asCaller`             | Yes          | No — always `undefined`                                          | No           |
 | `calledBy`             | Yes          | No — always `undefined`                                          | During a run |
 | `initiatorChecked`     | Under serve  | No — always `undefined`                                          | During a run |
+| `initiatorLinked`      | Under serve  | No — always `undefined`                                          | During a run |
 
 To run the target itself on a worker, make it a placed `model_method` step in a
 workflow instead of calling `runModel` (see
@@ -1037,6 +1081,7 @@ A method with only side effects may return nothing; it succeeds with no data.
 | `context.findResource`         | `(query: FindResourceQuery) => Promise<FindResourceResult>`                                    | One spec's record across instances of a type                                              |
 | `context.runModel`             | `(options: RunModelOptions) => Promise<RunModelResult>`                                        | Call another behavior's method                                                            |
 | `context.initiatorChecked`     | `{ client: string } \| undefined`                                                              | Serve signed in the user who started exactly this run                                     |
+| `context.initiatorLinked`      | `{ app: string; link: string; consentedAt: string } \| undefined`                              | An app that the person linked started exactly this run for them                           |
 | `context.calledBy`             | `CalledBy \| undefined`                                                                        | The behavior whose `runModel` started this run                                            |
 | `context.dataRepository`       | Low-level data API                                                                             | For reading non-JSON content                                                              |
 | `context.definitionRepository` | Behavior definition lookups                                                                    | [Check whether a behavior exists](#definitionrepository--check-whether-a-behavior-exists) |

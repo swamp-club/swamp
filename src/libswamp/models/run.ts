@@ -67,6 +67,7 @@ import type { ReportResultView } from "./model_method_run_view.ts";
 import type { Definition } from "../../domain/definitions/definition.ts";
 import type { InputsSchema } from "../../domain/definitions/definition.ts";
 import type { InitiatorCheck } from "../../domain/models/initiator_check.ts";
+import type { LinkedInitiator } from "../../domain/models/linked_initiator.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { ResourceAttributeBudget } from "../../domain/models/resource_attribute_budget.ts";
 import type { DataHandle, ModelDefinition } from "../../domain/models/model.ts";
@@ -525,6 +526,8 @@ export interface ModelMethodRunInput {
   initiatedBy?: string;
   /** serve-internal: serve checked who started this run; never set from a client */
   initiatorChecked?: InitiatorCheck;
+  /** serve-internal: serve found the link the starting app acts under; never set from a client */
+  initiatorLinked?: LinkedInitiator;
   instanceId?: string;
   /** refuse the run as stale unless the behavior's record still matches */
   anchor?: FiringAnchor;
@@ -1888,6 +1891,7 @@ export async function* modelMethodRun(
                             runtimeTags: input.runtimeTags,
                             initiatedBy: input.initiatedBy,
                             initiatorChecked: input.initiatorChecked,
+                            initiatorLinked: input.initiatorLinked,
                             tagOverrides: input.initiatedBy
                               ? { initiatedBy: input.initiatedBy }
                               : undefined,

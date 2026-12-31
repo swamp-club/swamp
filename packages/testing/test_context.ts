@@ -105,6 +105,8 @@ export interface ModelTestContextOptions<
   calledBy?: CalledBy;
   /** What serve checked, to expose as context.initiatorChecked (default: unset, as in every local run). */
   initiatorChecked?: { client: string };
+  /** The app and link that started the run, to expose as context.initiatorLinked (default: unset). */
+  initiatorLinked?: { app: string; link: string; consentedAt: string };
   /**
    * Stub for context.findResource (default: no records and nothing invalid).
    */
@@ -404,6 +406,9 @@ export function createModelTestContext<
     ...(options?.calledBy ? { calledBy: options.calledBy } : {}),
     ...(options?.initiatorChecked
       ? { initiatorChecked: options.initiatorChecked }
+      : {}),
+    ...(options?.initiatorLinked
+      ? { initiatorLinked: options.initiatorLinked }
       : {}),
     logger,
     writeResource,
