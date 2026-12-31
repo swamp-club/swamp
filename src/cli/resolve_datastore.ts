@@ -112,13 +112,18 @@ async function resolveDatastoreFields(
   return resolved as ResolvedDatastoreFields;
 }
 
-/** the namespace .swamp.yaml sets, its expressions resolved */
+/**
+ * the namespace .swamp.yaml sets, its expressions resolved; none while
+ * SWAMP_DATASTORE replaces that datastore, since an override carries none
+ */
 export async function resolveMarkerNamespace(
   datastore: NonNullable<RepoMarkerData["datastore"]>,
   repoDir: string,
 ): Promise<string | undefined> {
   const { namespace } = datastore;
-  if (namespace === undefined) return undefined;
+  if (namespace === undefined || Deno.env.get("SWAMP_DATASTORE")) {
+    return undefined;
+  }
   const fields = await resolveDatastoreFields({ namespace }, {
     repoDir,
     managedConfig: await resolveManagedConfig(datastore.managedConfig, repoDir),

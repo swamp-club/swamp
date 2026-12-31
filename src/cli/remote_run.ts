@@ -21,9 +21,10 @@ import {
   namespaceMismatchText,
   namespaceNoteText,
   type NamespacePair,
+  normalisedNamespace,
   reportedNamespace,
   serveNamespaceVerdict,
-} from "../domain/datastore/serve_namespace.ts";
+} from "../domain/data/serve_namespace.ts";
 import { HOST_FOLDER_REQUESTS } from "../serve/follower_requests.ts";
 import { Utf8DecoderStream } from "../domain/utf8_stream_decoder.ts";
 import {
@@ -137,7 +138,7 @@ const remoteRunState = processRuntimeSlot<{
   serverFlagGiven: boolean;
   /** undefined for a checkout without a namespace, which is never checked */
   checkoutNamespace: (() => Promise<string | undefined>) | undefined;
-  namespaceChecks: Map<string, Promise<void>>;
+  namespaceChecks: Map<string, { signal?: AbortSignal; done: Promise<void> }>;
   reattachBudgetMsForTesting: number | undefined;
 }>(() => ({
   cachedMarkerServerAddress: undefined,
@@ -309,14 +310,21 @@ async function checkServeNamespace(
   const key = toHttpUrl(options.server);
   let check = namespaceChecks.get(key);
   if (check === undefined) {
-    check = compareWithServe(options, checkoutNamespace);
+    check = {
+      signal: options.signal,
+      done: compareWithServe(options, checkoutNamespace),
+    };
     namespaceChecks.set(key, check);
   }
   try {
-    await check;
+    await check.done;
   } catch (error) {
     // a failed check settles nothing, so the next request asks again
     if (namespaceChecks.get(key) === check) namespaceChecks.delete(key);
+    // another caller gave up on the request this one was sharing
+    if (check.signal?.aborted && !options.signal?.aborted) {
+      return await checkServeNamespace(options, requestType);
+    }
     throw error;
   }
 }
@@ -328,7 +336,7 @@ async function compareWithServe(
   const fromMarker = serverComesFromMarker(options.server);
   let pair: NamespacePair;
   try {
-    const checkout = await checkoutNamespace() ?? "";
+    const checkout = normalisedNamespace(await checkoutNamespace() ?? "");
     const reply = await requestServerResponse<{ namespace?: string }>(
       {
         ...options,
@@ -347,7 +355,7 @@ async function compareWithServe(
     pair = { checkout, serve: reportedNamespace(reply.namespace) };
   } catch (error) {
     // unchecked, the command could write to another namespace without a word
-    if (fromMarker) throw error;
+    if (fromMarker || options.signal?.aborted) throw error;
     logger.debug`Could not compare the namespaces: ${error}`;
     return;
   }

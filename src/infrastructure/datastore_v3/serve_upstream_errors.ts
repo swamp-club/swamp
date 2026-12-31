@@ -26,7 +26,7 @@
 import {
   namespaceMismatchText,
   type NamespacePair,
-} from "../../domain/datastore/serve_namespace.ts";
+} from "../../domain/data/serve_namespace.ts";
 import { loginHintFor } from "../auth/workspace_sign_in_notes.ts";
 import {
   COMMIT_MAY_LAND_CODE,

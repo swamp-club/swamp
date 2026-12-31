@@ -16,7 +16,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { restoreNamespace } from "../data/namespace.ts";
+import { restoreNamespace } from "./namespace.ts";
 
 /** the empty string is a serve, or a checkout, without a namespace */
 export interface NamespacePair {
@@ -39,12 +39,18 @@ export function serveNamespaceVerdict(
   return serverFrom === "checkout" ? "refuse" : "note";
 }
 
+/** a namespace is lower case, and .swamp.yaml is written by hand */
+export function normalisedNamespace(value: string): string {
+  return value.trim().toLowerCase();
+}
+
 /** the reply is the serve's text and is shown, so only a valid name is taken */
 export function reportedNamespace(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  if (value === "") return "";
+  const namespace = normalisedNamespace(value);
+  if (namespace === "") return "";
   try {
-    return restoreNamespace(value);
+    return restoreNamespace(namespace);
   } catch {
     return undefined;
   }

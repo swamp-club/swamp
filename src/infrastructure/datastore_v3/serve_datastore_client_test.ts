@@ -3276,7 +3276,7 @@ Deno.test("ServeDatastoreClient: serve has answered the command once any reply a
   }
 });
 
-Deno.test("ServeDatastoreClient: a wrong namespace is worded for the user, with serve's own when it names it (swamp-club#6714)", async () => {
+Deno.test("ServeDatastoreClient.partitionCommits: a wrong namespace is worded for the user, with serve's own when it names it", async () => {
   const errorOf = async (namespace: string | undefined, body: object) => {
     const { client } = clientWith(
       () =>

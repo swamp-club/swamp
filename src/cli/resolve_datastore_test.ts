@@ -1485,11 +1485,24 @@ Deno.test("checkUnmigratedNamespaceData: ignores run logs only in the checkout's
 });
 
 Deno.test("resolveMarkerNamespace: reads a plain name, an expression, and none", async () => {
-  await withMockedEnv({ SWAMP_TEST_MARKER_NS: "team-a" }, async () => {
+  await withMockedEnv({
+    SWAMP_DATASTORE: undefined,
+    SWAMP_TEST_MARKER_NS: "team-a",
+  }, async () => {
     const read = (namespace?: string) =>
       resolveMarkerNamespace({ type: "filesystem", namespace }, "/tmp/test");
     assertEquals(await read("team-b"), "team-b");
     assertEquals(await read("${{ env.SWAMP_TEST_MARKER_NS }}"), "team-a");
     assertEquals(await read(), undefined);
+  });
+});
+
+Deno.test("resolveMarkerNamespace: none while SWAMP_DATASTORE replaces the marker's datastore", async () => {
+  await withMockedEnv({ SWAMP_DATASTORE: "filesystem:/tmp/ds" }, async () => {
+    const datastore = { type: "filesystem", namespace: "team-b" };
+    assertEquals(
+      await resolveMarkerNamespace(datastore, "/tmp/test"),
+      undefined,
+    );
   });
 });

@@ -23,7 +23,7 @@
  * ServeUnreachableError, saying whether the request may have reached serve
  */
 
-import { reportedNamespace } from "../../domain/datastore/serve_namespace.ts";
+import { reportedNamespace } from "../../domain/data/serve_namespace.ts";
 import { UNNAMESPACED_STORAGE_NAMESPACE } from "../../domain/datastore_v3/chunk_store.ts";
 import { requestTimeoutMsFor } from "../profile/serve_settings.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";

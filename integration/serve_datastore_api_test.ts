@@ -3050,7 +3050,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "datastore API: another namespace is refused with the text released clients compare, and serve's own beside it (swamp-club#6714)",
+    "handleDatastoreRequest: another namespace is refused with the text released clients compare, and serve's own beside it",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {

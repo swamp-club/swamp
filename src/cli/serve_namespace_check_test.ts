@@ -38,6 +38,8 @@ interface Setup {
   checkout?: string | undefined;
   /** the payload of serve's server.version reply, or an error to answer it with */
   version?: Record<string, unknown> | "refused";
+  /** called instead of answering the first server.version request */
+  onFirstAsk?: () => void;
 }
 
 interface Heard {
@@ -66,6 +68,13 @@ async function withServe(
       socket.onmessage = (event) => {
         const { type, id } = JSON.parse(event.data as string);
         requests.push(type);
+        if (
+          heard.setup.onFirstAsk && type === "server.version" &&
+          requests.length === 1
+        ) {
+          heard.setup.onFirstAsk();
+          return;
+        }
         const { version = { version: "1", namespace: "team-b" } } = heard.setup;
         socket.send(JSON.stringify(
           type === "workflow.run"
@@ -117,7 +126,7 @@ const notes = (stderr: string[]) =>
 
 const WRONG = "This checkout is set to namespace team-a";
 
-Deno.test("namespace check: a checkout whose serverAddress names a serve of another namespace is refused before anything is sent (swamp-club#6714)", async () => {
+Deno.test("checkServeNamespace: a checkout whose serverAddress names a serve of another namespace is refused before anything is sent", async () => {
   await withServe({}, async ({ url, requests, stderr }) => {
     for (const type of ["data.list", "model.create"]) {
       const error = await assertRejects(() => ask(url, type), UserError, WRONG);
@@ -150,7 +159,7 @@ Deno.test("namespace check: a checkout whose serverAddress names a serve of anot
   });
 });
 
-Deno.test("namespace check: a server the user named runs the command, with one line per server", async () => {
+Deno.test("checkServeNamespace: a server the user named runs the command, with one line per server", async () => {
   for (const chosenBy of ["flag", "variable"] as const) {
     await withServe({ chosenBy }, async ({ url, requests, stderr }) => {
       await ask(url);
@@ -162,7 +171,7 @@ Deno.test("namespace check: a server the user named runs the command, with one l
   }
 });
 
-Deno.test("namespace check: --json leaves the line out and still refuses", async () => {
+Deno.test("checkServeNamespace: --json leaves the line out and still refuses", async () => {
   await withServe({ chosenBy: "flag", json: true }, async (heard) => {
     await ask(heard.url);
     assertEquals(notes(heard.stderr), []);
@@ -172,7 +181,7 @@ Deno.test("namespace check: --json leaves the line out and still refuses", async
   });
 });
 
-Deno.test("namespace check: the same namespace, or a serve that does not name its own, runs without a word", async () => {
+Deno.test("checkServeNamespace: the same namespace, or a serve that does not name its own, runs without a word", async () => {
   for (
     const version of [{ version: "1", namespace: "team-a" }, { version: "1" }]
   ) {
@@ -184,14 +193,14 @@ Deno.test("namespace check: the same namespace, or a serve that does not name it
   }
 });
 
-Deno.test("namespace check: a checkout without a namespace never asks", async () => {
+Deno.test("checkServeNamespace: a checkout without a namespace never asks", async () => {
   await withServe({ checkout: undefined }, async ({ url, requests }) => {
     await ask(url);
     assertEquals(requests, ["data.list"]);
   });
 });
 
-Deno.test("namespace check: server.version and a host's own requests are not checked", async () => {
+Deno.test("checkServeNamespace: server.version and a host's own requests are not checked", async () => {
   await withServe({}, async ({ url, requests }) => {
     const types = ["server.version", ...HOST_FOLDER_REQUESTS];
     for (const type of types) await ask(url, type);
@@ -199,7 +208,7 @@ Deno.test("namespace check: server.version and a host's own requests are not che
   });
 });
 
-Deno.test("namespace check: when serve will not answer, the checkout's own server fails the command and one the user named runs it", async () => {
+Deno.test("checkServeNamespace: when serve will not answer, the checkout's own server fails the command and one the user named runs it", async () => {
   await withServe({ version: "refused" }, async (heard) => {
     await assertRejects(() => ask(heard.url));
     assertEquals(heard.requests, ["server.version"]);
@@ -211,5 +220,36 @@ Deno.test("namespace check: when serve will not answer, the checkout's own serve
   await withServe({ chosenBy: "flag", version: "refused" }, async (heard) => {
     await ask(heard.url);
     assertEquals(heard.requests, ["server.version", "data.list"]);
+  });
+});
+
+Deno.test("checkServeNamespace: a caller that gives up does not fail another waiting on the same question", async () => {
+  for (const chosenBy of [undefined, "flag"] as const) {
+    const first = new AbortController();
+    const setup: Setup = {
+      chosenBy,
+      version: { version: "1", namespace: "team-a" },
+      onFirstAsk: () => first.abort(),
+    };
+    await withServe(setup, async ({ url, requests }) => {
+      const gaveUp = assertRejects(() =>
+        requestServerResponse({ server: url, signal: first.signal }, {
+          type: "data.list",
+        })
+      );
+      await Promise.all([gaveUp, ask(url, "model.search")]);
+      assertEquals(requests, [
+        "server.version",
+        "server.version",
+        "model.search",
+      ]);
+    });
+  }
+});
+
+Deno.test("checkServeNamespace: case and spaces around a namespace make no difference", async () => {
+  await withServe({ checkout: " Team-B " }, async ({ url, stderr }) => {
+    await ask(url);
+    assertEquals(notes(stderr), []);
   });
 });

@@ -43,6 +43,7 @@ Deno.test("serveNamespaceVerdict: refuses for the checkout's own server, notes f
 Deno.test("reportedNamespace: takes only a valid name or none, since it is shown on a terminal", () => {
   assertEquals(reportedNamespace("team-b"), "team-b");
   assertEquals(reportedNamespace(""), "");
+  assertEquals(reportedNamespace(" Team-B "), "team-b");
   for (const value of [undefined, 7, "\u001b[2Jteam", "Team B", "a\nb"]) {
     assertEquals(reportedNamespace(value), undefined);
   }

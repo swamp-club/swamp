@@ -5809,7 +5809,7 @@ Deno.test("handleMessage: server.version from an unregistered repo has no worksp
   assert(!("workspaceName" in (await versionReply()).payload));
 });
 
-Deno.test("handleMessage: server.version names the datastore's namespace, and an empty one when it has none (swamp-club#6714)", async () => {
+Deno.test("handleMessage: server.version names the datastore's namespace, and an empty one when it has none", async () => {
   const named = await versionReply(undefined, "team-b");
   assertEquals(named.payload.namespace, "team-b");
   assertEquals((await versionReply()).payload.namespace, "");
