@@ -74,6 +74,7 @@ import {
 import {
   type AttachedStartDeps,
   runAttachedStart,
+  VIA_HOST_COMMAND,
 } from "../../serve/host/attached_start_runner.ts";
 import {
   hostLayout,
@@ -287,6 +288,7 @@ export function createAttachDeps(options: {
   const hostLogPath = hostLogFile(stateDir);
   const keySource = hostApiKeySource(shellEnv, { os: Deno.build.os, cwd });
   return {
+    command: VIA_HOST_COMMAND,
     stateDir,
     version: VERSION,
     readHostRecord,
