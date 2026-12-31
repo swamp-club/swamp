@@ -19,6 +19,7 @@
 
 import { confineContext } from "./confined_context.ts";
 import { InitiatorCheck } from "./initiator_check.ts";
+import { LinkedInitiator } from "./linked_initiator.ts";
 import type { CallerAccess } from "../vaults/run_scope_ports.ts";
 import {
   assert,
@@ -322,4 +323,27 @@ Deno.test("confineContext: removes initiatorChecked, so that it cannot read as t
   const confined = confineContext(context, {} as CallerAccess);
   assertEquals("initiatorChecked" in confined, false);
   assertEquals(confined.methodName, context.methodName);
+});
+
+Deno.test("initiatorLinked: carried only from what serve made, not into a second context, and removed from a confined one", () => {
+  const view = { app: "ops", link: "l1", consentedAt: "2026-12-01" };
+  const context = buildMethodContext(
+    makeCommon(),
+    makeInvocation({ initiatorLinked: new LinkedInitiator(view) }),
+  );
+  assertEquals(context.initiatorLinked, view);
+  assertEquals("initiatorChecked" in context, false);
+  for (const copied of [context.initiatorLinked, view]) {
+    assertEquals(
+      "initiatorLinked" in buildMethodContext(
+        makeCommon(),
+        makeInvocation({
+          initiatorLinked: copied as unknown as LinkedInitiator,
+        }),
+      ),
+      false,
+    );
+  }
+  const confined = confineContext(context, {} as CallerAccess);
+  assertEquals("initiatorLinked" in confined, false);
 });

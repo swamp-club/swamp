@@ -339,6 +339,8 @@ export async function sendRequest(
   options: {
     awaitRuns?: boolean;
     client?: string;
+    /** a real link, for a test that makes one */
+    delegation?: string;
     agent?: string;
     login?: {
       tokenExpiresAt?: string;
@@ -361,7 +363,10 @@ export async function sendRequest(
   if (options.client !== undefined) {
     setConnectionClient(socket, options.client);
     if (options.client.startsWith("integration:")) {
-      setConnectionDelegation(socket, testDelegationOf(options.client));
+      setConnectionDelegation(
+        socket,
+        options.delegation ?? testDelegationOf(options.client),
+      );
     }
   }
   if (options.agent !== undefined) setConnectionAgent(socket, options.agent);

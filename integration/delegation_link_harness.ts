@@ -413,8 +413,12 @@ export const START_BODY = {
 
 export async function startAndConsent(
   rig: Rig,
+  ceiling: Ceiling = CEILING,
 ): Promise<{ pendingId: string; redeemSecret: string }> {
-  const started = await rig.post("links", START_BODY);
+  const started = await rig.post("links", {
+    ...START_BODY,
+    ceiling: ceiling.toDocument(),
+  });
   assertEquals(started.status, 201, JSON.stringify(started.body));
   const pendingId = started.body.pendingId as string;
   const redeemSecret = started.body.redeemSecret as string;

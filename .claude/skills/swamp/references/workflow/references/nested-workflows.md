@@ -304,8 +304,8 @@ keyed by child step name:
   child uses.
 - **Identity.** The child inherits the parent's `initiatedBy`
   (`run.initiatedBy`) and records a `parentRun` link to the parent's run and
-  step. A behavior in the child gets no `context.initiatorChecked`, since the
-  person started the parent.
+  step. A behavior in the child gets no `context.initiatorChecked` or
+  `context.initiatorLinked`, since the person started the parent.
 - **Versions.** The child is looked up by name or ID when the step runs, so
   every caller gets the current definition; nothing pins a version. Stage
   changes with versioned names (`segment-audit-v2`) when callers must move one

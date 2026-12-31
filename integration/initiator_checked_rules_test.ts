@@ -114,3 +114,77 @@ Deno.test("initiatorChecked rules: every request serve sends for someone is mark
 Deno.test("initiatorChecked rules: serve knows the tag the dashboard puts on an app's runs", () => {
   assert(isAppStartedRun({ [APP_RUN_TAG]: "@acme/cost" }));
 });
+
+Deno.test("initiatorLinked rules: the same files name it, only linkedInitiator makes it, and nothing reads it as a check", async () => {
+  const naming: string[] = [];
+  const makes: string[] = [];
+  const asks: string[] = [];
+  for await (const path of productionSourceFiles(SRC_DIR)) {
+    const source = await Deno.readTextFile(path);
+    const file = repoRelative(path);
+    if (/\binitiatorLinked\b/.test(source)) naming.push(file);
+    for (const _ of source.matchAll(/new LinkedInitiator\(/g)) makes.push(file);
+    for (const _ of source.matchAll(/= linkedInitiator\(/g)) asks.push(file);
+    assert(
+      !/initiatorChecked\s*(?:\?\?|\|\||[:=])\s*[\w.?]*initiatorLinked/.test(
+        source,
+      ),
+      `${file} gives a linked app's run as a checked one`,
+    );
+  }
+  assertEquals(naming.sort(), MAY_NAME_IT);
+  assertEquals(makes, ["src/serve/handlers/shared.ts"]);
+  assertEquals(asks.sort(), [
+    "src/serve/handlers/model_handlers.ts",
+    "src/serve/handlers/model_handlers.ts",
+    "src/serve/handlers/workflow_handlers.ts",
+  ]);
+  const shared = await Deno.readTextFile(
+    join(SRC_DIR, "serve/handlers/shared.ts"),
+  );
+  const start = shared.indexOf("export function checkedInitiator(");
+  const checked = shared.slice(start, shared.indexOf("\n}\n", start));
+  assert(start !== -1 && !/linked/i.test(checked));
+});
+
+// it reads text, so a clause folded into an `if` that is there already escapes it
+Deno.test("initiatorLinked rules: what checkedInitiator asks of a request, linkedInitiator asks too", async () => {
+  const shared = await Deno.readTextFile(
+    join(SRC_DIR, "serve/handlers/shared.ts"),
+  );
+  const bodyOf = (name: string) => {
+    const start = shared.indexOf(`export function ${name}(`);
+    assert(start !== -1, name);
+    const end = shared.indexOf("\n}\n", start);
+    return shared.slice(shared.indexOf(" | undefined {\n", start), end);
+  };
+  const checked = bodyOf("checkedInitiator");
+  const linked = bodyOf("linkedInitiator");
+  const asked = [
+    ...checked.matchAll(
+      /\brequest\.\w+|\bctx\.[\w.]+|\bprincipal\?\.\w+|\b(?:is[A-Z]\w*|\w+\.has)\(/g,
+    ),
+  ].map(([text]) => text);
+  assertEquals([...new Set(asked)].sort(), [
+    "ctx.authConfig.mode",
+    "dispatchedSockets.has(",
+    "isAppStartedRun(",
+    "isCeilinged(",
+    "principal?.kind",
+    "request.lastEvaluated",
+    "request.lockHolderTokens",
+    "request.runtimeTags",
+  ]);
+  // a linked app always has a ceiling, so there only the agent is left to ask
+  const same = asked.map((text) =>
+    text === "isCeilinged(" ? "agent !== undefined" : text
+  );
+  for (const text of same) {
+    assert(linked.includes(text), `linkedInitiator does not ask ${text}`);
+  }
+  assertEquals(
+    checked.split("return undefined").length - 1,
+    5,
+    "a new reason to refuse a person's own run is one to refuse an app's",
+  );
+});

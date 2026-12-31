@@ -63,6 +63,7 @@ import {
 } from "../data/mod.ts";
 import type { UnifiedDataRepository } from "../data/repositories.ts";
 import type { AsCaller, AsCallerOptions } from "./caller_access.ts";
+import type { LinkedInitiatorView } from "./linked_initiator.ts";
 import type { OutputRepository } from "./repositories.ts";
 import type { DataRecord } from "../data/data_record.ts";
 import type {
@@ -237,6 +238,13 @@ export interface MethodContext {
    * resumed run, nor in what this run starts
    */
   readonly initiatorChecked?: { readonly client: string };
+
+  /**
+   * an app started exactly this run for the person in initiatedBy, under a link
+   * they agreed to. It proves the link, not a click. Never beside
+   * initiatorChecked, in a resumed run or in what this run starts
+   */
+  readonly initiatorLinked?: LinkedInitiatorView;
 
   /**
    * W3C trace headers for this execution; pass them to spawned subprocesses or

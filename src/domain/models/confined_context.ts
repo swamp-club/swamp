@@ -37,6 +37,7 @@ const TREATMENTS: Readonly<Record<keyof MethodContext, Treatment>> = {
   calledBy: "kept",
   // a withheld field is a function, which would read as checked
   initiatorChecked: "removed",
+  initiatorLinked: "removed",
   traceHeaders: "kept",
   cloudControlClientFactory: "kept",
   dataRepository: "filtered",

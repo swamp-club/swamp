@@ -40,6 +40,11 @@ import { DelegationStore } from "../src/serve/delegation_store.ts";
 import { createRecordLock } from "../src/serve/deps.ts";
 import { IntegrationStore } from "../src/serve/integration_store.ts";
 import type { FollowerGate } from "../src/serve/follower_requests.ts";
+import {
+  bindAuthenticatedConnection,
+  type ConnectionContext,
+  linkedInitiator,
+} from "../src/serve/handlers/shared.ts";
 import type { ForwardOptions, LeaderLink } from "../src/serve/leader_link.ts";
 import { createMcpRoute } from "../src/serve/mcp/mcp_route.ts";
 import {
@@ -509,6 +514,34 @@ Deno.test("mcp oauth: discovery, registration, consent and token exchange, then 
     assertEquals(issued?.client, "integration:mcp-local");
     assertEquals(issued?.principalId, "person-1");
     assertStringIncludes(issued?.detail ?? "", `client_id=${started.clientId}`);
+  });
+});
+
+Deno.test("mcp oauth: an AI app that signed in never counts as an app that the person linked, not even beside /mcp", async () => {
+  await withRig(async (rig) => {
+    const tokens = await approveAndExchange(rig, await signIn(rig));
+    const auth = await rig.authenticate(tokens.access, RESOURCE);
+    assert(auth.ok && auth.delegation !== undefined);
+    const socket = new EventTarget() as WebSocket;
+    bindAuthenticatedConnection(socket, auth);
+    // stops the timer that would close it when the token runs out
+    socket.dispatchEvent(new Event("close"));
+    const linkedIn = (directory: Pick<Rig["delegations"], "recordOf">) =>
+      linkedInitiator(socket, { kind: "user", id: "person-1" }, {
+        authConfig: { mode: "oauth" },
+        delegationDirectory: {
+          standingOf: (id: string) => rig.delegations.standingOf(id),
+          ...directory,
+        },
+        integrationDirectory: { standingOf: () => ({ kind: "active" }) },
+      } as unknown as ConnectionContext, {});
+    const recordOf = (id: string) => rig.delegations.recordOf(id);
+    assert(recordOf(auth.delegation)?.oauth !== undefined);
+    assertEquals(linkedIn({ recordOf }), undefined);
+    const plain = linkedIn({
+      recordOf: (id) => ({ ...recordOf(id)!, oauth: undefined }),
+    });
+    assert(plain !== undefined);
   });
 });
 

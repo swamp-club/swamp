@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { InitiatorCheck } from "../../domain/models/initiator_check.ts";
+import type { LinkedInitiator } from "../../domain/models/linked_initiator.ts";
 import { RunWarnings } from "../models/run_warnings.ts";
 import { receiptForRunView } from "../../domain/workflows/signal_wait.ts";
 import type { RunHandover } from "../../domain/workflows/run_handover.ts";
@@ -467,6 +468,8 @@ export interface WorkflowRunInput {
   initiatedByUsername?: string;
   /** serve-internal: serve checked who started this run; never set from a client */
   initiatorChecked?: InitiatorCheck;
+  /** serve-internal: serve found the link the starting app acts under; never set from a client */
+  initiatorLinked?: LinkedInitiator;
   startKey?: RunStartKeyData;
   /** serve-internal: the item a signal started the run for; never set from a client */
   signalItem?: SignalItem;
@@ -1350,6 +1353,7 @@ export async function* workflowRun(
                   client: resolvedInput.client,
                   initiatedByUsername: resolvedInput.initiatedByUsername,
                   initiatorChecked: resolvedInput.initiatorChecked,
+                  initiatorLinked: resolvedInput.initiatorLinked,
                   startKey: resolvedInput.startKey,
                   signalItem: resolvedInput.signalItem,
                   runId: resolvedInput.runId,

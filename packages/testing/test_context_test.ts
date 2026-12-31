@@ -631,6 +631,14 @@ Deno.test("createModelTestContext: exposes what serve checked of who started the
   assertEquals(context.initiatorChecked, { client: "direct:cli" });
 });
 
+Deno.test("createModelTestContext: exposes the app that started the run only when it is given", () => {
+  assertEquals("initiatorLinked" in createModelTestContext().context, false);
+  const initiatorLinked = { app: "ops", link: "l1", consentedAt: "2026-12-01" };
+  const { context } = createModelTestContext({ initiatorLinked });
+  assertEquals(context.initiatorLinked, initiatorLinked);
+  assertEquals("initiatorChecked" in context, false);
+});
+
 Deno.test("readResourcePaths: returns only those places from a stored resource", async () => {
   const { context } = createModelTestContext({
     storedResources: {

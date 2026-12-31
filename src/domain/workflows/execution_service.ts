@@ -232,6 +232,7 @@ import {
   processLockHolderMarker,
 } from "../datastore/lock_holder_marker.ts";
 import type { InitiatorCheck } from "../models/initiator_check.ts";
+import type { LinkedInitiator } from "../models/linked_initiator.ts";
 import type { WokenChain } from "../models/lifecycle.ts";
 import {
   trustedRunChain,
@@ -1160,6 +1161,7 @@ export interface StepExecutionContext {
   skipAllChecks?: boolean;
   initiatedBy?: string;
   initiatorChecked?: InitiatorCheck;
+  initiatorLinked?: LinkedInitiator;
   dataBaseDir?: string;
   /** the run's definition repository, so name hints outlive a single step */
   definitionRepo?: YamlDefinitionRepository;
@@ -3345,6 +3347,7 @@ export class DefaultStepExecutor implements StepExecutor {
           outputId,
           initiatedBy: ctx.initiatedBy,
           initiatorChecked: ctx.initiatorChecked,
+          initiatorLinked: ctx.initiatorLinked,
           tagOverrides: workflowTagOverrides,
           runtimeTags: wokenChainTags(ctx.runtimeTags, ctx.wokenChain),
           ...(ctx.wokenChain !== undefined
@@ -3774,6 +3777,7 @@ interface StepOptions {
   initiatedByUsername?: string;
   /** a new run's own steps only: never a resume's or a nested run's */
   initiatorChecked?: InitiatorCheck;
+  initiatorLinked?: LinkedInitiator;
   /**
    * `root.key` binding paths (e.g. `inputs.token`, `self.item`) whose values
    * came from resume-time inputs. Those are audited by key only and must
@@ -4094,6 +4098,7 @@ export class WorkflowExecutionService {
       client?: string;
       initiatedByUsername?: string;
       initiatorChecked?: InitiatorCheck;
+      initiatorLinked?: LinkedInitiator;
       startKey?: RunStartKeyData;
       signalItem?: SignalItem;
       /** an id the caller handed out before the run existed */
@@ -4633,6 +4638,7 @@ export class WorkflowExecutionService {
         client: options?.client,
         initiatedByUsername: options?.initiatedByUsername,
         initiatorChecked: options?.initiatorChecked,
+        initiatorLinked: options?.initiatorLinked,
         secretRedactor,
         sensitiveValues,
         sanitizedTasks,
@@ -8141,6 +8147,7 @@ export class WorkflowExecutionService {
           skipAllChecks: options.skipAllChecks,
           initiatedBy: options.initiatedBy,
           initiatorChecked: options.initiatorChecked,
+          initiatorLinked: options.initiatorLinked,
           dataBaseDir: this.dataBaseDir,
           definitionRepo: this.definitionRepo,
           datastoreResolver: this.datastoreResolver,

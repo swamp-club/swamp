@@ -350,6 +350,16 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    */
   readonly initiatorChecked?: { readonly client: string };
   /**
+   * Present when an app started exactly this run for the person in
+   * `initiatedBy`, under a link they agreed to. It proves the link, not that
+   * they clicked. A run never has both this and `initiatorChecked`.
+   */
+  readonly initiatorLinked?: {
+    readonly app: string;
+    readonly link: string;
+    readonly consentedAt: string;
+  };
+  /**
    * Acts as whoever started this run, within a ceiling. Absent on a remote
    * worker and in a method that was itself run this way.
    */
