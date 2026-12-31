@@ -99,6 +99,11 @@ export async function setProfile(
       "nothing_to_set",
     );
   }
+  const removesOnly = Object.values(changes)
+    .every((value) => value === undefined || value === null);
+  if (removesOnly && await repository.find(name) === undefined) {
+    throw unknownProfile(name);
+  }
   const profile = await repository.update(name, changes);
   return viewOf({ kind: "valid", profile }, active);
 }

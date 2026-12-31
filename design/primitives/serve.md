@@ -1168,14 +1168,14 @@ profiles:
 
 Every setting takes the first value found in this order:
 
-| Rank | Source                                                               |
-| ---- | -------------------------------------------------------------------- |
+| Rank | Source                                                                     |
+| ---- | -------------------------------------------------------------------------- |
 | 1    | the command's own flag (`--server`, `--token`, `--ca-cert`, `--log-level`) |
-| 2    | the profile named by `--profile`                                     |
-| 3    | the setting's own `SWAMP_*` variable                                 |
-| 4    | the profile named by `SWAMP_PROFILE`                                 |
-| 5    | `.swamp.yaml`                                                        |
-| 6    | the default; for a token, the stored sign-in                         |
+| 2    | the profile named by `--profile`                                           |
+| 3    | the setting's own `SWAMP_*` variable                                       |
+| 4    | the profile named by `SWAMP_PROFILE`                                       |
+| 5    | `.swamp.yaml`                                                              |
+| 6    | the default; for a token, the stored sign-in                               |
 
 For the address, rank 3 is `SWAMP_SERVE_URL`, then `SWAMP_SERVER_URL`.
 
@@ -1185,11 +1185,11 @@ Four rules hold whatever the order gives:
   `SWAMP_SERVER_TOKEN_FILE` and `SWAMP_SERVE_EXTRA_HEADERS` are not sent to that
   profile's server, even when the profile has no credential of its own, so a
   token left in the shell for staging never reaches production. A withheld
-  variable is reported when nothing takes its place. `SWAMP_PROFILE` leaves them in force, which lets CI pair it with
-  a token variable. The AWS CLI treats `--profile` and `AWS_PROFILE` the same
-  way. It differs for other settings, where its variables outrank `--profile`;
-  here that would let a leftover `SWAMP_SERVE_URL` redirect
-  `--profile prod`.
+  variable is reported when nothing takes its place. `SWAMP_PROFILE` leaves them
+  in force, which lets CI pair it with a token variable. The AWS CLI treats
+  `--profile` and `AWS_PROFILE` the same way. It differs for other settings,
+  where its variables outrank `--profile`; here that would let a leftover
+  `SWAMP_SERVE_URL` redirect `--profile prod`.
 - **Connection settings are for the profile's own server.** The token file
   applies to the exact address. The headers, CA certificate and timeout apply to
   its origin, since a workspace under a host shares the host's proxy. When
@@ -1228,13 +1228,13 @@ profile.
 With `--server`, the CLI opens a WebSocket, sends one request and consumes the
 event stream (`src/cli/remote_run.ts`). A profile takes its place in both
 orders below as [Named profiles](#named-profiles) says. URL: the flag, then
-`SWAMP_SERVE_URL`, then `SWAMP_SERVER_URL`. Token: `--token` or `--token-file`, then
-`SWAMP_SERVER_TOKEN_FILE`, then `SWAMP_SERVER_TOKEN`, each environment token
-only for an address `--server` or the environment names (`SWAMP_SERVER_URL`,
-when set, pairs `SWAMP_SERVER_TOKEN` with its server alone), then
-`~/.config/swamp/servers.json` (written by `swamp auth server-login`), then,
-for a hosted workspace, a token obtained through its host (see
-[serve-workspaces § Sign-in](../surfaces/serve-workspaces.md#sign-in)). The
+`SWAMP_SERVE_URL`, then `SWAMP_SERVER_URL`. Token: `--token` or `--token-file`,
+then `SWAMP_SERVER_TOKEN_FILE`, then `SWAMP_SERVER_TOKEN`, each environment
+token only for an address `--server` or the environment names
+(`SWAMP_SERVER_URL`, when set, pairs `SWAMP_SERVER_TOKEN` with its server
+alone), then `~/.config/swamp/servers.json` (written by `swamp auth
+server-login`), then, for a hosted workspace, a token obtained through its host
+(see [serve-workspaces § Sign-in](../surfaces/serve-workspaces.md#sign-in)). The
 server builds deps from the shared `RepositoryContext`, drives the same libswamp
 generator as the local command (`src/serve/deps.ts`), and serialises each event
 back over the socket (`src/serve/serializer.ts`).

@@ -44,7 +44,12 @@ function repository(): ProfileRepository & { updates: number } {
   return {
     updates: 0,
     list: () => Promise.resolve(entries),
-    find: () => Promise.reject(new Error("unused")),
+    find: (name) =>
+      Promise.resolve(
+        name === "prod"
+          ? Profile.create("prod", { server: SERVER })
+          : undefined,
+      ),
     update(name, changes) {
       this.updates++;
       return Promise.resolve(Profile.create(name, changes));
@@ -92,7 +97,7 @@ Deno.test("setProfile: saves a change, a removal included, and refuses having no
     (await setProfile(profiles, "new", { server: SERVER }, undefined)).settings,
     { server: SERVER },
   );
-  await setProfile(profiles, "new", { server: null }, undefined);
+  await setProfile(profiles, "prod", { server: null }, undefined);
   assertEquals(profiles.updates, 2);
   for (const changes of [{}, { server: undefined }]) {
     await refusedWith(
@@ -106,4 +111,13 @@ Deno.test("setProfile: saves a change, a removal included, and refuses having no
 Deno.test("removeProfile: refuses an unknown name", async () => {
   await removeProfile(repository(), "prod");
   await refusedWith("unknown_profile", () => removeProfile(repository(), "no"));
+});
+
+Deno.test("setProfile: a removal alone never creates a profile from a mistyped name", async () => {
+  const profiles = repository();
+  await refusedWith(
+    "unknown_profile",
+    () => setProfile(profiles, "prdo", { caCert: null }, undefined),
+  );
+  assertEquals(profiles.updates, 0);
 });

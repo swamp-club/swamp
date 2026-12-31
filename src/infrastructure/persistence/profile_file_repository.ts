@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { dirname, join } from "@std/path";
-import { Document, isMap, parseDocument, type YAMLMap } from "yaml";
+import { Document, isMap, parseDocument } from "yaml";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
   parseProfileName,
@@ -82,14 +82,13 @@ export class ProfileFileRepository implements ProfileRepository {
     return await this.#edit((document) => {
       const profiles = this.#profilesOf(document);
       const current = Object.hasOwn(profiles, name) ? profiles[name] : {};
-      const merged: Record<string, unknown> = {
-        ...(typeof current === "object" ? current : {}),
-      };
-      for (const key of PROFILE_KEYS) {
-        const value = changes[key];
-        if (value === undefined) continue;
-        if (value === null) delete merged[key];
-        else merged[key] = value;
+      // refuses a value that is no block of settings, which would be lost
+      Profile.create(name, current);
+      const merged: Record<string, unknown> = { ...(current as object | null) };
+      const changed = PROFILE_KEYS.filter((key) => changes[key] !== undefined);
+      for (const key of changed) {
+        if (changes[key] === null) delete merged[key];
+        else merged[key] = changes[key];
       }
       // validated whole before anything is written
       const profile = Profile.create(name, merged);
@@ -97,15 +96,18 @@ export class ProfileFileRepository implements ProfileRepository {
       if (!isMap(document.get(ROOT_KEY, true))) {
         document.set(ROOT_KEY, document.createNode({}));
       }
-      if (!isMap(document.getIn([ROOT_KEY, name], true))) {
-        document.setIn([ROOT_KEY, name], document.createNode({}));
+      const node = document.getIn([ROOT_KEY, name], true);
+      if (isMap(node)) {
+        for (const key of changed) {
+          if (changes[key] === null) node.delete(key);
+          else node.set(key, changes[key]);
+        }
       }
-      const node = document.getIn([ROOT_KEY, name], true) as YAMLMap;
-      for (const key of PROFILE_KEYS) {
-        const value = changes[key];
-        if (value === undefined) continue;
-        if (value === null) node.delete(key);
-        else node.set(key, value);
+      // an alias or a merge key holds settings the edit above cannot reach
+      if (!sameSettings(this.#profilesOf(document)[name], merged)) {
+        const whole = document.createNode(merged);
+        if (isMap(node) && node.anchor) whole.anchor = node.anchor;
+        document.setIn([ROOT_KEY, name], whole);
       }
       return { result: profile, changed: true };
     });
@@ -135,7 +137,7 @@ export class ProfileFileRepository implements ProfileRepository {
         [this.path, ...errorPaths(error)],
       );
     }
-    const document: Document = parseDocument(text);
+    const document: Document = parseDocument(text, { merge: true });
     if (document.errors.length > 0) {
       throw this.#malformed(document.errors[0].message.split("\n")[0]);
     }
@@ -156,10 +158,14 @@ export class ProfileFileRepository implements ProfileRepository {
     if (!isMap(document.contents)) {
       throw this.#malformed(`it must start with "${ROOT_KEY}:"`);
     }
-    const profiles = (document.toJS({ maxAliasCount: 100 }) as Record<
-      string,
-      unknown
-    >)[ROOT_KEY];
+    let profiles: unknown;
+    try {
+      profiles = document.toJS({ maxAliasCount: 100 })[ROOT_KEY];
+    } catch (error) {
+      throw this.#malformed(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
     if (profiles === undefined || profiles === null) return {};
     if (typeof profiles !== "object" || Array.isArray(profiles)) {
       throw this.#malformed(
@@ -167,6 +173,20 @@ export class ProfileFileRepository implements ProfileRepository {
       );
     }
     return profiles as Record<string, unknown>;
+  }
+
+  #assertAliasesResolve(document: Document): void {
+    try {
+      document.toJS({ maxAliasCount: 100 });
+    } catch {
+      throw markErrorPaths(
+        new UserError(
+          `Another profile in ${this.path} reuses this one's settings through a YAML alias, so nothing was changed. Edit the file by hand`,
+          "profile_reused",
+        ),
+        [this.path],
+      );
+    }
   }
 
   #malformed(why: string): UserError {
@@ -197,6 +217,7 @@ export class ProfileFileRepository implements ProfileRepository {
       const document = await this.#load();
       const { result, changed } = change(document);
       if (changed) {
+        this.#assertAliasesResolve(document);
         await atomicWriteTextFile(
           this.path,
           document.toString({ lineWidth: 0 }),
@@ -208,4 +229,14 @@ export class ProfileFileRepository implements ProfileRepository {
       unlockAndClose(lock);
     }
   }
+}
+
+function sameSettings(written: unknown, checked: object): boolean {
+  if (typeof written !== "object" || written === null) return false;
+  const left = new Map(Object.entries(written));
+  const right = Object.entries(checked);
+  return left.size === right.length &&
+    right.every(([key, value]) =>
+      left.has(key) && JSON.stringify(left.get(key)) === JSON.stringify(value)
+    );
 }

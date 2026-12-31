@@ -3212,7 +3212,11 @@ async function runInvocation(
       const prettyOutput = !noColor && isStdinTty();
 
       const logLevel = selectLogLevel(options, marker, hookMode);
-      noteStartupLogLevel(logLevel);
+      noteStartupLogLevel({
+        level: logLevel,
+        raisedByVerbose: logLevel !==
+          selectLogLevel({ ...options, verbose: false }, marker, hookMode),
+      });
 
       const forceLog = options.log ?? false;
       const verbose = options.verbose ?? false;

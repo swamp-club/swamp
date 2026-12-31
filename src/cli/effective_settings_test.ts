@@ -29,6 +29,7 @@ import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.t
 import { setActiveProfile } from "../infrastructure/profile/active_profile_state.ts";
 import {
   effectiveSettings,
+  logLevelFlagOf,
   telemetryOptOutOrigin,
 } from "./effective_settings.ts";
 import { implicitServeUrl, resolveServerToken } from "./remote_run.ts";
@@ -253,4 +254,14 @@ Deno.test("effectiveSettings: a flag and an unusable timeout variable are told a
   } finally {
     setActiveProfile(undefined);
   }
+});
+
+Deno.test("logLevelFlagOf: names the flag that decided the level", () => {
+  assertEquals(logLevelFlagOf({}, false), undefined);
+  assertEquals(logLevelFlagOf({}, true), "--verbose");
+  assertEquals(logLevelFlagOf({ logLevel: "info" }, true), "--log-level");
+  assertEquals(
+    logLevelFlagOf({ quiet: true, logLevel: "info" }, false),
+    "--quiet",
+  );
 });

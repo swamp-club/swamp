@@ -58,6 +58,7 @@ import { TelemetryPreferencesFileRepository } from "../../infrastructure/persist
 import { telemetryOptOutEnvVarsSet } from "../../infrastructure/telemetry/telemetry_opt_out_env.ts";
 import {
   effectiveSettings,
+  logLevelFlagOf,
   telemetryOptOutOrigin,
 } from "../effective_settings.ts";
 
@@ -66,10 +67,39 @@ type AnyOptions = any;
 
 const activeName = () => getActiveProfile()?.profile.name;
 
+/** startup lets these commands answer with a bad profile selected; they say so */
+async function warnUnusableSelection(
+  logger: { warn(message: string, values: Record<string, unknown>): void },
+): Promise<void> {
+  const selected = selectedProfile(Deno.args);
+  if (selected === undefined || getActiveProfile() !== undefined) return;
+  try {
+    await loadSelectedProfile(selected);
+  } catch (error) {
+    if (!(error instanceof UserError)) throw error;
+    logger.warn("The selected profile is not in use: {reason}", {
+      reason: error.message,
+    });
+  }
+}
+
+/** set's flags beside the keys they write, so --unset takes either spelling */
+const KEY_OF_FLAG: Readonly<Record<string, ProfileKey>> = {
+  "token-file": "tokenFile",
+  "ca-cert": "caCert",
+  "extra-headers-file": "extraHeadersFile",
+  "timeout-ms": "timeoutMs",
+  "default-log-level": "logLevel",
+  "usage-telemetry": "telemetry",
+  "telemetry-endpoint": "telemetryEndpoint",
+  "explicit-only": "explicitOnly",
+};
+
 const profileListCommand = new Command()
   .description("List the profiles in profiles.yaml")
   .action(async function (options: AnyOptions) {
     const ctx = createContext(options as GlobalOptions, ["profile", "list"]);
+    await warnUnusableSelection(ctx.logger);
     renderProfiles(
       ctx.outputMode,
       await listProfiles(new ProfileFileRepository(), activeName()),
@@ -81,6 +111,7 @@ const profileShowCommand = new Command()
   .arguments("<name:string>")
   .action(async function (options: AnyOptions, name: string) {
     const ctx = createContext(options as GlobalOptions, ["profile", "show"]);
+    await warnUnusableSelection(ctx.logger);
     renderProfile(
       ctx.outputMode,
       await showProfile(new ProfileFileRepository(), name, activeName()),
@@ -134,7 +165,13 @@ const profileSetCommand = new Command()
     "--explicit-only",
     "Refuse this profile when SWAMP_PROFILE chooses it, so only --profile runs commands on its server; undo with --unset explicitOnly",
   )
-  .option("--unset <key:string>", "Remove a setting", { collect: true })
+  .option(
+    "--unset <key:string>",
+    "Remove a setting, by its flag's name or its name in profiles.yaml",
+    {
+      collect: true,
+    },
+  )
   .action(async function (options: AnyOptions, name: string) {
     const ctx = createContext(options as GlobalOptions, ["profile", "set"]);
     const repository = new ProfileFileRepository();
@@ -150,7 +187,8 @@ const profileSetCommand = new Command()
 function changesFrom(options: AnyOptions): ProfileChanges {
   const removed: Partial<Record<ProfileKey, null>> = {};
   for (const key of (options.unset ?? []) as string[]) {
-    const known = PROFILE_KEYS.find((candidate) => candidate === key);
+    const spelled = Object.hasOwn(KEY_OF_FLAG, key) ? KEY_OF_FLAG[key] : key;
+    const known = PROFILE_KEYS.find((candidate) => candidate === spelled);
     if (known === undefined) {
       throw new UserError(
         `Unknown setting ${JSON.stringify(key)}. Settings: ${
@@ -226,14 +264,11 @@ const profileCurrentCommand = new Command()
         markerLogLevel: marker?.logLevel,
         markerTelemetryEndpoint: marker?.telemetryEndpoint,
         credentials: new FileServerCredentialRepository(),
-        logLevel: startupLogLevel(),
-        logLevelFlag: options.quiet
-          ? "--quiet"
-          : options.logLevel !== undefined
-          ? "--log-level"
-          : options.verbose
-          ? "--verbose"
-          : undefined,
+        logLevel: startupLogLevel().level,
+        logLevelFlag: logLevelFlagOf(
+          options,
+          startupLogLevel().raisedByVerbose,
+        ),
         telemetryEndpoint: telemetry?.telemetryEndpoint,
         telemetryOptOut: telemetryOptOutOrigin({
           active: getActiveProfile(),

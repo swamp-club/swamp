@@ -56,6 +56,15 @@ export interface EffectiveSettingsInput {
 
 export type Origin = Pick<EffectiveSetting, "source" | "variable">;
 
+export function logLevelFlagOf(
+  options: { quiet?: boolean; logLevel?: string },
+  raisedByVerbose: boolean,
+): string | undefined {
+  if (options.quiet) return "--quiet";
+  if (options.logLevel !== undefined) return "--log-level";
+  return raisedByVerbose ? "--verbose" : undefined;
+}
+
 /** any one opt-out is enough, so the first found is told; undefined when there is none */
 export function telemetryOptOutOrigin(input: {
   readonly active: ActiveProfile | undefined;

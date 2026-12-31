@@ -67,3 +67,33 @@ Deno.test("profile set: every option is accepted beside the root's global option
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("profile set --unset: takes a flag's spelling or the key's", async () => {
+  const dir = await Deno.makeTempDir();
+  const log = console.log;
+  console.log = () => {};
+  try {
+    const repository = new ProfileFileRepository(dir);
+    await repository.update("p", {
+      server: "wss://p.example",
+      caCert: "c",
+      logLevel: "debug",
+      explicitOnly: true,
+    });
+    await withMockedEnv({ SWAMP_CONFIG_DIR: dir }, async () => {
+      // deno-fmt-ignore
+      await createRootCommand(false).command("profile", profileCommand).parse([
+        "profile", "set", "p", "--json",
+        "--unset", "ca-cert",
+        "--unset", "logLevel",
+        "--unset", "explicit-only",
+      ]);
+    });
+    assertEquals((await repository.find("p"))?.settings, {
+      server: "wss://p.example",
+    });
+  } finally {
+    console.log = log;
+    await Deno.remove(dir, { recursive: true });
+  }
+});

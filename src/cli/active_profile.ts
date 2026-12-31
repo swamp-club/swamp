@@ -37,15 +37,21 @@ import {
 
 export const PROFILE_FLAG = "--profile";
 
-const startup = processRuntimeSlot<{ logLevel: string }>(() => ({
-  logLevel: "info",
+interface StartupLogLevel {
+  readonly level: string;
+  /** --verbose only lifts info to debug, so a level set otherwise is not its doing */
+  readonly raisedByVerbose: boolean;
+}
+
+const startup = processRuntimeSlot<{ logLevel: StartupLogLevel }>(() => ({
+  logLevel: { level: "info", raisedByVerbose: false },
 }));
 
-export function noteStartupLogLevel(level: string): void {
+export function noteStartupLogLevel(level: StartupLogLevel): void {
   startup().logLevel = level;
 }
 
-export function startupLogLevel(): string {
+export function startupLogLevel(): StartupLogLevel {
   return startup().logLevel;
 }
 
