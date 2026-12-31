@@ -51,6 +51,9 @@ class World {
   runs: LocalRun[] = [];
   /** how many looks a suspended serve is still draining */
   drains = 2;
+  /** when the running work ends, and when more begins */
+  endsAt = 2_000;
+  moreAt = Infinity;
   outcomes = new Map<string, LocalRunOutcome>();
   interrupted: LocalInterruptedRun[] = [cut("old")];
   /** cut off by the stop, whatever ran when it was asked */
@@ -102,7 +105,10 @@ class World {
       },
       sleep: (ms) => {
         this.clock += ms;
-        if (this.clock >= 2_000) this.runs = [];
+        if (this.clock === this.moreAt) {
+          this.runs = [...this.runs, { id: "late", what: "pack", steps: [] }];
+        }
+        if (this.clock >= this.endsAt) this.runs = [];
         return Promise.resolve();
       },
       now: () => this.clock,
@@ -136,21 +142,26 @@ Deno.test("runLocalDown: unmarks only once the serve has stopped, and again does
 
 Deno.test("runLocalDown: waits for running work, and with force says how each run ended", async () => {
   const waited = new World();
-  waited.runs = [{ id: "r1", what: "order ship" }];
+  waited.runs = [{ id: "r1", what: "order ship", steps: [] }];
   assertEquals(await waited.down(), DOWN);
   assertEquals(waited.clock >= 2_000, true);
 
   const forced = new World();
-  const [done, failed] = [{ id: "r2", what: "pack" }, { id: "r3", what: "x" }];
-  forced.runs = [{ id: "r1", what: "order ship" }, done, failed];
+  const [done, failed] = [{ id: "r2", what: "pack", steps: [] }, {
+    id: "r3",
+    what: "x",
+    steps: [],
+  }];
+  forced.runs = [{ id: "r1", what: "order ship", steps: [] }, done, failed];
   forced.outcomes = new Map([["r2", "completed"], ["r3", "failed"]]);
   // late began after the runs were listed
   forced.cutByStop = [cut("r1"), cut("late")];
   assertEquals(await forced.down(true), {
     ...DOWN,
     interrupted: [cut("r1"), cut("late")],
-    ended: [{ ...done, outcome: "completed" }, {
-      ...failed,
+    ended: [{ id: "r2", what: "pack", outcome: "completed" }, {
+      id: "r3",
+      what: "x",
       outcome: "failed",
     }],
   });
@@ -187,4 +198,23 @@ Deno.test("runLocalDown: a serve that never stops keeps its mark", async () => {
   world.drains = Infinity;
   await assertRejects(() => world.down(), Error, "still finishing its work");
   assertEquals(world.mark?.name, "shop");
+});
+
+Deno.test("runLocalDown: a long wait names the work again each minute, and at once when it changes", async () => {
+  const world = new World();
+  world.runs = [{ id: "r1", what: "order ship", steps: [] }];
+  world.moreAt = 9_500;
+  world.endsAt = 131_000;
+  const said: [number, string[]][] = [];
+  for await (const event of runLocalDown(world.deps(), { force: false })) {
+    if (event.kind === "running") {
+      said.push([event.waitedMs, event.runs.map((run) => run.id)]);
+    }
+  }
+  assertEquals(said, [
+    [0, ["r1"]],
+    [10_000, ["r1", "late"]],
+    [70_000, ["r1", "late"]],
+    [130_000, ["r1", "late"]],
+  ]);
 });

@@ -31,7 +31,7 @@ await initializeLogging({});
 interface Leaf {
   readonly path: string[];
   readonly takesServer: boolean;
-  readonly onlyByFlag: boolean;
+  readonly options: string[];
 }
 
 function leavesOf(command: AnyCommand, above: readonly string[] = []): Leaf[] {
@@ -41,8 +41,7 @@ function leavesOf(command: AnyCommand, above: readonly string[] = []): Leaf[] {
     return [{
       path: [...above],
       takesServer: server !== undefined,
-      // such a command ignores the address of the local serve
-      onlyByFlag: /\. Only this flag sends/.test(server?.description ?? ""),
+      options: command.getOptions(true).map((o) => `--${o.name}`),
     }];
   }
   return children.flatMap((child) =>
@@ -61,11 +60,11 @@ Deno.test("local serve: every command says what it does in a repo served locally
   );
 });
 
-Deno.test("local serve: a command that takes no --server, or no address but that flag's, is never sent to the serve", () => {
+Deno.test("local serve: a command that takes no --server is never sent to the serve", () => {
   // it would write beside the serve while its row says it goes there
   assertEquals(
-    leaves.filter(({ path, takesServer, onlyByFlag }) =>
-      (!takesServer || onlyByFlag) && localServeCommandRule(path) === "serve"
+    leaves.filter(({ path, takesServer }) =>
+      !takesServer && localServeCommandRule(path) === "serve"
     ).map(({ path }) => path.join(" ")),
     [],
     "answer refuse if it writes the repo's datastore, else here",
@@ -74,7 +73,58 @@ Deno.test("local serve: a command that takes no --server, or no address but that
 
 Deno.test("local serve: no row names a command that is gone", () => {
   const gone = Object.keys(LOCAL_SERVE_COMMANDS).filter((row) =>
-    !leaves.some(({ path }) => `${path.join(" ")} `.startsWith(`${row} `))
+    !leaves.some(({ path, options }) => {
+      const [command, option] = row.split(/ (?=--)/);
+      return `${path.join(" ")} `.startsWith(`${command} `) &&
+        (option === undefined || options.includes(option));
+    })
   );
   assertEquals(gone, []);
+});
+
+/** each was read: its row is right, or it only names, checks or reports the address */
+const READS_SERVER_ITSELF = [
+  "data_get.ts",
+  "datastore_compact.ts",
+  "datastore_log.ts",
+  "datastore_migrate_v3.ts",
+  "doctor_datastores.ts",
+  "model_search.ts",
+  "profile.ts",
+  "repo_init.ts",
+  "workflow_approvals.ts",
+  "workflow_approve.ts",
+  "workflow_cancel.ts",
+  "workflow_recover.ts",
+  "workflow_reject.ts",
+  "workflow_resume.ts",
+  "workflow_run.ts",
+  "workflow_search.ts",
+  "workspace_promote.ts",
+];
+
+Deno.test("local serve: a command that reads --server without resolveServeUrl is a known one", async () => {
+  const dir = new URL("../src/cli/commands/", import.meta.url);
+  const found: string[] = [];
+  for await (const { name } of Deno.readDir(dir)) {
+    if (!name.endsWith(".ts") || name.endsWith("_test.ts")) continue;
+    const text = (await Deno.readTextFile(new URL(name, dir)))
+      .replaceAll(/resolveServeUrl\(\s*options\.server\b/g, "");
+    if (/\boptions\.server\b/.test(text)) found.push(name);
+  }
+  assertEquals(
+    found.toSorted(),
+    READS_SERVER_ITSELF,
+    "it may ignore the local serve's address: give its command a refuse or here row, then add it",
+  );
+});
+
+Deno.test("local serve: compact goes to the serve only with --history", () => {
+  const rule = (options: string[]) =>
+    localServeCommandRule(["datastore", "compact"], options);
+  assertEquals([rule([]), rule(["--json"]), rule(["--json", "--history"])], [
+    "refuse",
+    "refuse",
+    "serve",
+  ]);
 });

@@ -82,18 +82,29 @@ export async function runningWork(folder: string): Promise<LocalRun[]> {
   const rows = runningRows(folder);
   if (rows.length === 0) return [];
   const repoContext = await readContext(folder);
-  const nested = new Set(
+  const workflows = new Map(
     (await repoContext.workflowRunRepo.findGlobalByStatus("running"))
-      .filter(({ run }) => run.parentRun !== undefined)
-      .map(({ run }) => String(run.id)),
+      .map(({ run }) => [String(run.id), run]),
   );
+  const top = rows.filter((run) =>
+    workflows.get(run.id)?.parentRun === undefined
+  );
+  // a nested run can outlive the one that started it, and is waited for too
   return await Promise.all(
-    rows.filter((run) => !nested.has(run.id)).map(async (run) => ({
+    (top.length > 0 ? top : rows).map(async (run) => ({
       id: run.id,
       what: run.runKind === "model_method"
         ? `${await behaviorName(repoContext, run)} ${run.methodName}`
         : run.workflowName ?? "a workflow",
+      steps: stepsInProgress(workflows.get(run.id)),
     })),
+  );
+}
+
+function stepsInProgress(run: WorkflowRun | undefined): string[] {
+  return (run?.jobs ?? []).flatMap((job) =>
+    job.steps.filter((step) => step.status === "running")
+      .map((step) => `${job.jobName}/${step.stepName}`)
   );
 }
 
@@ -176,7 +187,8 @@ async function judged(
   run: WorkflowRun,
   workflowId: WorkflowId,
 ): Promise<LocalInterruptedRun> {
-  // the serve up starts has a worker pool, this process has none
+  // the serve up starts has a worker pool, this process has none; serve also asks its
+  // claim store, which only a shared datastore needs, and up refuses those
   const verdict = await verdictFor({ repoContext }, run, workflowId, true);
   const refusal = verdict.kind === "refuse"
     ? verdict.refusal

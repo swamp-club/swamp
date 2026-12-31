@@ -113,8 +113,10 @@ function logText(
           : []),
         ...(event.problems.length > 0
           ? [
-            yellow("It needs attention:"),
-            ...event.problems.map((problem) => `  - ${one(problem)}`),
+            yellow(
+              "It needs attention. Once fixed, check with swamp serve local status:",
+            ),
+            ...event.problems.map((problem) => yellow(`  - ${one(problem)}`)),
           ]
           : []),
       ].join("\n");
@@ -122,7 +124,12 @@ function logText(
 }
 
 function runLines(runs: readonly LocalRun[]): string[] {
-  return runs.map((run) => `  ${one(run.what)} ${dim(`(${one(run.id)})`)}`);
+  return runs.map((run) => {
+    const at = run.steps.length === 0
+      ? ""
+      : `, at ${run.steps.map(one).join(", ")}`;
+    return `  ${one(run.what)}${at} ${dim(`(${one(run.id)})`)}`;
+  });
 }
 
 const INTERRUPTED_SHOWN = 10;
@@ -186,6 +193,15 @@ export function renderLocalDownEvent(
   writeOutput(downText(event).join("\n"));
 }
 
+function waitingLine(waitedMs: number): string {
+  const seconds = Math.round(waitedMs / 1000);
+  if (seconds === 0) return "Waiting for running work to finish:";
+  const waited = seconds < 60
+    ? `${seconds} s`
+    : `${Math.floor(seconds / 60)} min`;
+  return `Still waiting after ${waited} for running work to finish:`;
+}
+
 function downText(event: LocalDownEvent): string[] {
   switch (event.kind) {
     case "not-up":
@@ -194,7 +210,7 @@ function downText(event: LocalDownEvent): string[] {
       ];
     case "running":
       return [
-        event.waiting ? "Waiting for running work to finish:" : yellow(
+        event.waiting ? waitingLine(event.waitedMs) : yellow(
           "Stopping while work runs, which has a short while to finish:",
         ),
         ...runLines(event.runs),

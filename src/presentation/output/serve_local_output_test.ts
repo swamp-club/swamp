@@ -125,6 +125,36 @@ Deno.test("renderLocalDownEvent: says of each run how it ended or what goes on w
   );
 });
 
+Deno.test("renderLocalDownEvent: a wait names each run and its step, and the two ways out", () => {
+  const event = {
+    kind: "running",
+    name: "shop",
+    runs: [{ id: "r1", what: "order-check", steps: ["stage/ask"] }, {
+      id: "r2",
+      what: "order-1 ship",
+      steps: [],
+    }],
+    waiting: true,
+    waitedMs: 0,
+  } as const;
+  const text = captured(() => renderLocalDownEvent(event, "log"));
+  for (
+    const part of [
+      "Waiting for running work to finish:",
+      "order-check, at stage/ask (r1)",
+      "order-1 ship (r2)",
+      "Ctrl-C leaves the repo served",
+      "swamp serve local down --force",
+    ]
+  ) assertStringIncludes(text, part);
+  assertStringIncludes(
+    captured(() =>
+      renderLocalDownEvent({ ...event, waitedMs: 120_500 }, "log")
+    ),
+    "Still waiting after 2 min",
+  );
+});
+
 Deno.test("renderLocalServeStatus: gives the reasons and the datastore, and one JSON document", () => {
   const health = { kind: "unhealthy", reasons: ["no grant\x1b[31m"] } as const;
   const text = captured(() => renderLocalServeStatus(REPORT, health, "log"));

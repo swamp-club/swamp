@@ -3023,7 +3023,9 @@ async function runInvocation(
     !isCrossWorkspaceSearch(commandInfo) &&
     !Deno.env.get("SWAMP_DATASTORE") && implicitServeUrl() === undefined
   ) {
-    const rule = localServeCommandRule(noticeCommandPath) ?? "here";
+    const rule =
+      localServeCommandRule(noticeCommandPath, commandInfo.optionKeys) ??
+        "here";
     if (rule !== "here") {
       const routing = await import("./local_serve_routing.ts");
       setLocalServeAddress(

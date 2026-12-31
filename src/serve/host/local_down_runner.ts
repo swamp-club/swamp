@@ -30,11 +30,17 @@ export const LOCAL_DOWN_COMMAND = "swamp serve local down";
 /** the host's stop grace, and time to write the status */
 const STOP_WAIT_MS = 120_000;
 const POLL_MS = 500;
+/** how often the waiting looks for work that came or went */
+const LOOK_MS = 5_000;
+/** and how long it is silent at most */
+const REPORT_MS = 60_000;
 
 export interface LocalRun {
   readonly id: string;
   /** a workflow's name, or a behavior's and its method */
   readonly what: string;
+  /** a workflow's steps in progress, as job/step */
+  readonly steps: readonly string[];
 }
 
 /** how a run ended that was not cut off */
@@ -73,18 +79,51 @@ export type LocalDownEvent =
     readonly name: string;
     readonly runs: readonly LocalRun[];
     readonly waiting: boolean;
+    readonly waitedMs: number;
   }
   | {
     readonly kind: "down";
     readonly name: string;
     readonly interrupted: readonly LocalInterruptedRun[];
     /** ran when the stop began and ended by themselves */
-    readonly ended: readonly (LocalRun & {
+    readonly ended: readonly (Omit<LocalRun, "steps"> & {
       readonly outcome: LocalRunOutcome;
     })[];
     readonly serviceRemoved: boolean;
     readonly hostRuns: boolean;
   };
+
+/** says what it waits for at first, when that changes, and at least every REPORT_MS */
+async function* waitForWork(
+  name: string,
+  deps: LocalDownDeps,
+): AsyncGenerator<LocalDownEvent> {
+  const start = deps.now();
+  let shown = "";
+  let lookAt = start;
+  let reportAt = start;
+  while (await deps.running()) {
+    const now = deps.now();
+    if (now >= lookAt) {
+      const runs = await deps.runs();
+      const ids = runs.map((run) => run.id).toSorted().join(" ");
+      if (runs.length > 0 && (ids !== shown || now >= reportAt)) {
+        yield {
+          kind: "running",
+          name,
+          runs,
+          waiting: true,
+          waitedMs: now - start,
+        };
+        shown = ids;
+        reportAt = now + REPORT_MS;
+      }
+      // work that ended between the two looks is no answer yet
+      lookAt = runs.length > 0 ? now + LOOK_MS : now;
+    }
+    await deps.sleep(POLL_MS);
+  }
+}
 
 /** the mark goes last, so until the serve has stopped this repo's commands never write beside it */
 export async function* runLocalDown(
@@ -103,7 +142,7 @@ export async function* runLocalDown(
     : null;
   const active = (await deps.wanted(name))?.wanted === "active";
   let interrupted: readonly LocalInterruptedRun[] = [];
-  const ended: (LocalRun & { outcome: LocalRunOutcome })[] = [];
+  const ended: (Omit<LocalRun, "steps"> & { outcome: LocalRunOutcome })[] = [];
   if (active && address === null) {
     await deps.suspendOffline(name);
     // what the host's end cut off, which nobody has been told of
@@ -111,21 +150,20 @@ export async function* runLocalDown(
       run.next !== "run-again"
     );
   } else if (active && address !== null) {
-    if (await deps.running()) {
+    if (options.force) {
       const runs = await deps.runs();
       if (runs.length > 0) {
-        yield { kind: "running", name, runs, waiting: !options.force };
+        yield { kind: "running", name, runs, waiting: false, waitedMs: 0 };
       }
-    }
-    while (!options.force && await deps.running()) await deps.sleep(POLL_MS);
+    } else yield* waitForWork(name, deps);
     const earlier = new Set((await deps.interrupted()).map((run) => run.id));
     const runs = await deps.runs();
     await deps.suspend(address, name);
     await waitStopped(name, deps);
     const outcomes = await deps.outcomes(runs.map((run) => run.id));
-    for (const run of runs) {
-      const outcome = outcomes.get(run.id);
-      if (outcome !== undefined) ended.push({ ...run, outcome });
+    for (const { id, what } of runs) {
+      const outcome = outcomes.get(id);
+      if (outcome !== undefined) ended.push({ id, what, outcome });
     }
     // read afterwards, so a run that began just before the stop is named too
     interrupted = (await deps.interrupted()).filter((run) =>

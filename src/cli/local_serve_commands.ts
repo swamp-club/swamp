@@ -20,7 +20,7 @@
 /** in a repo served locally: sent to its serve, refused as a write beside it, or run here as anywhere */
 export type LocalServeCommandRule = "serve" | "refuse" | "here";
 
-/** the longest matching path answers; the rules test requires every command matched */
+/** the longest matching path answers, one with an option of the command first; the rules test requires every command matched */
 export const LOCAL_SERVE_COMMANDS: Readonly<
   Record<string, LocalServeCommandRule>
 > = {
@@ -51,7 +51,9 @@ export const LOCAL_SERVE_COMMANDS: Readonly<
   "datastore type": "here",
   "datastore status": "serve",
   "datastore log": "here",
-  "datastore compact": "serve",
+  // without the option it vacuums the catalog here, which the serve has open
+  "datastore compact": "refuse",
+  "datastore compact --history": "serve",
   "datastore lock status": "here",
   "datastore lock release": "refuse",
   "datastore setup": "refuse",
@@ -134,7 +136,14 @@ export const LOCAL_SERVE_COMMANDS: Readonly<
 
 export function localServeCommandRule(
   commandPath: readonly string[],
+  optionKeys: readonly string[] = [],
 ): LocalServeCommandRule | undefined {
+  for (const option of optionKeys) {
+    const key = [...commandPath, option].join(" ");
+    if (Object.hasOwn(LOCAL_SERVE_COMMANDS, key)) {
+      return LOCAL_SERVE_COMMANDS[key];
+    }
+  }
   for (let length = commandPath.length; length > 0; length--) {
     const key = commandPath.slice(0, length).join(" ");
     if (Object.hasOwn(LOCAL_SERVE_COMMANDS, key)) {
