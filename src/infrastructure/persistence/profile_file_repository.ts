@@ -135,11 +135,15 @@ export class ProfileFileRepository implements ProfileRepository {
         [this.path, ...errorPaths(error)],
       );
     }
-    const document = parseDocument(text);
+    const document: Document = parseDocument(text);
     if (document.errors.length > 0) {
       throw this.#malformed(document.errors[0].message.split("\n")[0]);
     }
-    return document.contents === null ? this.#empty() : document;
+    // a file of comments alone keeps them
+    if (document.contents === null) {
+      document.contents = document.createNode({ [ROOT_KEY]: {} });
+    }
+    return document;
   }
 
   #empty(): Document {

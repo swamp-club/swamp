@@ -183,7 +183,7 @@ export const GLOBAL_OPTIONS: ReadonlySet<string> = new Set([
   "--profile",
 ]);
 
-/** --profile is the one global option that takes a value */
+/** GLOBAL_OPTIONS holds one option that takes a value, which must not be recorded */
 function globalOptionKey(arg: string): string {
   return arg.startsWith("--profile=") ? "--profile" : arg;
 }

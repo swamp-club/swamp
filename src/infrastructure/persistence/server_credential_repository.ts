@@ -29,8 +29,10 @@ import {
 import { atomicWriteTextFile } from "./atomic_write.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { getSwampConfigDir } from "./paths.ts";
-import { getActiveProfile } from "../profile/active_profile_state.ts";
-import { credentialVariablesApplyTo } from "../profile/serve_settings.ts";
+import {
+  credentialVariablesApplyTo,
+  namedServeAddresses,
+} from "../profile/serve_settings.ts";
 
 const SERVERS_FILE = "servers.json";
 const SERVERS_LOCK_FILE = "servers.json.lock";
@@ -158,7 +160,7 @@ export class FileServerCredentialRepository
     if (serverUrl && warn) normalizeEnvServerUrl(serverUrl);
     return envServerTokenBinding(key, serverUrl, [
       this.getServeUrl(),
-      getActiveProfile()?.profile.settings.server,
+      ...namedServeAddresses(),
     ])
       .kind === "bound";
   }

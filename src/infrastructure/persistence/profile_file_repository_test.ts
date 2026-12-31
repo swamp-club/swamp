@@ -147,3 +147,15 @@ Deno.test({
     });
   },
 });
+
+Deno.test("ProfileFileRepository: a file of comments alone keeps them", async () => {
+  await withDir(async (_dir, repository) => {
+    await Deno.writeTextFile(repository.path, "# ask Sam first\n");
+    await repository.update("prod", { server: PROD });
+    assertStringIncludes(
+      await Deno.readTextFile(repository.path),
+      "# ask Sam first",
+    );
+    assertEquals((await repository.find("prod"))?.settings.server, PROD);
+  });
+});

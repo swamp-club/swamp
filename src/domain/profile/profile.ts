@@ -145,7 +145,10 @@ function parseSetting(name: string, key: ProfileKey, value: unknown): unknown {
     if (
       typeof value === "number" && Number.isSafeInteger(value) && value > 0
     ) return value;
-    throw refused(name, "timeoutMs must be a whole number of milliseconds");
+    throw refused(
+      name,
+      "timeoutMs must be a whole number of milliseconds above 0",
+    );
   }
   if (key === "explicitOnly") {
     if (typeof value === "boolean") return value;

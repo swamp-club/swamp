@@ -211,6 +211,10 @@ Deno.test("profileNameRoutedTo: names the profile only when it chose the address
   await run(active("environment", { server: PROD }), env, () => {
     assertEquals(profileNameRoutedTo(PROD), undefined);
   });
+  const same = { SWAMP_SERVE_URL: PROD };
+  await run(active("environment", { server: PROD }), same, () => {
+    assertEquals(profileNameRoutedTo(PROD), undefined);
+  });
 });
 
 Deno.test("requestTimeoutMsFor: a variable that is not a positive number falls back to 30s", async () => {

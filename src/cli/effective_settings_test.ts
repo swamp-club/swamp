@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { join } from "@std/path";
 import type {
   ActiveProfile,
   ProfileSelection,
@@ -82,7 +83,7 @@ async function sources(
 
 Deno.test("effectiveSettings: the sources it names are the ones commands use", async () => {
   const dir = await Deno.makeTempDir();
-  const file = `${dir}/token`;
+  const file = join(dir, "token");
   await Deno.writeTextFile(file, "me.profile");
   const tokens: Record<string, string> = {
     "SWAMP_SERVER_TOKEN": "me.variable",

@@ -484,3 +484,131 @@ Deno.test("profile paths: a leading ~ is home, and a relative path starts at the
     );
   });
 });
+
+Deno.test("profile credentials: a profile SWAMP_SERVE_URL outranks does not widen where the token variables go", async () => {
+  await withSetup(async (setup) => {
+    const prod = "http://prod.example:9090";
+    const file = join(setup.dir, "shell-token");
+    await Deno.writeTextFile(file, "me.filesecret");
+    await setup.profiles.update("prod", { server: prod });
+    const outranked = {
+      SWAMP_PROFILE: "prod",
+      SWAMP_SERVE_URL: "http://staging.example:9090",
+    };
+    for (
+      const token of [
+        { SWAMP_SERVER_TOKEN: "me.shellsecret" },
+        { SWAMP_SERVER_TOKEN_FILE: file },
+      ] as Record<string, string>[]
+    ) {
+      await setup.as([], { ...outranked, ...token }, async () => {
+        assertEquals(
+          await resolveServerToken(prod, undefined, setup.credentials),
+          undefined,
+        );
+        assertEquals(await setup.credentials.get(prod), null);
+        const upstream = await resolveServeUpstream({
+          engine: "v3",
+          commandPath: ["workspace", "promote"],
+          markerServerAddress: prod,
+          credentialRepository: setup.credentials,
+        });
+        assertEquals(upstream?.serverUrl, prod);
+        assertEquals(upstream?.token, undefined);
+      });
+    }
+  });
+});
+
+Deno.test("profile credentials: in every combination a shell token goes only to a server its user pointed it at", async () => {
+  await withSetup(async (setup) => {
+    const servers = {
+      A: "http://a.example:1",
+      B: "http://b.example:1",
+      C: "http://c.example:1",
+    };
+    type Name = keyof typeof servers;
+    const names = Object.keys(servers) as Name[];
+    const some = [undefined, "A", "B"] as const;
+    const file = join(setup.dir, "shell-token");
+    await Deno.writeTextFile(file, "me.shell");
+    await Deno.writeTextFile(join(setup.dir, "own-token"), "me.own");
+    for (const name of ["A", "B"] as const) {
+      await setup.profiles.update(name, { server: servers[name] });
+      await setup.profiles.update(`${name}-own`, {
+        server: servers[name],
+        tokenFile: "own-token",
+      });
+    }
+    let sent = 0;
+    let checked = 0;
+    for (const variable of ["SWAMP_SERVER_TOKEN", "SWAMP_SERVER_TOKEN_FILE"]) {
+      for (const flag of some) {
+        for (const serve of some) {
+          for (const paired of some) {
+            for (const profile of some) {
+              for (const how of ["flag", "environment"] as const) {
+                for (const own of ["", "-own"]) {
+                  for (const target of names) {
+                    const env: Record<string, string> = {
+                      [variable]: variable.endsWith("FILE") ? file : "me.shell",
+                    };
+                    if (serve) env.SWAMP_SERVE_URL = servers[serve];
+                    if (paired) env.SWAMP_SERVER_URL = servers[paired];
+                    const args = profile && how === "flag"
+                      ? ["--profile", profile + own]
+                      : [];
+                    if (profile && how === "environment") {
+                      env.SWAMP_PROFILE = profile + own;
+                    }
+                    const token = await setup.as(
+                      args,
+                      env,
+                      () =>
+                        resolveServerToken(
+                          servers[target],
+                          undefined,
+                          setup.credentials,
+                          flag && servers[flag],
+                        ),
+                    );
+
+                    const profileChose = profile !== undefined &&
+                      (how === "flag" || (!serve && !paired));
+                    const pointedAt = target === flag || target === serve ||
+                      (profileChose && target === profile);
+                    const allowed = !(how === "flag" && target === profile) &&
+                      (variable === "SWAMP_SERVER_TOKEN" && paired
+                        ? target === paired
+                        : pointedAt || target === paired);
+                    const label = JSON.stringify({
+                      variable,
+                      flag,
+                      serve,
+                      paired,
+                      profile: profile && profile + own,
+                      how,
+                      target,
+                    });
+                    assertEquals(token === "me.shell", allowed, label);
+                    if (token === "me.own") {
+                      assertEquals(
+                        own !== "" && target === profile,
+                        true,
+                        label,
+                      );
+                    }
+                    if (allowed) sent++;
+                    checked++;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    assertEquals(checked, 2 * 3 * 3 * 3 * 3 * 2 * 2 * 3);
+    assert(sent > 0 && sent < checked);
+  });
+});

@@ -104,15 +104,13 @@ import {
   setRemoteIndicatorMode,
 } from "./remote_run.ts";
 import {
-  loadSelectedProfile,
+  activateProfile,
   noteStartupLogLevel,
   PROFILE_FLAG,
-  selectedProfile,
 } from "./active_profile.ts";
 import {
   getActiveProfile,
   profileOptsOutOfTelemetry,
-  setActiveProfile,
 } from "../infrastructure/profile/active_profile_state.ts";
 import { rankProfileValue } from "../domain/profile/active_profile.ts";
 import {
@@ -2743,49 +2741,6 @@ async function startupWorkspaceFolder(name: string): Promise<string> {
   return await workspaceFolder(name);
 }
 
-/** these answer without a server, and swamp profile is how a bad name is fixed */
-const PROFILE_TOLERANT_COMMANDS: ReadonlySet<string> = new Set([
-  "",
-  "help",
-  "version",
-  "completions",
-  "profile",
-]);
-
-const HELP_OR_VERSION: ReadonlySet<string> = new Set([
-  "-h",
-  "--help",
-  "-V",
-  "--version",
-]);
-
-function asksHelpOrVersion(args: readonly string[]): boolean {
-  const end = args.indexOf("--");
-  return (end < 0 ? args : args.slice(0, end))
-    .some((arg) => HELP_OR_VERSION.has(arg));
-}
-
-/** false when a profile is selected and could not be used, by a command that runs anyway */
-async function activateProfile(
-  args: readonly string[],
-  commandInfo: CommandInvocationData,
-): Promise<boolean> {
-  setActiveProfile(undefined);
-  const selected = selectedProfile(args);
-  if (selected === undefined) return true;
-  try {
-    setActiveProfile(await loadSelectedProfile(selected));
-    return true;
-  } catch (error) {
-    if (
-      isHookCommand(commandInfo) ||
-      PROFILE_TOLERANT_COMMANDS.has(commandInfo.command) ||
-      asksHelpOrVersion(args)
-    ) return false;
-    throw error;
-  }
-}
-
 function profileWarnings(): DeferredWarning[] {
   const profile = getActiveProfile()?.profile;
   if (profile === undefined || profile.unknownKeys.length === 0) return [];
@@ -2879,7 +2834,11 @@ async function runInvocation(
 
   // before telemetry starts, so a profile's opt-out covers this run and a
   // mistyped name records nothing
-  const profileUnresolved = !await activateProfile(args, commandInfo);
+  const profileUnresolved = !await activateProfile(
+    args,
+    commandInfo.command,
+    isHookCommand(commandInfo),
+  );
 
   const telemetryDisabled = isTelemetryDisabled(args) ||
     isTelemetryDisabledByEnv() ||

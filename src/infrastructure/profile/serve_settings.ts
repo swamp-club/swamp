@@ -26,6 +26,7 @@ import {
   parseExtraHeaders,
   resolveExtraHeaders,
 } from "../../domain/auth/extra_headers.ts";
+import { redactServerUrl } from "../../domain/auth/server_url.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import { getActiveProfile } from "./active_profile_state.ts";
@@ -47,12 +48,17 @@ function profileForOrigin(address: string): ActiveProfile | undefined {
  * --profile outranks the variables, one chosen with SWAMP_PROFILE does not
  */
 export function routedServeAddress(): string | undefined {
+  return profileChoseServer()
+    ? getActiveProfile()?.profile.settings.server
+    : variableServeAddress();
+}
+
+/** false when a variable outranks the profile, even one naming the same server */
+function profileChoseServer(): boolean {
   const active = getActiveProfile();
-  const own = active?.profile.settings.server;
-  const fromVariable = variableServeAddress();
-  if (active?.selectedBy === "flag") return own ?? fromVariable;
+  if (active?.profile.settings.server === undefined) return false;
   // an empty variable must not send a chosen profile's commands to local
-  return fromVariable ? fromVariable : own ?? fromVariable;
+  return active.selectedBy === "flag" || !variableServeAddress();
 }
 
 /**
@@ -72,18 +78,21 @@ export function variableServeAddress(): string | undefined {
 /** the active profile's name when it, and nothing ranked above it, gave the address */
 export function profileNameRoutedTo(address: string): string | undefined {
   const active = getActiveProfile();
-  return active !== undefined &&
-      active.profile.settings.server !== undefined &&
-      routedServeAddress() === active.profile.settings.server &&
-      active.profile.names(address)
+  return active?.profile.names(address) && profileChoseServer()
     ? active.profile.name
     : undefined;
 }
 
-/** addresses the user named outside the repository, which a token variable may bind to */
+/**
+ * addresses the user named outside the repository, which a token variable may
+ * bind to; an outranked profile names none, or its server would be sent a token
+ * meant for the one that outranked it
+ */
 export function namedServeAddresses(): (string | undefined)[] {
   return [
-    getActiveProfile()?.profile.settings.server,
+    profileChoseServer()
+      ? getActiveProfile()?.profile.settings.server
+      : undefined,
     Deno.env.get("SWAMP_SERVE_URL"),
   ];
 }
@@ -123,7 +132,9 @@ export function extraHeadersFor(address: string): Record<string, string> {
   const active = profileForOrigin(address);
   if (variable("SWAMP_SERVE_EXTRA_HEADERS")) {
     if (credentialVariablesApplyTo(address)) return resolveExtraHeaders();
-    if (active?.paths.extraHeadersFile === undefined) warnWithheldHeaders();
+    if (active?.paths.extraHeadersFile === undefined) {
+      warnWithheldHeaders(address);
+    }
   }
   return active?.paths.extraHeadersFile === undefined
     ? {}
@@ -135,11 +146,13 @@ const withheldHeaders = processRuntimeSlot<{ warned: boolean }>(() => ({
 }));
 
 /** a tunnel that needs them refuses the connection without saying why */
-function warnWithheldHeaders(): void {
+function warnWithheldHeaders(address: string): void {
   if (withheldHeaders().warned) return;
   withheldHeaders().warned = true;
   getSwampLogger(["profile"])
-    .warn`SWAMP_SERVE_EXTRA_HEADERS was not sent because --profile chose the server; set extraHeadersFile in the profile, or choose it with SWAMP_PROFILE to send the variable`;
+    .warn`SWAMP_SERVE_EXTRA_HEADERS was not sent to ${
+    redactServerUrl(address) ?? "the server"
+  } because --profile chose it; set extraHeadersFile in the profile, or choose it with SWAMP_PROFILE to send the variable`;
 }
 
 function readHeadersFile(

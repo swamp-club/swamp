@@ -1591,7 +1591,7 @@ function notSettledError(
 }
 
 export const CANCEL_SERVER_DESCRIPTION =
-  "Run through a 'swamp serve' server (ws:// or http://) instead of locally; no local repo required (env: SWAMP_SERVE_URL or SWAMP_SERVER_URL; in a checkout whose datastore is format 3, only this flag runs it on serve, except that in team mode a run this checkout did not start is cancelled on serve without it; the env makes serve its datastore's upstream). For proxy/tunnel pass-through headers see SWAMP_SERVE_EXTRA_HEADERS.";
+  "Run through a 'swamp serve' server (ws:// or http://) instead of locally; no local repo required (env: SWAMP_SERVE_URL or SWAMP_SERVER_URL; in a checkout whose datastore is format 3, only this flag or a profile runs it on serve, except that in team mode a run this checkout did not start is cancelled on serve without it; the env makes serve its datastore's upstream). For proxy/tunnel pass-through headers see SWAMP_SERVE_EXTRA_HEADERS.";
 
 export const workflowCancelCommand = withRemoteOptions(
   new Command()

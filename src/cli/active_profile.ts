@@ -30,7 +30,10 @@ import {
   homeDirectory,
 } from "../infrastructure/persistence/paths.ts";
 import { ProfileFileRepository } from "../infrastructure/persistence/profile_file_repository.ts";
-import { PROFILE_ENV } from "../infrastructure/profile/active_profile_state.ts";
+import {
+  PROFILE_ENV,
+  setActiveProfile,
+} from "../infrastructure/profile/active_profile_state.ts";
 
 export const PROFILE_FLAG = "--profile";
 
@@ -133,4 +136,48 @@ function absolute(path: string): string {
   return isAbsolute(expanded)
     ? expanded
     : resolve(getSwampConfigDir(), expanded);
+}
+
+/** these answer without a server, and swamp profile is how a bad name is fixed */
+const PROFILE_TOLERANT_COMMANDS: ReadonlySet<string> = new Set([
+  "",
+  "help",
+  "version",
+  "completions",
+  "profile",
+]);
+
+const HELP_OR_VERSION: ReadonlySet<string> = new Set([
+  "-h",
+  "--help",
+  "-V",
+  "--version",
+]);
+
+function asksHelpOrVersion(args: readonly string[]): boolean {
+  const end = args.indexOf("--");
+  return (end < 0 ? args : args.slice(0, end))
+    .some((arg) => HELP_OR_VERSION.has(arg));
+}
+
+/** false when a profile is selected and could not be used, by a command that runs anyway */
+export async function activateProfile(
+  args: readonly string[],
+  command: string,
+  hook: boolean,
+): Promise<boolean> {
+  setActiveProfile(undefined);
+  const selected = selectedProfile(args);
+  if (selected === undefined) return true;
+  try {
+    setActiveProfile(await loadSelectedProfile(selected));
+    return true;
+  } catch (error) {
+    if (
+      hook ||
+      PROFILE_TOLERANT_COMMANDS.has(command) ||
+      asksHelpOrVersion(args)
+    ) return false;
+    throw error;
+  }
 }
