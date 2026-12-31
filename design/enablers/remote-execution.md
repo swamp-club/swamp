@@ -1523,7 +1523,9 @@ variable stays, `SWAMP_SERVER_TOKEN` included, because an extension may start a
 
 A nested `swamp` started this way passes the auth gate on the nested pass, with
 that pass's limits: none on Windows or musl, and none when the parent got in
-offline on its signin token alone.
+offline on its signin token alone. The pass also needs the parent to be still
+running when the nested `swamp` starts, so a method that starts one without
+waiting for it gives it the key in `env`. A stored login works without.
 See [vaults § Secret Handoff Beyond the Method](../primitives/vaults.md#secret-handoff-beyond-the-method)
 for what such a child can and cannot reach.
 

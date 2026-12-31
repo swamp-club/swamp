@@ -1168,10 +1168,12 @@ what the tool needs, such as `PATH: Deno.env.get("PATH") ?? ""` and `HOME`; with
 `clearEnv` alone the child gets an empty environment.
 
 A nested `swamp` command opens its own vault and is not held to the run's vault
-scope. Most need no key; one that calls swamp-club (`extension push`, `issue`)
-must be given it: `env: { SWAMP_API_KEY: context.globalArgs.swampKey }`, fed by
-`vault.get()`. On a worker, `Deno.env` holds none of the three either. Never
-spread `Deno.env.toObject()` into `env`: it puts the withheld names back.
+scope. Most need no key. Unless a login is stored, two kinds must be given it:
+one that calls swamp-club (`extension push`, `issue`), and one you start without
+waiting for, because the run may end first. Pass
+`env: { SWAMP_API_KEY: context.globalArgs.swampKey }`, fed by `vault.get()`. On
+a worker, `Deno.env` holds none of the three either. Never spread
+`Deno.env.toObject()` into `env`: it puts the withheld names back.
 
 ### Arguments Holding Another Service's Template Syntax
 
