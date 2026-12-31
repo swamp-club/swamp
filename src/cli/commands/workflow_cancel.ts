@@ -37,7 +37,7 @@ import { runCommandInRootUnit } from "../command_root_unit.ts";
 import type { WorkflowRunClaims } from "../../domain/workflows/run_claim.ts";
 import { renderNestedCascade } from "./nested_run_hints.ts";
 import { describeCauses, UserError } from "../../domain/errors.ts";
-import { resolveExtraHeaders } from "../../domain/auth/extra_headers.ts";
+import { extraHeadersFor } from "../../infrastructure/profile/serve_settings.ts";
 import {
   describeRefusedRedirect,
   isRedirectStatus,
@@ -93,12 +93,12 @@ import {
   warnUnsettledMethodRuns,
 } from "../../domain/workflows/orphaned_run_reaper.ts";
 import {
+  caCertsFor,
   createTlsHttpClient,
   diagnoseTlsMessage,
-  getEnvCaCerts,
-  implicitServeUrl,
   resolveServerTokenFromOptions,
   resolveServeUrl,
+  upstreamServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
 import { RUN_CANCEL_GRACE_MS } from "../../serve/suspended_run_cancel.ts";
@@ -156,7 +156,7 @@ export function buildServerCancelRequest(
   cancelUrl: string,
   token: string | undefined,
   reason: string | undefined,
-  extraHeaders: Record<string, string> = resolveExtraHeaders(),
+  extraHeaders: Record<string, string> = extraHeadersFor(cancelUrl),
 ): Request {
   // set() so a pass-through header of any casing cannot join a protocol header
   const headers = new Headers(extraHeaders);
@@ -285,7 +285,7 @@ export function serverCancelRejection(
 export function foreignRunServer(
   runId: string | undefined,
   repoDir: string,
-  serve: string | undefined = implicitServeUrl(),
+  serve: string | undefined = upstreamServeUrl(),
 ): string | undefined {
   if (runId === undefined || serve === undefined) return undefined;
   let tracker: RunTrackerStore;
@@ -1391,7 +1391,7 @@ async function cancelOnServe(
     server,
     runId,
     request,
-    getEnvCaCerts(),
+    caCertsFor(server),
   );
   if (
     body.status !== "cancelled" &&
@@ -1591,7 +1591,7 @@ function notSettledError(
 }
 
 export const CANCEL_SERVER_DESCRIPTION =
-  "Run through a 'swamp serve' server (ws:// or http://) instead of locally; no local repo required (env: SWAMP_SERVE_URL or SWAMP_SERVER_URL; in a checkout whose datastore is format 3, only this flag runs it on serve, except that in team mode a run this checkout did not start is cancelled on serve without it; the env makes serve its datastore's upstream). For proxy/tunnel pass-through headers see SWAMP_SERVE_EXTRA_HEADERS.";
+  "Run through a 'swamp serve' server (ws:// or http://) instead of locally; no local repo required (env: SWAMP_SERVE_URL or SWAMP_SERVER_URL; in a checkout whose datastore is format 3, only this flag or a profile runs it on serve, except that in team mode a run this checkout did not start is cancelled on serve without it; the env makes serve its datastore's upstream). For proxy/tunnel pass-through headers see SWAMP_SERVE_EXTRA_HEADERS.";
 
 export const workflowCancelCommand = withRemoteOptions(
   new Command()
@@ -1728,7 +1728,7 @@ export const workflowCancelCommand = withRemoteOptions(
       const localRuns = activeRuns.filter(({ run }) => !isServeOwnedRun(run));
       const serveRuns = activeRuns.filter(({ run }) => isServeOwnedRun(run));
 
-      const serveMode = implicitServeUrl() !== undefined;
+      const serveMode = upstreamServeUrl() !== undefined;
 
       const {
         cancelled,

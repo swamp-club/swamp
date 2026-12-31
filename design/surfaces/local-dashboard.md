@@ -123,17 +123,17 @@ locks and syncs like any CLI write, on every datastore:
 | `workflow.cancel` | `swamp workflow cancel <wf> --run=<id> --json` | As above |
 | `workflow.resume` | `swamp workflow resume <wf> --run=<id> --json`, **detached** | `event` once the run tracker shows the run running under that pid, then `done` if it ends while the hub is up |
 
-Actions run with `SWAMP_SERVE_URL` and `SWAMP_SERVER_URL` removed from their
-environment, so the hub's environment never sends them to a serve: the
-dashboard shows the local repo. A repo whose `.swamp.yaml` names a server
-(`serverAddress`) still sends them there, as every CLI command in it does. A
-name the page sends must not start with `-` and a run id must look like one,
-so nothing it sends reads as a flag. A resume runs in its own process group with
-no pipes: it outlives the dashboard (Ctrl-C included) and never writes to a
+Actions run with `SWAMP_SERVE_URL`, `SWAMP_SERVER_URL` and `SWAMP_PROFILE`
+removed from their environment, so the hub's environment never sends them to a
+serve: the dashboard shows the local repo. A repo whose `.swamp.yaml` names a
+server (`serverAddress`) still sends them there, as every CLI command in it
+does. A name the page sends must not start with `-` and a run id must look like
+one, so nothing it sends reads as a flag. A resume runs in its own process group
+with no pipes: it outlives the dashboard (Ctrl-C included) and never writes to a
 closed pipe. The hub never waits for it, so stopping the dashboard is never held
 up by a run. A resume that exits before its run starts is reported with the
-command to run by hand. The page's detach (`cancel` with the request id) stays in
-the hub.
+command to run by hand. The page's detach (`cancel` with the request id) stays
+in the hub.
 
 The Swampify page's `swampify.launch` is not a CLI command: the hub calls
 start's `startLaunchTask` in its own process for the workspace's folder, which

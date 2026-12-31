@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { PROFILE_ENV } from "../../infrastructure/profile/active_profile_state.ts";
 import { isAbsolute, resolve } from "@std/path";
 import { API_KEY_FILE_ENV } from "../../infrastructure/persistence/api_key_source.ts";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
@@ -52,6 +53,7 @@ const DROPPED_NAMES: ReadonlySet<string> = new Set([
   "SWAMP_CONFIG_DIR",
   SERVE_VIA_HOST_GATE_VARIABLE,
   HOST_STARTED_BY_VARIABLE,
+  PROFILE_ENV,
   ...CHILD_TLS_OFF_NAMES,
   ...SERVE_SETTING_NAMES,
 ]);

@@ -9743,7 +9743,9 @@ picks serve mode when all three hold:
   names a datastore to open directly, so it never takes serve mode
   (`markerSaysV3`);
 - a serve address resolves as `--server` runs resolve it (`SWAMP_SERVE_URL`,
-  `SWAMP_SERVER_URL`, then `serverAddress` in `.swamp.yaml`);
+  `SWAMP_SERVER_URL`, then `serverAddress` in `.swamp.yaml`), but never from a
+  [named profile](../primitives/serve.md#named-profiles): one that names another
+  server sends the command there, as `--server` does;
 - the command takes serve mode. `SERVE_UPSTREAM_COMMANDS`
   (`src/cli/serve_upstream.ts`) answers for every top-level command, and a
   rules test fails when a command has no row. `serve`, `worker`, `init`,

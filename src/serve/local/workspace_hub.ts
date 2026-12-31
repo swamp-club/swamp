@@ -23,6 +23,10 @@
  * browser origin
  */
 
+import {
+  PROFILE_ENV,
+  profileOptsOutOfTelemetry,
+} from "../../infrastructure/profile/active_profile_state.ts";
 import { Utf8DecoderStream } from "../../domain/utf8_stream_decoder.ts";
 import { APP_BASE_HEADER } from "../app_assets.ts";
 import { endOnAbort } from "../stream_abort.ts";
@@ -915,14 +919,16 @@ function parseFrame(
 }
 
 /**
- * drops the serve URL variables so actions act on the local repo the dashboard
- * shows; a repo whose marker names a server still sends them there, as the CLI
- * does
+ * drops the serve URL variables and SWAMP_PROFILE so actions act on the local
+ * repo the dashboard shows; a repo whose marker names a server still sends its
+ * actions there, as the CLI does
  */
 export function actionEnv(): Record<string, string> {
   const env = Deno.env.toObject();
   delete env.SWAMP_SERVE_URL;
   delete env.SWAMP_SERVER_URL;
+  delete env[PROFILE_ENV];
+  if (profileOptsOutOfTelemetry()) env.SWAMP_NO_TELEMETRY = "1";
   return env;
 }
 

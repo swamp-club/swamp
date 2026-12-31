@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { profileOptsOutOfTelemetry } from "../../infrastructure/profile/active_profile_state.ts";
 import { join, resolve } from "@std/path";
 import type { Logger } from "@logtape/logtape";
 import { parse as parseYaml } from "@std/yaml";
@@ -224,7 +225,8 @@ export async function runServeAttach(
       configDir,
       shellEnv,
       cwd: Deno.cwd(),
-      telemetryOff: isTelemetryDisabled(Deno.args),
+      telemetryOff: isTelemetryDisabled(Deno.args) ||
+        profileOptsOutOfTelemetry(),
       signal: abort.signal,
       logger: ctx.logger,
     });

@@ -858,7 +858,29 @@ start while swamp-club is unreachable).
 which server the token applies to. Without a server URL, the token is silently
 ignored and the client falls back to stored credentials in
 `~/.config/swamp/servers.json`. Precedence for the server URL: `--server` flag >
-`SWAMP_SERVE_URL` > `SWAMP_SERVER_URL` > `serverAddress` in `.swamp.yaml`.
+`--profile` > `SWAMP_SERVE_URL` > `SWAMP_SERVER_URL` > `SWAMP_PROFILE` >
+`serverAddress` in `.swamp.yaml`.
+
+### Named profiles
+
+Use a profile when someone works with several servers:
+
+```bash
+swamp profile set staging --server wss://staging.example.com:9090
+swamp profile set prod --server wss://prod.example.com:9090 --usage-telemetry disabled
+export SWAMP_PROFILE=staging          # for the shell
+swamp auth server-login               # signs in to staging
+swamp --profile prod workflow list    # for one command
+swamp profile current                 # each setting in effect, and its source
+```
+
+- Run `swamp profile current` first when a command reaches the wrong server.
+- `--profile` never sends `SWAMP_SERVER_TOKEN`, `SWAMP_SERVER_TOKEN_FILE` or
+  `SWAMP_SERVE_EXTRA_HEADERS` to that profile's server. In CI, pair the token
+  variable with `SWAMP_PROFILE` instead.
+- Suggest `swamp profile set prod --explicit-only` for production: it refuses
+  `SWAMP_PROFILE`, so only `--profile prod` reaches that server.
+- An unknown profile fails; the command never runs locally instead.
 
 If you set `SWAMP_API_KEY` where `SWAMP_SERVER_TOKEN` is expected, serve rejects
 every connection with:

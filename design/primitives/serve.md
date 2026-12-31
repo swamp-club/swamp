@@ -1139,17 +1139,106 @@ a record naming `_token-secrets` only once its access token is there (see
 [enablers/access-control.md](../enablers/access-control.md) for principals,
 grants, subjects and the `can-i` request.
 
+## Named profiles
+
+A profile names a server and the settings that go with it, so a user with
+several servers picks one instead of exporting a set of variables. Profiles
+live in `profiles.yaml` in the swamp config directory and are chosen with
+`--profile` or `SWAMP_PROFILE`. The file holds paths to secrets, never secrets;
+stored sign-ins stay in `servers.json`, keyed by address.
+
+Profiles may share settings through YAML aliases and merge keys. Swamp reads such
+a file and never edits it: `profile set` and `profile rm` refuse, since a change
+to shared settings would move every profile that shares them.
+
+```yaml
+profiles:
+  staging:
+    description: Shared staging server
+    server: wss://staging.example.com:9090
+    logLevel: debug
+  prod:
+    server: wss://prod.example.com:9090
+    tokenFile: ~/.secrets/swamp-prod
+    caCert: ~/certs/example.pem
+    extraHeadersFile: ~/.secrets/tunnel-headers
+    timeoutMs: 60000
+    telemetry: disabled
+    telemetryEndpoint: https://telemetry.example.com
+    explicitOnly: true
+```
+
+### Order of precedence
+
+Every setting takes the first value found in this order:
+
+| Rank | Source                                                                     |
+| ---- | -------------------------------------------------------------------------- |
+| 1    | the command's own flag (`--server`, `--token`, `--ca-cert`, `--log-level`) |
+| 2    | the profile named by `--profile`                                           |
+| 3    | the setting's own `SWAMP_*` variable                                       |
+| 4    | the profile named by `SWAMP_PROFILE`                                       |
+| 5    | `.swamp.yaml`                                                              |
+| 6    | the default; for a token, the stored sign-in                               |
+
+For the address, rank 3 is `SWAMP_SERVE_URL`, then `SWAMP_SERVER_URL`.
+
+Four rules hold whatever the order gives:
+
+- **`--profile` sets the credential variables aside.** `SWAMP_SERVER_TOKEN`,
+  `SWAMP_SERVER_TOKEN_FILE` and `SWAMP_SERVE_EXTRA_HEADERS` are not sent to that
+  profile's server, even when the profile has no credential of its own, so a
+  token left in the shell for staging never reaches production. A withheld
+  variable is reported when nothing takes its place. `SWAMP_PROFILE` leaves them
+  in force, which lets CI pair it with a token variable. The AWS CLI treats
+  `--profile` and `AWS_PROFILE` the same way. It differs for other settings,
+  where its variables outrank `--profile`; here that would let a leftover
+  `SWAMP_SERVE_URL` redirect `--profile prod`.
+- **Connection settings are for the profile's own server.** The token file
+  applies to the exact address. The headers, CA certificate and timeout apply to
+  its origin, since a workspace under a host shares the host's proxy. When
+  another source names another server, none of them is used.
+- **A profile picks where commands run, never where a datastore writes.** In a
+  format 3 checkout the upstream comes from `SWAMP_SERVE_URL`,
+  `SWAMP_SERVER_URL` or `.swamp.yaml` alone, because nothing checks that a
+  server holds the checkout's data. When a profile names another server, data
+  commands run on it as `--server` runs them (`profileRoutesPastUpstream`).
+- **Any telemetry opt-out wins.** `telemetry: disabled` turns it off;
+  `enabled` never undoes another opt-out.
+
+`explicitOnly: true` refuses the profile when `SWAMP_PROFILE` chooses it, so a
+forgotten export never sends a command to its server. Only `--profile` then
+reaches it, in scripts and with `--json` too.
+
+There is no default profile: with no server swamp runs locally, so one would
+send every local repo's commands to a server. An unknown or invalid profile is
+an error before telemetry starts and before the command runs, except for help,
+`version`, `completions` and `swamp profile`; those and hook commands go on
+without it and record no telemetry.
+
+`src/infrastructure/profile/serve_settings.ts` holds the order, and each lookup
+takes the address it is for. `integration/profile_env_rules_test.ts` fails when
+another file reads one of the variables. `swamp profile current` shows each
+setting in effect and its source.
+
+The local dashboard, a serve host and an attached serve drop `SWAMP_PROFILE`
+from the processes they start and pass its telemetry opt-out on as
+`SWAMP_NO_TELEMETRY`. A command chosen with `--profile` tells its children
+nothing of it. `swamp worker connect` takes no connection setting from a
+profile.
+
 ## Running primitives through serve
 
 With `--server`, the CLI opens a WebSocket, sends one request and consumes the
-event stream (`src/cli/remote_run.ts`). URL: the flag, then `SWAMP_SERVE_URL`,
-then `SWAMP_SERVER_URL`. Token: `--token` or `--token-file`, then
-`SWAMP_SERVER_TOKEN_FILE`, then `SWAMP_SERVER_TOKEN`, each environment token
-only for an address `--server` or the environment names (`SWAMP_SERVER_URL`,
-when set, pairs `SWAMP_SERVER_TOKEN` with its server alone), then
-`~/.config/swamp/servers.json` (written by `swamp auth server-login`), then,
-for a hosted workspace, a token obtained through its host (see
-[serve-workspaces § Sign-in](../surfaces/serve-workspaces.md#sign-in)). The
+event stream (`src/cli/remote_run.ts`). A profile takes its place in both
+orders below as [Named profiles](#named-profiles) says. URL: the flag, then
+`SWAMP_SERVE_URL`, then `SWAMP_SERVER_URL`. Token: `--token` or `--token-file`,
+then `SWAMP_SERVER_TOKEN_FILE`, then `SWAMP_SERVER_TOKEN`, each environment
+token only for an address `--server` or the environment names
+(`SWAMP_SERVER_URL`, when set, pairs `SWAMP_SERVER_TOKEN` with its server
+alone), then `~/.config/swamp/servers.json` (written by `swamp auth
+server-login`), then, for a hosted workspace, a token obtained through its host
+(see [serve-workspaces § Sign-in](../surfaces/serve-workspaces.md#sign-in)). The
 server builds deps from the shared `RepositoryContext`, drives the same libswamp
 generator as the local command (`src/serve/deps.ts`), and serialises each event
 back over the socket (`src/serve/serializer.ts`).

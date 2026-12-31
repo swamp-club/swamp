@@ -35,7 +35,7 @@ import {
   serveUpstreamCommandPath,
 } from "./serve_upstream.ts";
 import { noteRetentionCandidate } from "./retention_candidate.ts";
-import { implicitServeUrl } from "./remote_run.ts";
+import { upstreamServeUrl } from "./remote_run.ts";
 import type { RetentionWatermarkRepository } from "../domain/retention/retention_watermark.ts";
 import { ControlPlaneRetentionWatermarkRepository } from "../infrastructure/persistence/control_plane_retention_watermark_repository.ts";
 import { withRunPhase } from "../domain/remote/run_progress.ts";
@@ -1492,7 +1492,7 @@ export function requireInitializedRepo(
     // root
     const v3 = engine === "v3" ? await v3LocationOf(resolution) : undefined;
     if (v3 !== undefined) {
-      setV3WriterBusyServeAddress(implicitServeUrl(marker?.serverAddress));
+      setV3WriterBusyServeAddress(upstreamServeUrl(marker?.serverAddress));
       await holdV3Writer(v3, repoDir, {
         ...(options.v3OwnerCheck !== undefined
           ? { ownerCheck: options.v3OwnerCheck }
@@ -1784,7 +1784,7 @@ export async function requireInitializedRepoUnlocked(
   const v3 = engine === "v3" ? await v3LocationOf(resolution) : undefined;
   let v3Role: "writer" | "follower" | undefined;
   if (v3 !== undefined) {
-    setV3WriterBusyServeAddress(implicitServeUrl(marker?.serverAddress));
+    setV3WriterBusyServeAddress(upstreamServeUrl(marker?.serverAddress));
     v3Role = await holdV3Writer(v3, repoDir, {
       ...(options.retakeLostV3Lease === true ? { retakeLost: true } : {}),
       ...(options.followV3Lease === true ? { follow: true } : {}),

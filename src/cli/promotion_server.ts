@@ -64,7 +64,7 @@ import type {
   WorkflowSchedulePausePayload,
   WorkspaceNamePayload,
 } from "../serve/protocol.ts";
-import { resolveRequestTimeoutMs } from "./remote_run.ts";
+import { requestTimeoutMsFor } from "../infrastructure/profile/serve_settings.ts";
 import {
   printableText,
   type PromotionSession,
@@ -240,7 +240,12 @@ export function createPromotionServer(
         session,
         { type: "extension.pull", payload },
         ExtensionPullReplySchema,
-        { timeoutMs: Math.max(PULL_TIMEOUT_MS, resolveRequestTimeoutMs()) },
+        {
+          timeoutMs: Math.max(
+            PULL_TIMEOUT_MS,
+            requestTimeoutMsFor(session.server),
+          ),
+        },
       );
       return {
         reloaded: serveReload?.status === "ok",

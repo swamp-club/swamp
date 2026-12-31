@@ -27,7 +27,7 @@ import { normalizeServerUrl, redactServerUrl } from "../auth/server_url.ts";
  */
 export function assertStorableServerAddress(value: string): void {
   const shown = redactServerUrl(value);
-  if (shown === undefined || !hasSupportedScheme(value)) {
+  if (shown === undefined || !hasServeScheme(value)) {
     throw new UserError(
       `Invalid --server URL${
         shown === undefined ? "" : ` '${shown}'`
@@ -35,11 +35,7 @@ export function assertStorableServerAddress(value: string): void {
     );
   }
 
-  const url = new URL(value);
-  const parts: string[] = [];
-  if (url.username || url.password) parts.push("a username or password");
-  if (url.search) parts.push("a query string");
-  if (url.hash) parts.push("a fragment");
+  const parts = credentialPartsOf(value);
   if (parts.length === 0) return;
 
   throw new UserError(
@@ -51,7 +47,17 @@ export function assertStorableServerAddress(value: string): void {
   );
 }
 
-function hasSupportedScheme(value: string): boolean {
+/** throws on a value that is not a URL */
+export function credentialPartsOf(value: string): string[] {
+  const url = new URL(value);
+  const parts: string[] = [];
+  if (url.username || url.password) parts.push("a username or password");
+  if (url.search) parts.push("a query string");
+  if (url.hash) parts.push("a fragment");
+  return parts;
+}
+
+export function hasServeScheme(value: string): boolean {
   try {
     normalizeServerUrl(value);
     return true;

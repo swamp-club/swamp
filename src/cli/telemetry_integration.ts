@@ -180,7 +180,13 @@ export const GLOBAL_OPTIONS: ReadonlySet<string> = new Set([
   "--no-telemetry",
   "--no-color",
   "--show-properties",
+  "--profile",
 ]);
+
+/** GLOBAL_OPTIONS holds one option that takes a value, which must not be recorded */
+function globalOptionKey(arg: string): string {
+  return arg.startsWith("--profile=") ? "--profile" : arg;
+}
 
 /**
  * drives hook detection, loader gating, stdout routing and span attributes;
@@ -201,8 +207,9 @@ export function extractCommandInfo(args: string[]): CommandInvocationData {
     const arg = args[i];
 
     if (arg.startsWith("-")) {
-      if (GLOBAL_OPTIONS.has(arg)) {
-        result.globalOptions.push(arg);
+      const key = globalOptionKey(arg);
+      if (GLOBAL_OPTIONS.has(key)) {
+        result.globalOptions.push(key);
       }
       if (consumesNextArg(arg, args[i + 1])) {
         i++;
@@ -220,8 +227,9 @@ export function extractCommandInfo(args: string[]): CommandInvocationData {
     const arg = args[i];
 
     if (arg.startsWith("-")) {
-      if (GLOBAL_OPTIONS.has(arg)) {
-        result.globalOptions.push(arg);
+      const key = globalOptionKey(arg);
+      if (GLOBAL_OPTIONS.has(key)) {
+        result.globalOptions.push(key);
       } else {
         result.optionKeys.push(arg.split("=")[0]);
       }

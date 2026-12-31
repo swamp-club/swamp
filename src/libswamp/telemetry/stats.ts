@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { profileOptsOutOfTelemetry } from "../../infrastructure/profile/active_profile_state.ts";
 import {
   TelemetryService,
   type TelemetryStats,
@@ -35,6 +36,7 @@ export interface TelemetryStatsData extends TelemetryStats {}
 
 export type TelemetryOptOutSource =
   | "telemetry.collection"
+  | "profile"
   | "SWAMP_NO_TELEMETRY"
   | "DO_NOT_TRACK";
 
@@ -87,6 +89,7 @@ export function createTelemetryStatsDeps(
       const sources: TelemetryOptOutSource[] = prefs.disabled
         ? ["telemetry.collection"]
         : [];
+      if (profileOptsOutOfTelemetry()) sources.push("profile");
       return [...sources, ...telemetryOptOutEnvVarsSet()];
     },
   };

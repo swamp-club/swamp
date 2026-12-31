@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { profileOptsOutOfTelemetry } from "../../infrastructure/profile/active_profile_state.ts";
 import { detachedHostEnv } from "../../serve/host/detached_host_env.ts";
 import { Command } from "@cliffy/command";
 import type { Logger } from "@logtape/logtape";
@@ -122,6 +123,7 @@ export async function runServeHost(
   // systemd's default soft limit of 1024 is too low for a host of many running workspaces
   raiseOpenFileLimitAtStart(logger);
   const hostEnv = Deno.env.toObject();
+  if (profileOptsOutOfTelemetry()) hostEnv.SWAMP_NO_TELEMETRY = "1";
   for (const name of withheldServeSettings(hostEnv)) {
     logger.warn(
       "{name} is set but not passed to any workspace's serve: each workspace's serve settings come from its own repo, such as its .swamp/serve.yaml",
