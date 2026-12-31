@@ -25,9 +25,19 @@ export type ShellContext =
   | "heredoc"
   | "heredoc-literal";
 
+/** an open parenthesis, or a case clause named by the part being read */
+type Open = "paren" | "subject" | "in" | "pattern-start" | "pattern" | "body";
+
+interface CommandSubstitution {
+  kind: "cmdsub";
+  open: Open[];
+  /** a reserved word is one only where a command can start */
+  commandStart: boolean;
+}
+
 type Frame =
   | { kind: "top" }
-  | { kind: "cmdsub"; parens: number }
+  | CommandSubstitution
   | { kind: "backtick" }
   | { kind: "arith"; parens: number; inDouble: boolean };
 
@@ -139,7 +149,17 @@ export function scanShellPositions(
         i = after;
       }
       wordStart = true;
+      const outer = frame();
+      if (outer.kind === "cmdsub") outer.commandStart = true;
       continue;
+    }
+
+    if (quote === "none" && wordStart && !/[\s;&|()#]/.test(ch)) {
+      const outer = frame();
+      const continued = ch === "\\" && next === "\n";
+      if (outer.kind === "cmdsub" && !continued) {
+        startWord(outer, bareWordAt(command, i));
+      }
     }
 
     if (ch === "\\") {
@@ -150,7 +170,7 @@ export function scanShellPositions(
           : "unquoted";
       record(i, i + 2, context);
       i += 2;
-      wordStart = false;
+      if (next !== "\n") wordStart = false;
       continue;
     }
 
@@ -171,7 +191,7 @@ export function scanShellPositions(
       if (ch === "$" && next === "(" && command[i + 2] !== "(") {
         quoteStack.push("double");
         quote = "none";
-        frames.push({ kind: "cmdsub", parens: 0 });
+        frames.push(commandSubstitution());
         i += 2;
         wordStart = true;
         continue;
@@ -246,11 +266,12 @@ export function scanShellPositions(
       frames.push({ kind: "arith", parens: 0, inDouble: false });
       record(i, i + 3, "unquoted");
       i += 3;
+      wordStart = false;
       continue;
     }
     if (ch === "$" && next === "(") {
       quoteStack.push("none");
-      frames.push({ kind: "cmdsub", parens: 0 });
+      frames.push(commandSubstitution());
       record(i, i + 2, "unquoted");
       i += 2;
       wordStart = true;
@@ -270,14 +291,23 @@ export function scanShellPositions(
     }
     if (current.kind === "cmdsub" && (ch === "(" || ch === ")")) {
       record(i, i + 1, "unquoted");
-      if (ch === "(") current.parens++;
-      else if (current.parens === 0) {
+      wordStart = current.open.at(-1) === "pattern";
+      if (ch === "(") {
+        openParen(current, command[i - 1]);
+        wordStart = current.commandStart;
+      } else if (closeParen(current)) {
         frames.pop();
         quote = quoteStack.pop() === "double" ? "double" : "none";
-      } else current.parens--;
+      }
       i++;
-      wordStart = false;
       continue;
+    }
+    if (current.kind === "cmdsub" && /[\n;&|]/.test(ch)) {
+      current.commandStart = true;
+      const last = current.open.length - 1;
+      if (/^;[;&]/.test(ch + next) && current.open[last] === "body") {
+        current.open[last] = "pattern-start";
+      }
     }
     if (ch === "<" && next === "<" && command[i + 2] !== "<") {
       const heredoc = parseHeredocOperator(command, i);
@@ -304,6 +334,65 @@ export function scanShellPositions(
     context,
     arithmetic: arithmetic[index],
   }));
+}
+
+function commandSubstitution(): CommandSubstitution {
+  return { kind: "cmdsub", open: [], commandStart: true };
+}
+
+const COMMAND_FOLLOWS = new Set(
+  ["if", "then", "elif", "else", "while", "until", "do", "{", "!", "time"],
+);
+
+/** undefined for a word that is quoted or expanded in any part */
+function bareWordAt(command: string, start: number): string | undefined {
+  const word = /[a-z!{]+(?=[\s;&|()<>]|\\\n|$)/y;
+  word.lastIndex = start;
+  return word.exec(command)?.[0];
+}
+
+function startWord(sub: CommandSubstitution, word: string | undefined): void {
+  const last = sub.open.length - 1;
+  switch (sub.open[last]) {
+    case "subject":
+      sub.open[last] = "in";
+      return;
+    case "in":
+      if (word === "in") sub.open[last] = "pattern-start";
+      else sub.open.pop();
+      return;
+    case "pattern-start":
+      if (word === "esac") sub.open.pop();
+      else sub.open[last] = "pattern";
+      return;
+    case "pattern":
+      return;
+  }
+  if (!sub.commandStart) return;
+  if (word === "case") sub.open.push("subject");
+  else if (word === "esac" && sub.open[last] === "body") sub.open.pop();
+  sub.commandStart = word !== undefined && COMMAND_FOLLOWS.has(word);
+}
+
+function openParen(sub: CommandSubstitution, before: string): void {
+  const last = sub.open.length - 1;
+  if (sub.open[last] === "pattern-start") sub.open[last] = "pattern";
+  else sub.open.push("paren");
+  // not in an array assignment or an extglob
+  sub.commandStart = /[\s;&|()<>]/.test(before);
+}
+
+/** true when the parenthesis ends the substitution */
+function closeParen(sub: CommandSubstitution): boolean {
+  sub.commandStart = true;
+  const last = sub.open.length - 1;
+  if (sub.open[last] === "pattern") {
+    sub.open[last] = "body";
+    return false;
+  }
+  // an unfinished case was not a case after all
+  while (sub.open.length > 0 && sub.open.at(-1) !== "paren") sub.open.pop();
+  return sub.open.pop() === undefined;
 }
 
 function parseHeredocOperator(

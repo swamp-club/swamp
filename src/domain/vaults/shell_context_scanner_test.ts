@@ -73,6 +73,76 @@ const cases: [string, string, ShellContext[]][] = [
     "single",
     "unquoted",
   ]],
+  [
+    "quotes after a case pattern in a substitution",
+    `echo "$(case a in a) echo "X" 'X' X;; esac) X" X`,
+    ["double", "single", "unquoted", "double", "unquoted"],
+  ],
+  [
+    "each case clause has its own pattern",
+    `echo "$(case b in a|c) echo 'X';; (d) :;& b) echo 'X';; esac; echo 'X')"`,
+    ["single", "single", "single"],
+  ],
+  [
+    "a quoted here-document after a case pattern",
+    "echo \"$(case a in a) cat <<'E'\nX\nE\ncase b in b) echo 'X';; esac;; esac)\"",
+    ["heredoc-literal", "single"],
+  ],
+  [
+    "a case in a subshell, a function and a loop",
+    `echo "$( (case a in a) echo 'X';; esac); f(){ case a in a) echo 'X';; esac; }; for i in 1; do case a in a) echo 'X';; esac; done)"`,
+    ["single", "single", "single"],
+  ],
+  [
+    "a comment and a continued line around a case pattern",
+    `echo "$(true && \\\ncase a in # b)\na) echo 'X';; esac)"`,
+    ["single"],
+  ],
+  [
+    "a continued line right after in",
+    `echo "$(case a in\\\n a) echo 'X';; esac)"`,
+    ["single"],
+  ],
+  [
+    "an array whose first element is the word case",
+    `echo "$(v=(case a b c); echo 'X') X"`,
+    ["single", "double"],
+  ],
+  [
+    "a case subject that is an arithmetic expansion",
+    `echo "$(case $((1))0 in 10) echo 'X';; esac)"`,
+    ["single"],
+  ],
+  [
+    "a case clause with no patterns",
+    `echo "$(case a in esac) X"`,
+    ["double"],
+  ],
+  [
+    "case that is not a reserved word",
+    `echo "$(echo case a in) X" "$("case" a in) X" "$(case) X"`,
+    ["double", "double", "double"],
+  ],
+  [
+    "an array holding the words of a case clause",
+    `echo "$(v=(case a in b); echo 'X') X"`,
+    ["single", "double"],
+  ],
+  [
+    "a shift in an array subscript in a substitution",
+    'echo "$(echo ${a[i<<1]}) X"',
+    ["double"],
+  ],
+  [
+    "a parenthesis and a hash in a parameter expansion in a substitution",
+    'echo "$(echo ${v#(*)#}) X"',
+    ["double"],
+  ],
+  [
+    "a hash in a parameter expansion in a substitution",
+    'echo "$(echo ${v:- #}\n) X"',
+    ["double"],
+  ],
 ];
 
 for (const [name, command, expected] of cases) {
