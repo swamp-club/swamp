@@ -180,6 +180,7 @@ export const GLOBAL_OPTIONS: ReadonlySet<string> = new Set([
   "--no-telemetry",
   "--no-color",
   "--show-properties",
+  "--profile",
 ]);
 
 /**
@@ -201,8 +202,8 @@ export function extractCommandInfo(args: string[]): CommandInvocationData {
     const arg = args[i];
 
     if (arg.startsWith("-")) {
-      if (GLOBAL_OPTIONS.has(arg)) {
-        result.globalOptions.push(arg);
+      if (GLOBAL_OPTIONS.has(arg.split("=")[0])) {
+        result.globalOptions.push(arg.split("=")[0]);
       }
       if (consumesNextArg(arg, args[i + 1])) {
         i++;
@@ -220,8 +221,8 @@ export function extractCommandInfo(args: string[]): CommandInvocationData {
     const arg = args[i];
 
     if (arg.startsWith("-")) {
-      if (GLOBAL_OPTIONS.has(arg)) {
-        result.globalOptions.push(arg);
+      if (GLOBAL_OPTIONS.has(arg.split("=")[0])) {
+        result.globalOptions.push(arg.split("=")[0]);
       } else {
         result.optionKeys.push(arg.split("=")[0]);
       }

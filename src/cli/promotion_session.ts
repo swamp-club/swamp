@@ -19,7 +19,10 @@
 
 import type { z } from "zod";
 import { errorPaths, markErrorPaths, UserError } from "../domain/errors.ts";
-import { resolveExtraHeaders } from "../domain/auth/extra_headers.ts";
+import {
+  extraHeadersFor,
+  requestTimeoutMsFor,
+} from "../infrastructure/profile/serve_settings.ts";
 import { sanitizeFieldText } from "../domain/vaults/vault_config_fields.ts";
 import { PromotionRefusedError } from "../libswamp/workspace/promotion_server.ts";
 import {
@@ -31,7 +34,6 @@ import {
   MalformedServerReplyError,
   READ_REQUEST_TYPES,
   readReplyFrame,
-  resolveRequestTimeoutMs,
   RESTART_REFUSAL_CODES,
   RESTART_RETRY_BUDGET_MS,
   restartNotifier,
@@ -139,7 +141,7 @@ class Connection {
     const token = await options.resolveToken();
     const baseUrl = toWebSocketUrl(options.server);
     const headers: Record<string, string> = {
-      ...(options.headers ?? resolveExtraHeaders()),
+      ...(options.headers ?? extraHeadersFor(options.server)),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
     const url = withCompressionOptIn(baseUrl);
@@ -147,7 +149,7 @@ class Connection {
       ? options.createSocket(url, headers)
       : createSocket(url, headers, options.caCerts);
     socket.binaryType = "arraybuffer";
-    const timeoutMs = options.timeoutMs ?? resolveRequestTimeoutMs();
+    const timeoutMs = options.timeoutMs ?? requestTimeoutMsFor(options.server);
     const connection = new Connection(socket, options.server, onLost);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const failure = await new Promise<string | undefined>((resolve) => {
@@ -363,7 +365,7 @@ export class PromotionSession {
   ): Promise<unknown> {
     if (this.#lost !== undefined) throw lostError(this.#lost);
     const limit = timeoutMs ?? this.options.timeoutMs ??
-      resolveRequestTimeoutMs();
+      requestTimeoutMsFor(this.options.server);
     if (this.#connection !== undefined) {
       return await this.#connection.exchange(request, limit);
     }

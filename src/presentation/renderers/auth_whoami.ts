@@ -33,6 +33,7 @@ import { escapeControlCharacters as esc } from "../../domain/control_characters.
 
 export interface AuthWhoamiRendererOptions {
   effectiveServeUrl?: string;
+  profile?: string;
 }
 
 class LogAuthWhoamiRenderer implements Renderer<AuthWhoamiEvent> {
@@ -72,6 +73,9 @@ class LogAuthWhoamiRenderer implements Renderer<AuthWhoamiEvent> {
           );
         }
 
+        if (this.options.profile) {
+          writeOutput(`Profile: ${esc(this.options.profile)}`);
+        }
         if (this.options.effectiveServeUrl) {
           writeOutput(`Serve: ${this.options.effectiveServeUrl}`);
         }
@@ -117,6 +121,7 @@ class JsonAuthWhoamiRenderer implements Renderer<AuthWhoamiEvent> {
             ...(this.options.effectiveServeUrl
               ? { effectiveServeUrl: this.options.effectiveServeUrl }
               : {}),
+            ...(this.options.profile ? { profile: this.options.profile } : {}),
             ...(e.identity.collectiveToken
               ? {
                 collectiveToken: true,

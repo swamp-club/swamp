@@ -17,13 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { extraHeadersFor } from "../../infrastructure/profile/serve_settings.ts";
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { UserError } from "../../domain/errors.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import {
+  caCertsFor,
   createTlsHttpClient,
-  getEnvCaCerts,
   resolveServeUrl,
 } from "../remote_run.ts";
 import { FileServerCredentialRepository } from "../../infrastructure/persistence/server_credential_repository.ts";
@@ -77,7 +78,7 @@ export const authServerLoginCommand = new Command()
     const server = resolveServeUrl(options.server as string | undefined);
     if (!server) {
       throw new UserError(
-        "--server is required (or set SWAMP_SERVE_URL)",
+        "--server is required (or set SWAMP_SERVE_URL, or choose a profile with --profile or SWAMP_PROFILE)",
       );
     }
 
@@ -150,11 +151,14 @@ async function handleOAuthFlow(
   cliCtx: { outputMode: string },
 ): Promise<void> {
   const normalizedUrl = parseServerLoginUrl(rawUrl);
-  const caCerts = getEnvCaCerts();
+  const caCerts = caCertsFor(normalizedUrl);
   const httpClient = caCerts?.length
     ? createTlsHttpClient({ caCerts })
     : undefined;
-  const deps = createServerLoginDeps({ httpClient });
+  const deps = createServerLoginDeps({
+    httpClient,
+    extraHeaders: extraHeadersFor(normalizedUrl),
+  });
   const input = {
     serverUrl: normalizedUrl,
     signal: AbortSignal.timeout(300_000),

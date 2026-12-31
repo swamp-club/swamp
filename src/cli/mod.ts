@@ -98,10 +98,24 @@ import {
 import { registerCompletionTypes } from "./completion_types.ts";
 import { isTransientError } from "../infrastructure/persistence/io_errors.ts";
 import {
+  profileRoutesPastUpstream,
   setImplicitServeRouting,
   setMarkerServerAddress,
   setRemoteIndicatorMode,
 } from "./remote_run.ts";
+import {
+  loadSelectedProfile,
+  noteStartupLogLevel,
+  PROFILE_FLAG,
+  selectedProfile,
+} from "./active_profile.ts";
+import {
+  getActiveProfile,
+  profileOptsOutOfTelemetry,
+  setActiveProfile,
+} from "../infrastructure/profile/active_profile_state.ts";
+import { rankProfileValue } from "../domain/profile/active_profile.ts";
+import { routedServeAddress } from "../infrastructure/profile/serve_settings.ts";
 import {
   serveUpstreamCommandPath,
   serveUpstreamRunsLocally,
@@ -385,8 +399,14 @@ export function parseLogLevelSetting(value: string, source: string): LogLevel {
 export function resolveLogLevel(
   marker: RepoMarkerData | null,
 ): LogLevel | undefined {
-  const envVal = Deno.env.get("SWAMP_LOG_LEVEL");
-  if (envVal) return parseLogLevelSetting(envVal, "SWAMP_LOG_LEVEL");
+  const active = getActiveProfile();
+  const envVal = Deno.env.get("SWAMP_LOG_LEVEL") || undefined;
+  const chosen = rankProfileValue(
+    active,
+    active?.profile.settings.logLevel,
+    envVal,
+  );
+  if (chosen) return parseLogLevelSetting(chosen, "SWAMP_LOG_LEVEL");
   if (marker?.logLevel) {
     return parseLogLevelSetting(marker.logLevel, "logLevel in .swamp.yaml");
   }
@@ -457,6 +477,7 @@ const NON_REPO_COMMANDS = new Set([
   "init",
   "update",
   "config",
+  "profile",
   "auth",
   "telemetry",
   "issue",
@@ -809,7 +830,8 @@ export async function configureStartupExtensions(
     };
     // skip local file checks when routing to a remote serve: a thin checkout's
     // lockfile references files that exist only on the server
-    const checkLocalFiles = !Deno.env.get("SWAMP_SERVE_URL");
+    const checkLocalFiles = !Deno.env.get("SWAMP_SERVE_URL") &&
+      !profileRoutesPastUpstream(marker?.serverAddress);
     const checkMissing = (report: (warning: DeferredWarning) => void) => {
       const lockfilePath = lockfilePathNow();
       return checkPulledExtensionsOnDisk(
@@ -1066,6 +1088,7 @@ export function runsLocallyWithServeUpstream(
   commandInfo: { optionKeys: string[] },
 ): boolean {
   if (commandInfo.optionKeys.includes("--detach")) return false;
+  if (profileRoutesPastUpstream(marker?.serverAddress)) return false;
   return markerSaysV3(marker) &&
     serveUpstreamRunsLocally(serveUpstreamCommandPath());
 }
@@ -1084,7 +1107,10 @@ export function isThinClientCommand(
   if (isWorkspacePromote(commandInfo)) return false;
   if (commandInfo.optionKeys.includes("--server")) return true;
   if (servesUpstreamLocally) return false;
-  return Boolean(readEnv("SWAMP_SERVE_URL") || readEnv("SWAMP_SERVER_URL"));
+  return Boolean(
+    readEnv("SWAMP_SERVE_URL") || readEnv("SWAMP_SERVER_URL") ||
+      routedServeAddress(),
+  );
 }
 
 /**
@@ -1273,7 +1299,8 @@ export interface DeferredWarning {
     | "eventSource"
     | "extensions"
     | "skills"
-    | "skill-migration";
+    | "skill-migration"
+    | "profile";
   file: string;
   error: string;
 }
@@ -1287,7 +1314,7 @@ export function emitDeferredWarnings(
   for (const warning of warnings) {
     if (
       warning.kind === "extensions" || warning.kind === "skills" ||
-      warning.kind === "skill-migration"
+      warning.kind === "skill-migration" || warning.kind === "profile"
     ) {
       log.warn`${warning.error}`;
     } else {
@@ -2321,7 +2348,13 @@ export function resolveTelemetryEndpoint(
   authServerUrl: string | null,
   envEndpoint?: string | undefined,
 ): string {
-  if (envEndpoint) return envEndpoint;
+  const active = getActiveProfile();
+  const chosen = rankProfileValue(
+    active,
+    active?.profile.settings.telemetryEndpoint,
+    envEndpoint || undefined,
+  );
+  if (chosen) return chosen;
   if (markerEndpoint) return markerEndpoint;
   if (authServerUrl && isLocalhostUrl(authServerUrl)) {
     return LOCALHOST_TELEMETRY_ENDPOINT;
@@ -2614,7 +2647,11 @@ export function createRootCommand(colorEnabled: boolean): AnyCommand {
       "--show-properties",
       "Show structured properties in log output",
     )
-    .globalOption("--no-color", "Disable colored output");
+    .globalOption("--no-color", "Disable colored output")
+    .globalOption(
+      "--profile <name:string>",
+      "Use a named profile's server and settings, over the SWAMP_* variables (env: SWAMP_PROFILE, which ranks below them)",
+    );
 }
 
 /**
@@ -2707,6 +2744,54 @@ async function startupWorkspaceFolder(name: string): Promise<string> {
   return await workspaceFolder(name);
 }
 
+/** these answer without a server, and swamp profile is how a bad name is fixed */
+const PROFILE_TOLERANT_COMMANDS: ReadonlySet<string> = new Set([
+  "",
+  "help",
+  "version",
+  "completions",
+  "profile",
+]);
+
+const HELP_OR_VERSION: ReadonlySet<string> = new Set([
+  "-h",
+  "--help",
+  "-V",
+  "--version",
+]);
+
+/** false when a profile is selected and could not be used, by a command that runs anyway */
+async function activateProfile(
+  args: readonly string[],
+  commandInfo: CommandInvocationData,
+): Promise<boolean> {
+  setActiveProfile(undefined);
+  const selected = selectedProfile(args);
+  if (selected === undefined) return true;
+  try {
+    setActiveProfile(await loadSelectedProfile(selected));
+    return true;
+  } catch (error) {
+    if (
+      isHookCommand(commandInfo) ||
+      PROFILE_TOLERANT_COMMANDS.has(commandInfo.command) ||
+      args.some((arg) => HELP_OR_VERSION.has(arg))
+    ) return false;
+    throw error;
+  }
+}
+
+function profileWarnings(): DeferredWarning[] {
+  const profile = getActiveProfile()?.profile;
+  if (profile === undefined || profile.unknownKeys.length === 0) return [];
+  return [{
+    kind: "profile",
+    file: "",
+    error: `Profile "${profile.name}" has settings this swamp does not know, ` +
+      `which are ignored: ${profile.unknownKeys.join(", ")}`,
+  }];
+}
+
 async function runInvocation(
   args: string[],
   commandInfo: CommandInvocationData,
@@ -2787,8 +2872,13 @@ async function runInvocation(
     }
   }
 
+  // before telemetry starts, so a profile's opt-out covers this run and a
+  // mistyped name records nothing
+  const profileUnresolved = !await activateProfile(args, commandInfo);
+
   const telemetryDisabled = isTelemetryDisabled(args) ||
     isTelemetryDisabledByEnv() ||
+    profileOptsOutOfTelemetry() || profileUnresolved ||
     isTelemetryOptOutInvocation(commandInfo, args) ||
     isTelemetryExemptCommand(commandInfo);
 
@@ -2988,7 +3078,7 @@ async function runInvocation(
   // extensions are not loaded here but on first access, when a command calls
   // registry.ensureLoaded(); loaders log warnings directly since logging is
   // initialized by then
-  const deferredWarnings: DeferredWarning[] = [];
+  const deferredWarnings: DeferredWarning[] = [...profileWarnings()];
   const needsLoaders = startupRepo.kind === "workspace" ||
     commandNeedsLoaderSetup(args);
   if (needsLoaders && marker !== null && startupRepoDir !== undefined) {
@@ -3141,7 +3231,8 @@ async function runInvocation(
       setLockProgressOutputMode(outputMode);
       setRemoteIndicatorMode(
         outputMode,
-        commandInfo.optionKeys.includes("--server"),
+        commandInfo.optionKeys.includes("--server") ||
+          commandInfo.globalOptions.includes(PROFILE_FLAG),
       );
       setServeOfflineOutputMode(outputMode);
       enableV3RecoveryProgress();
@@ -3157,6 +3248,7 @@ async function runInvocation(
       const prettyOutput = !noColor && isStdinTty();
 
       const logLevel = selectLogLevel(options, marker, hookMode);
+      noteStartupLogLevel(logLevel);
 
       const forceLog = options.log ?? false;
       const verbose = options.verbose ?? false;

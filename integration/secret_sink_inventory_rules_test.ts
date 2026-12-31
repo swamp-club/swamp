@@ -634,6 +634,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/infrastructure/persistence/json_telemetry_flush_record_repository.ts: JsonTelemetryFlushRecordRepository":
       "Writes timestamps, a count and the telemetry sender's fixed failure " +
       "reason; no expression value reaches it.",
+    "src/infrastructure/persistence/profile_file_repository.ts: ProfileFileRepository":
+      "The user's own profile settings from swamp profile set: addresses and paths, never a value derived from an expression.",
     "src/infrastructure/persistence/telemetry_preferences_file_repository.ts: TelemetryPreferencesFileRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/user_identity_repository.ts: UserIdentityRepository":

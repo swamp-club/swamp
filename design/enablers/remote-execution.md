@@ -205,7 +205,8 @@ no repo and renders streamed run events with the same renderers as a local run.
 The wire codec is lossless for run events; `deserializeEvent` in
 `src/serve/serializer.ts` is the anti-corruption seam. Without the flag, remote
 commands fall back to `SWAMP_SERVE_URL`, then `SWAMP_SERVER_URL` (precedence:
-`--server` flag > `SWAMP_SERVE_URL` > `SWAMP_SERVER_URL`), so
+`--server` flag > `SWAMP_SERVE_URL` > `SWAMP_SERVER_URL`; a
+[named profile](../primitives/serve.md#named-profiles) ranks among them), so
 `export SWAMP_SERVE_URL=wss://demo.swamp-club.ai` saves repeating the URL.
 Before the first network I/O, a remote command writes a `Remote   <url>` line
 to stderr, so the user always knows it targets a server, not the local

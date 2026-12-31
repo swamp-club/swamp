@@ -19,18 +19,24 @@
 
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import type { ServerCredentialRepository } from "../domain/auth/server_credential.ts";
-import { resolveExtraHeaders } from "../domain/auth/extra_headers.ts";
+import {
+  credentialVariablesApplyTo,
+  extraHeadersFor,
+  namedServeAddresses,
+  profileTokenFileFor,
+  profileTokenFileLabel,
+} from "../infrastructure/profile/serve_settings.ts";
 import { envServerTokenBinding } from "../domain/auth/server_url.ts";
 import { hasWorkspaceSignInGap } from "../infrastructure/auth/workspace_sign_in_notes.ts";
 import type { DatastoreEngine } from "../domain/datastore/datastore_format.ts";
 import { ServeUpstreamTarget } from "../domain/datastore_v3/serve_upstream.ts";
 import { FileServerCredentialRepository } from "../infrastructure/persistence/server_credential_repository.ts";
 import {
-  getEnvCaCerts,
-  implicitServeUrl,
+  caCertsFor,
   readTokenFile,
   signInThroughHost,
   tokenFileBoundTo,
+  upstreamServeUrl,
   warnWithheldTokenFile,
 } from "./remote_run.ts";
 
@@ -241,6 +247,7 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
   behaviour: { applies: true, reason: APPLIES },
   completions: { applies: true, reason: NO_REPO },
   config: { applies: true, reason: NO_REPO },
+  profile: { applies: true, reason: NO_REPO },
   dashboard: { applies: true, reason: APPLIES },
   data: { applies: true, reason: APPLIES },
   app: { applies: true, reason: APPLIES },
@@ -371,7 +378,7 @@ export function serveUpstreamAddress(
 
   const address = serveUpstreamIsMarkerOnly(opts.commandPath)
     ? opts.markerServerAddress
-    : implicitServeUrl(opts.markerServerAddress);
+    : upstreamServeUrl(opts.markerServerAddress);
   if (address === undefined || address === "") return undefined;
 
   // Validates and normalizes the address before any credential lookup, so
@@ -395,15 +402,21 @@ export async function resolveServeUpstream(
   if (token === undefined) {
     const repo = opts.credentialRepository ??
       new FileServerCredentialRepository();
-    token = await signInThroughHost(
-      key,
-      await repo.get(key),
-      opts.credentialRepository,
-    ) || undefined;
+    const profileTokenFile = profileTokenFileFor(key);
+    const variablePair = repo instanceof FileServerCredentialRepository &&
+      repo.envPairNames(key);
+    token = profileTokenFile !== undefined && !variablePair
+      ? await readTokenFile(profileTokenFile, profileTokenFileLabel())
+      : await signInThroughHost(
+        key,
+        await repo.get(key),
+        opts.credentialRepository,
+      ) || undefined;
   }
   // A set token file or token that left no token was not bound to the address.
+  const remedy = credentialVariablesApplyTo(key) ? "env" : "profile-flag";
   if (token === undefined && Deno.env.get("SWAMP_SERVER_TOKEN_FILE")) {
-    warnWithheldTokenFile(key, "env");
+    warnWithheldTokenFile(key, remedy);
   } else if (
     token === undefined && Deno.env.get("SWAMP_SERVER_TOKEN") &&
     !hasWorkspaceSignInGap(key)
@@ -411,30 +424,30 @@ export async function resolveServeUpstream(
     const binding = envServerTokenBinding(
       key,
       Deno.env.get("SWAMP_SERVER_URL"),
-      [Deno.env.get("SWAMP_SERVE_URL")],
+      namedServeAddresses(),
     );
     warnWithheldTokenFile(
       key,
-      binding.kind === "paired" ? binding : "env",
+      remedy === "env" && binding.kind === "paired" ? binding : remedy,
       "SWAMP_SERVER_TOKEN",
     );
   }
 
-  const caCerts = (opts.getCaCerts ?? getEnvCaCerts)();
+  const caCerts = opts.getCaCerts ? opts.getCaCerts() : caCertsFor(key);
 
   return ServeUpstreamTarget.create({
     serverUrl: key,
     token,
     caCerts,
-    extraHeaders: resolveExtraHeaders(),
+    extraHeaders: extraHeadersFor(key),
   });
 }
 
 async function boundTokenFileToken(key: string): Promise<string | undefined> {
   const tokenFile = Deno.env.get("SWAMP_SERVER_TOKEN_FILE");
-  if (!tokenFile) return undefined;
+  if (!tokenFile || !credentialVariablesApplyTo(key)) return undefined;
   const bound = tokenFileBoundTo(key, [
-    Deno.env.get("SWAMP_SERVE_URL"),
+    ...namedServeAddresses(),
     Deno.env.get("SWAMP_SERVER_URL"),
   ]);
   if (!bound) return undefined;

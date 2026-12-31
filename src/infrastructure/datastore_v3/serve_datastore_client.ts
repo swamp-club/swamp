@@ -23,6 +23,7 @@
  * ServeUnreachableError, saying whether the request may have reached serve
  */
 
+import { requestTimeoutMsFor } from "../profile/serve_settings.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import {
   NO_SUCH_NAMESPACE,
@@ -95,8 +96,6 @@ import {
 } from "./serve_upstream_errors.ts";
 
 export const MAX_HAS_HASHES = 1024;
-
-export const DEFAULT_SERVE_TIMEOUT_MS = 30_000;
 
 /**
  * how long serve may take to start its reply, past any wait the request asks
@@ -438,15 +437,6 @@ function initiatorModeOf(
   }
 }
 
-export function serveRequestTimeoutMs(): number {
-  const env = Deno.env.get("SWAMP_SERVE_TIMEOUT_MS");
-  if (env !== undefined) {
-    const parsed = parseInt(env, 10);
-    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
-  }
-  return DEFAULT_SERVE_TIMEOUT_MS;
-}
-
 export interface ServeDatastoreClientOptions {
   readonly baseUrl: string;
   readonly namespace?: string;
@@ -776,7 +766,8 @@ export class ServeDatastoreClient {
     this.#caCerts = options.caCerts;
     this.#streamChunkUploads = options.streamChunkUploads ??
       options.fetch === undefined;
-    this.#timeoutMs = options.timeoutMs ?? serveRequestTimeoutMs();
+    this.#timeoutMs = options.timeoutMs ??
+      requestTimeoutMsFor(options.baseUrl);
     this.#extraHeaders = options.extraHeaders ?? {};
     this.#fetch = options.fetch ??
       ((input, init) => globalThis.fetch(input, init));

@@ -75,7 +75,18 @@ import {
 } from "../domain/auth/server_url.ts";
 import { splitWorkspaceAddress } from "../domain/workspace/workspace_address.ts";
 import { FileServerCredentialRepository } from "../infrastructure/persistence/server_credential_repository.ts";
-import { resolveExtraHeaders } from "../domain/auth/extra_headers.ts";
+import {
+  caCertPathFor,
+  credentialVariablesApplyTo,
+  extraHeadersFor,
+  namedServeAddresses,
+  profileNameRoutedTo,
+  profileTokenFileFor,
+  profileTokenFileLabel,
+  requestTimeoutMsFor,
+  routedServeAddress,
+  variableServeAddress,
+} from "../infrastructure/profile/serve_settings.ts";
 import {
   parseRetryAfter,
   type Sleep,
@@ -143,8 +154,8 @@ export function resetImplicitServeRouting(): void {
 }
 
 /**
- * precedence: flag > SWAMP_SERVE_URL > SWAMP_SERVER_URL > .swamp.yaml
- * serverAddress; only the flag counts for a command running locally with serve
+ * precedence: flag > --profile > SWAMP_SERVE_URL > SWAMP_SERVER_URL >
+ * SWAMP_PROFILE > .swamp.yaml serverAddress; only the flag counts for a command running locally with serve
  * as its datastore upstream
  */
 export function resolveServeUrl(
@@ -158,9 +169,25 @@ export function resolveServeUrl(
 }
 
 export function implicitServeUrl(markerValue?: string): string | undefined {
-  return Deno.env.get("SWAMP_SERVE_URL") ??
-    Deno.env.get("SWAMP_SERVER_URL") ?? markerValue ??
+  return routedServeAddress() ?? markerValue ??
     remoteRunState().cachedMarkerServerAddress;
+}
+
+/**
+ * where a format 3 checkout's datastore writes: a profile picks where commands
+ * run, and nothing checks that its server holds this checkout's data
+ */
+export function upstreamServeUrl(markerValue?: string): string | undefined {
+  return variableServeAddress() ?? markerValue ??
+    remoteRunState().cachedMarkerServerAddress;
+}
+
+/** a profile chose a server other than the one this checkout writes through */
+export function profileRoutesPastUpstream(markerValue?: string): boolean {
+  const routed = implicitServeUrl(markerValue);
+  if (!routed || profileNameRoutedTo(routed) === undefined) return false;
+  const upstream = upstreamServeUrl(markerValue);
+  return !upstream || !tokenFileBoundTo(parseServerFlag(routed), [upstream]);
 }
 
 /**
@@ -228,11 +255,13 @@ export function resetRemoteIndicatorMode(): void {
 
 export function writeRemoteIndicator(serverUrl: string): void {
   if (remoteRunState().remoteIndicatorSilent) return;
+  const profile = profileNameRoutedTo(serverUrl);
+  const shown = redactServerUrl(serverUrl) ?? "(invalid URL)";
   console.error(
     gutterLine(
       "Remote",
       STATUS_COLORS.warn,
-      redactServerUrl(serverUrl) ?? "(invalid URL)",
+      profile === undefined ? shown : `${shown} (profile ${profile})`,
     ),
   );
 }
@@ -896,9 +925,18 @@ export async function resolveServerToken(
 ): Promise<string | undefined> {
   const key = parseServerFlag(serverUrl);
   if (explicitToken) return explicitToken;
+  const profileTokenFile = profileTokenFileFor(key);
+  if (!credentialVariablesApplyTo(key)) {
+    return await resolveProfileToken(
+      key,
+      serverUrl,
+      profileTokenFile,
+      credentialRepo,
+    );
+  }
   const namedBy = [
     serverFlag,
-    Deno.env.get("SWAMP_SERVE_URL"),
+    ...namedServeAddresses(),
     Deno.env.get("SWAMP_SERVER_URL"),
   ];
   const envTokenFile = Deno.env.get("SWAMP_SERVER_TOKEN_FILE");
@@ -909,10 +947,13 @@ export async function resolveServerToken(
   const envTokenBinding = envToken
     ? envServerTokenBinding(key, Deno.env.get("SWAMP_SERVER_URL"), [
       serverFlag,
-      Deno.env.get("SWAMP_SERVE_URL"),
+      ...namedServeAddresses(),
     ])
     : undefined;
   if (envToken && envTokenBinding?.kind === "bound") return envToken;
+  if (profileTokenFile !== undefined) {
+    return await readTokenFile(profileTokenFile, profileTokenFileLabel());
+  }
   const repo = credentialRepo ?? new FileServerCredentialRepository();
   const token = await signInThroughHost(
     key,
@@ -940,6 +981,34 @@ export async function resolveServerToken(
   return token;
 }
 
+/** --profile chose this server, so only the profile's file and a stored sign-in count */
+async function resolveProfileToken(
+  key: string,
+  serverUrl: string,
+  tokenFile: string | undefined,
+  credentialRepo: ServerCredentialRepository | undefined,
+): Promise<string | undefined> {
+  if (tokenFile !== undefined) {
+    return await readTokenFile(tokenFile, profileTokenFileLabel());
+  }
+  const repo = credentialRepo ?? new FileServerCredentialRepository();
+  const token = await signInThroughHost(
+    key,
+    await repo.get(serverUrl),
+    credentialRepo,
+  );
+  if (token) return token;
+  if (hasWorkspaceSignInGap(key)) throw new UserError(loginHintFor(key));
+  for (
+    const variable of ["SWAMP_SERVER_TOKEN_FILE", "SWAMP_SERVER_TOKEN"] as const
+  ) {
+    if (!Deno.env.get(variable)) continue;
+    warnWithheldTokenFile(key, "profile-flag", variable);
+    break;
+  }
+  return undefined;
+}
+
 /**
  * why no credential here can sign in to a workspace under the host, checked
  * before the workspace exists, by the sources resolveServerToken reads in order
@@ -950,25 +1019,28 @@ export async function workspaceSignInGap(
   credentialRepo?: ServerCredentialRepository,
 ): Promise<string | undefined> {
   const key = parseServerFlag(workspaceAddress);
-  const envTokenFile = Deno.env.get("SWAMP_SERVER_TOKEN_FILE");
+  if (profileTokenFileFor(key) !== undefined) return undefined;
+  const envTokenFile = credentialVariablesApplyTo(key)
+    ? Deno.env.get("SWAMP_SERVER_TOKEN_FILE")
+    : undefined;
   if (
     envTokenFile && tokenFileBoundTo(key, [
       hostAddress,
-      Deno.env.get("SWAMP_SERVE_URL"),
+      ...namedServeAddresses(),
       Deno.env.get("SWAMP_SERVER_URL"),
     ])
   ) return undefined;
   if (
-    Deno.env.get("SWAMP_SERVER_TOKEN") &&
+    credentialVariablesApplyTo(key) && Deno.env.get("SWAMP_SERVER_TOKEN") &&
     envServerTokenBinding(key, Deno.env.get("SWAMP_SERVER_URL"), [
         hostAddress,
-        Deno.env.get("SWAMP_SERVE_URL"),
+        ...namedServeAddresses(),
       ])?.kind === "bound"
   ) return undefined;
   const repo = credentialRepo ?? new FileServerCredentialRepository();
   const found = await repo.get(workspaceAddress);
   if (found?.token && found.expiresAt === undefined) return undefined;
-  const deps = workspaceSignInDeps(repo);
+  const deps = workspaceSignInDeps(workspaceAddress, repo);
   // a host that does not answer, or whose workspaces ask no sign-in, is left to the send
   const info = await deps.fetchJson(
     `${parseServerFlag(hostAddress)}/auth/info`,
@@ -1017,11 +1089,12 @@ export async function signInThroughHost(
   return await workspaceTokenFor(
     address,
     found,
-    workspaceSignInDeps(credentialRepo),
+    workspaceSignInDeps(address, credentialRepo),
   );
 }
 
 function workspaceSignInDeps(
+  address: string,
   credentialRepo: ServerCredentialRepository | undefined,
 ): WorkspaceSignInDeps {
   const envAware = credentialRepo ?? new FileServerCredentialRepository();
@@ -1035,7 +1108,7 @@ function workspaceSignInDeps(
     checkHostToken,
     requestSignInCode: requestWorkspaceSignInCode,
     fetchJson: fetchSignInJson,
-    headers: resolveExtraHeaders(),
+    headers: extraHeadersFor(address),
     now: Date.now,
   };
 }
@@ -1071,7 +1144,7 @@ async function checkHostToken(
     const reply = await fetchSignInJson(`${hostAddress}${SERVE_REQUEST_PATH}`, {
       method: "POST",
       headers: {
-        ...resolveExtraHeaders(),
+        ...extraHeadersFor(hostAddress),
         "content-type": "application/json",
         "authorization": `Bearer ${hostToken}`,
       },
@@ -1112,7 +1185,7 @@ async function fetchSignInJson(
   url: string,
   init: RequestInit,
 ): Promise<JsonReply> {
-  const caCerts = getEnvCaCerts();
+  const caCerts = caCertsFor(url);
   const ownClient = caCerts?.length
     ? createTlsHttpClient({ caCerts })
     : undefined;
@@ -1277,17 +1350,6 @@ export function resumeWorkflowOverServer(
       eventKinds: [...FAN_OUT_EVENT_KINDS],
     },
   });
-}
-
-const DEFAULT_TIMEOUT_MS = 30_000;
-
-export function resolveRequestTimeoutMs(): number {
-  const env = Deno.env.get("SWAMP_SERVE_TIMEOUT_MS");
-  if (env !== undefined) {
-    const parsed = parseInt(env, 10);
-    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
-  }
-  return DEFAULT_TIMEOUT_MS;
 }
 
 /**
@@ -1532,17 +1594,17 @@ async function requestOverHttp<T>(
 ): Promise<HttpRequestOutcome<T>> {
   const baseUrl = toWebSocketUrl(options.server);
   const headers: Record<string, string> = {
-    ...(options.headers ?? resolveExtraHeaders()),
+    ...(options.headers ?? extraHeadersFor(options.server)),
     "content-type": "application/json",
   };
   if (options.token) headers["Authorization"] = `Bearer ${options.token}`;
   const requestId = request.id ?? crypto.randomUUID();
-  const timeoutMs = options.timeoutMs ?? resolveRequestTimeoutMs();
+  const timeoutMs = options.timeoutMs ?? requestTimeoutMsFor(options.server);
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = options.signal
     ? AbortSignal.any([timeout, options.signal])
     : timeout;
-  const caCerts = options.caCerts ?? getEnvCaCerts();
+  const caCerts = options.caCerts ?? caCertsFor(options.server);
   const ownClient = caCerts?.length
     ? createTlsHttpClient({ caCerts })
     : undefined;
@@ -1692,7 +1754,7 @@ function requestOverSocket<T>(
   parts: unknown[],
 ): Promise<T> {
   const baseUrl = toWebSocketUrl(options.server);
-  const extraHeaders = options.headers ?? resolveExtraHeaders();
+  const extraHeaders = options.headers ?? extraHeadersFor(options.server);
   const headers: Record<string, string> = { ...extraHeaders };
   if (options.token) {
     headers["Authorization"] = `Bearer ${options.token}`;
@@ -1703,7 +1765,7 @@ function requestOverSocket<T>(
     ? options.createSocket(socketUrl, headers)
     : createSocket(socketUrl, headers, options.caCerts);
   socket.binaryType = "arraybuffer";
-  const timeoutMs = options.timeoutMs ?? resolveRequestTimeoutMs();
+  const timeoutMs = options.timeoutMs ?? requestTimeoutMsFor(options.server);
 
   const raw = new Promise<T>((resolve, reject) => {
     let settled = false;
@@ -1852,7 +1914,7 @@ export async function* streamServerResponse<T extends { done?: boolean }>(
 ): AsyncGenerator<T> {
   writeRemoteIndicator(options.server);
   const baseUrl = toWebSocketUrl(options.server);
-  const extraHeaders = options.headers ?? resolveExtraHeaders();
+  const extraHeaders = options.headers ?? extraHeadersFor(options.server);
   const headers: Record<string, string> = { ...extraHeaders };
   if (options.token) {
     headers["Authorization"] = `Bearer ${options.token}`;
@@ -1861,7 +1923,7 @@ export async function* streamServerResponse<T extends { done?: boolean }>(
   const socket = options.createSocket
     ? options.createSocket(baseUrl, headers)
     : createSocket(baseUrl, headers, options.caCerts);
-  const timeoutMs = options.timeoutMs ?? resolveRequestTimeoutMs();
+  const timeoutMs = options.timeoutMs ?? requestTimeoutMsFor(options.server);
 
   type QueueItem =
     | { kind: "message"; data: T }
@@ -1994,7 +2056,7 @@ export async function openServerSubscription(
   request: { type: string; payload?: unknown },
 ): Promise<ServerSubscription> {
   const baseUrl = toWebSocketUrl(options.server);
-  const extraHeaders = options.headers ?? resolveExtraHeaders();
+  const extraHeaders = options.headers ?? extraHeadersFor(options.server);
   const headers: Record<string, string> = { ...extraHeaders };
   if (options.token) {
     headers["Authorization"] = `Bearer ${options.token}`;
@@ -2315,7 +2377,7 @@ async function probeHandshake(
 ): Promise<HandshakeProbe> {
   let client: Deno.HttpClient | undefined;
   try {
-    const effectiveCaCerts = caCerts ?? getEnvCaCerts();
+    const effectiveCaCerts = caCerts ?? caCertsFor(wsUrl);
     client = createTlsHttpClient({
       http1: true,
       http2: false,
@@ -2559,20 +2621,18 @@ function storeLoadsWithout(
 
 function caCertRejection(caCerts: string[], detail: string): UserError {
   const state = httpClientState();
-  const path = state.resolvedEnvCaCertPath !== undefined &&
-      state.resolvedEnvCaCerts?.some((pem) => caCerts.includes(pem))
-    ? state.resolvedEnvCaCertPath
-    : undefined;
+  const [path, read] =
+    [...state.readCaCerts].find(([, { pem }]) => caCerts.includes(pem)) ?? [];
   const reason = `is not a valid PEM certificate: ${detail} — it must hold ` +
     `one or more "-----BEGIN CERTIFICATE-----" blocks of base64 DER`;
-  if (path === undefined) {
+  if (path === undefined || read === undefined) {
     return new UserError(
       `The CA certificate file given by --ca-cert or SWAMP_CA_CERT ${reason}`,
     );
   }
   return markErrorPaths(
     new UserError(
-      `The CA certificate file '${path}' given by --ca-cert or SWAMP_CA_CERT ${reason}`,
+      `The CA certificate file '${path}' given by ${read.source} ${reason}`,
     ),
     [path],
   );
@@ -2580,14 +2640,13 @@ function caCertRejection(caCerts: string[], detail: string): UserError {
 
 const httpClientState = processRuntimeSlot<{
   wsHttpClient: Deno.HttpClient | undefined;
-  resolvedEnvCaCerts: string[] | undefined;
-  resolvedEnvCaCertPath: string | undefined;
-  cachedCaCertClient: Deno.HttpClient | undefined;
+  /** by path, with where the path came from for the error a bad file gives */
+  readCaCerts: Map<string, { readonly pem: string; readonly source: string }>;
+  caCertClients: Map<string, Deno.HttpClient>;
 }>(() => ({
   wsHttpClient: undefined,
-  resolvedEnvCaCerts: undefined,
-  resolvedEnvCaCertPath: undefined,
-  cachedCaCertClient: undefined,
+  readCaCerts: new Map(),
+  caCertClients: new Map(),
 }));
 
 /**
@@ -2617,35 +2676,40 @@ export function resolveCaCertPath(
   return envPath || undefined;
 }
 
+const CA_CERT_SOURCE = "--ca-cert or SWAMP_CA_CERT";
+
+/** for a connection a profile never configures, such as a worker's */
 export function getEnvCaCerts(): string[] | undefined {
-  const state = httpClientState();
-  if (state.resolvedEnvCaCerts !== undefined) {
-    return state.resolvedEnvCaCerts.length > 0
-      ? state.resolvedEnvCaCerts
-      : undefined;
-  }
-  const certPath = resolveCaCertPath(
-    Deno.args,
-    Deno.env.get("SWAMP_CA_CERT"),
+  const path = resolveCaCertPath(Deno.args, Deno.env.get("SWAMP_CA_CERT"));
+  return path === undefined ? undefined : readCaCerts(path, CA_CERT_SOURCE);
+}
+
+export function caCertsFor(address: string): string[] | undefined {
+  const flagPath = resolveCaCertPath(Deno.args, undefined);
+  if (flagPath !== undefined) return readCaCerts(flagPath, CA_CERT_SOURCE);
+  const chosen = caCertPathFor(address);
+  if (chosen === undefined) return undefined;
+  return readCaCerts(
+    chosen.path,
+    chosen.source === "SWAMP_CA_CERT" ? CA_CERT_SOURCE : chosen.source,
   );
-  if (!certPath) {
-    state.resolvedEnvCaCerts = [];
-    return undefined;
-  }
+}
+
+function readCaCerts(path: string, source: string): string[] {
+  const { readCaCerts: read } = httpClientState();
+  const known = read.get(path);
+  if (known !== undefined) return [known.pem];
   try {
-    const pem = Deno.readTextFileSync(certPath);
-    state.resolvedEnvCaCerts = [pem];
-    state.resolvedEnvCaCertPath = certPath;
+    const pem = Deno.readTextFileSync(path);
+    read.set(path, { pem, source });
+    return [pem];
   } catch (e: unknown) {
     const detail = e instanceof Error ? e.message : String(e);
     throw markErrorPaths(
-      new UserError(
-        `Could not read CA certificate file '${certPath}': ${detail}`,
-      ),
-      [certPath, ...errorPaths(e)],
+      new UserError(`Could not read CA certificate file '${path}': ${detail}`),
+      [path, ...errorPaths(e)],
     );
   }
-  return state.resolvedEnvCaCerts;
 }
 
 /**
@@ -2653,9 +2717,7 @@ export function getEnvCaCerts(): string[] | undefined {
  * CA reads it on every repeat
  */
 export function resetEnvCaCertsForTesting(): void {
-  const state = httpClientState();
-  state.resolvedEnvCaCerts = undefined;
-  state.resolvedEnvCaCertPath = undefined;
+  httpClientState().readCaCerts.clear();
 }
 
 export function createSocket(
@@ -2663,14 +2725,14 @@ export function createSocket(
   headers?: Record<string, string>,
   caCerts?: string[],
 ): WebSocket {
-  const effectiveCaCerts = caCerts ?? getEnvCaCerts();
+  const effectiveCaCerts = caCerts ?? caCertsFor(url);
   let client: Deno.HttpClient;
   if (effectiveCaCerts?.length) {
-    const state = httpClientState();
-    state.cachedCaCertClient ??= createTlsHttpClient({
-      caCerts: effectiveCaCerts,
-    });
-    client = state.cachedCaCertClient;
+    const { caCertClients } = httpClientState();
+    const key = effectiveCaCerts.join("\n");
+    client = caCertClients.get(key) ??
+      createTlsHttpClient({ caCerts: effectiveCaCerts });
+    caCertClients.set(key, client);
   } else {
     client = getDefaultHttpClient();
   }
@@ -2904,7 +2966,7 @@ async function* singleConnectionStream(
   StreamOutcome
 > {
   const baseUrl = toWebSocketUrl(options.server);
-  const extraHeaders = options.headers ?? resolveExtraHeaders();
+  const extraHeaders = options.headers ?? extraHeadersFor(options.server);
   const headers: Record<string, string> = { ...extraHeaders };
   if (options.token) {
     headers["Authorization"] = `Bearer ${options.token}`;

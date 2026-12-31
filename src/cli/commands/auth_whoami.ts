@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { getActiveProfile } from "../../infrastructure/profile/active_profile_state.ts";
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
@@ -38,7 +39,7 @@ export const authWhoamiCommand = new Command()
       "serverUrl: the swamp-club site you are signed in to (SWAMP_CLUB_URL, " +
       "set with 'swamp auth login --club').\n" +
       "effectiveServeUrl (Serve: in log output): the 'swamp serve' orchestrator " +
-      "SWAMP_SERVE_URL or SWAMP_SERVER_URL routes commands to, when set.\n" +
+      "a profile, SWAMP_SERVE_URL or SWAMP_SERVER_URL routes commands to, when set.\n" +
       "postQuantumSignature (Post-quantum signature: in log output): whether " +
       "the proof's ML-DSA-65 signature verified (verified, absent, " +
       "unknown-kid, invalid or unsupported); reported only, it never " +
@@ -61,6 +62,7 @@ export const authWhoamiCommand = new Command()
     const effectiveServeUrl = resolveServeUrl(undefined);
     const renderer = createAuthWhoamiRenderer(cliCtx.outputMode, {
       effectiveServeUrl,
+      profile: getActiveProfile()?.profile.name,
     });
     await consumeStream(whoami(ctx, deps), renderer.handlers());
 

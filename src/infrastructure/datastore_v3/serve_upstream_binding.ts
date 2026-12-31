@@ -23,6 +23,7 @@
  * the same. The datastore's own storage is untouched
  */
 
+import { requestTimeoutMsFor } from "../profile/serve_settings.ts";
 import { createHash } from "node:crypto";
 import { join, resolve } from "@std/path";
 import {
@@ -41,10 +42,7 @@ import {
   serveCallerFingerprint,
   ServeCopyHoldsUnlandedCommitsError,
 } from "./checkout_view.ts";
-import {
-  serveDatastoreClientFor,
-  serveRequestTimeoutMs,
-} from "./serve_datastore_client.ts";
+import { serveDatastoreClientFor } from "./serve_datastore_client.ts";
 import {
   registerServeUpstream,
   serveUpstreamAt,
@@ -362,7 +360,7 @@ async function tokenActsAsCachedPrincipal(
   try {
     await client.changes(
       cursor,
-      AbortSignal.timeout(serveRequestTimeoutMs()),
+      AbortSignal.timeout(requestTimeoutMsFor(target.serverUrl)),
       1,
     );
   } catch (error) {

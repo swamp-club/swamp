@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { requestTimeoutMsFor } from "../../infrastructure/profile/serve_settings.ts";
 import { inspectBehaviorNames } from "../../infrastructure/datastore_v3/definition_name_inspection.ts";
 import { DoctorDatastoresReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
@@ -100,7 +101,6 @@ import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
 import type { OutputMode } from "../../presentation/output/output.ts";
 import {
   requestServerResponse,
-  resolveRequestTimeoutMs,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
@@ -1602,7 +1602,10 @@ export const doctorDatastoresCommand = withRemoteOptions(
       {
         server,
         token,
-        timeoutMs: Math.max(SERVER_SCAN_TIMEOUT_MS, resolveRequestTimeoutMs()),
+        timeoutMs: Math.max(
+          SERVER_SCAN_TIMEOUT_MS,
+          requestTimeoutMsFor(server),
+        ),
       },
       {
         type: "doctor.datastores",

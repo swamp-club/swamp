@@ -11,7 +11,8 @@ something a primitive depends on, move it to `enablers/` and give it an
 `enables:` header.
 
 - **Telemetry**: product telemetry, spooled under the user config dir and sent
-  over HTTP. A command only appends its entry to the spool; when the spool has
+  over HTTP. A [named profile](primitives/serve.md#named-profiles) can turn it
+  off or name its endpoint. A command only appends its entry to the spool; when the spool has
   entries and no sender holds `sender.lock` there, it starts a detached
   internal sender (`__swamp_telemetry_sender`, spawned as the Litestream
   supervisor is, `src/infrastructure/telemetry/telemetry_sender_process.ts`)

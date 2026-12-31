@@ -37,6 +37,7 @@ const KEEP_FLUSHED_KEY = "telemetryKeepFlushed";
 
 const REENABLE: Record<TelemetryOptOutSource, string> = {
   "telemetry.collection": "swamp config set telemetry.collection enabled",
+  profile: "remove telemetry: disabled from the selected profile",
   SWAMP_NO_TELEMETRY: "unset SWAMP_NO_TELEMETRY",
   DO_NOT_TRACK: "unset DO_NOT_TRACK",
 };

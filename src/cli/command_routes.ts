@@ -56,6 +56,7 @@ export const ROOT_GLOBAL_OPTIONS: readonly OptionSpec[] = [
   { flags: ["--no-telemetry"], takesValue: false },
   { flags: ["--show-properties"], takesValue: false },
   { flags: ["--no-color"], takesValue: false },
+  { flags: ["--profile"], takesValue: true },
 ];
 
 export const HELP_COMMAND = "help";

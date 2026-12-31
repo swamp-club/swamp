@@ -218,8 +218,9 @@ options are:
   [data.md](../primitives/data.md#writing-data).
 - `serverAddress`: default `swamp serve` URL for the repo. When set, every
   serve-aware command uses it without `SWAMP_SERVE_URL` or `--server`.
-  Precedence: `--server` flag > `SWAMP_SERVE_URL` env > `SWAMP_SERVER_URL` env >
-  `.swamp.yaml serverAddress`. Set it with `swamp repo init --server <url>` or
+  Precedence: `--server` flag > `--profile` > `SWAMP_SERVE_URL` env >
+  `SWAMP_SERVER_URL` env > `SWAMP_PROFILE` > `.swamp.yaml serverAddress` (see
+  [Named profiles](../primitives/serve.md#named-profiles)). Set it with `swamp repo init --server <url>` or
   by editing `.swamp.yaml`. `repo init` refuses a URL with a username,
   password, query string or fragment, because `.swamp.yaml` is usually
   committed. The value is never used to authenticate: the token comes from

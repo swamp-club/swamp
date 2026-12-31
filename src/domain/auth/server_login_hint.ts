@@ -27,6 +27,7 @@ import { normalizeServerUrl } from "./server_url.ts";
 export type WithheldTokenFileRemedy =
   | "flag-or-env"
   | "env"
+  | "profile-flag"
   | PairedRemedy
   | HostTokenRemedy;
 
@@ -103,6 +104,9 @@ export function withheldTokenFileMessage(
       : "SWAMP_SERVER_URL pairs it with another server";
     const unset = remedy.unsetBinds ? " or unset it" : "";
     return `${variable} was not sent to ${key} because ${why}; set SWAMP_SERVER_URL to ${key}${unset} to send it`;
+  }
+  if (remedy === "profile-flag") {
+    return `${variable} was not sent to ${key} because --profile chose that server, and only the profile's own sign-in is used for it; set tokenFile in the profile, or choose it with SWAMP_PROFILE to send the variable`;
   }
   const how = remedy === "env"
     ? "set SWAMP_SERVE_URL to it to send it"

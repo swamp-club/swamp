@@ -49,7 +49,6 @@ import {
   modelPartition,
   savePut,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
-import { withMockedEnv } from "../persistence/path_test_helpers.ts";
 import { findSpan, withCapturedSpans } from "../tracing/span_test_helpers.ts";
 import {
   ChunkHashMismatchError,
@@ -66,7 +65,6 @@ import {
   ChunkBatchUnsupportedError,
   clearServeUnreachableLatches,
   COMMIT_CONTENT_TYPE,
-  DEFAULT_SERVE_TIMEOUT_MS,
   latchServeUnreachable,
   MAX_HAS_HASHES,
   MAX_PUT_OP_REPLY_BYTES,
@@ -85,7 +83,6 @@ import {
   ServeDatastoreClient,
   type ServeDatastoreClientOptions,
   serveRequestDeadlineMs,
-  serveRequestTimeoutMs,
   serveResponseDeadlineMs,
 } from "./serve_datastore_client.ts";
 import { ProcessRuntime } from "../runtime/process_runtime.ts";
@@ -768,21 +765,6 @@ Deno.test("ServeDatastoreClient: a body carrying BULK_MIN_BODY_BYTES of chunks g
     httpClient.close();
     bulkClient.close();
   }
-});
-
-Deno.test("serveRequestTimeoutMs: reads SWAMP_SERVE_TIMEOUT_MS, falling back to 30s", () => {
-  assertEquals(
-    withMockedEnv({ SWAMP_SERVE_TIMEOUT_MS: "1500" }, serveRequestTimeoutMs),
-    1500,
-  );
-  assertEquals(
-    withMockedEnv({ SWAMP_SERVE_TIMEOUT_MS: undefined }, serveRequestTimeoutMs),
-    DEFAULT_SERVE_TIMEOUT_MS,
-  );
-  assertEquals(
-    withMockedEnv({ SWAMP_SERVE_TIMEOUT_MS: "-4" }, serveRequestTimeoutMs),
-    30_000,
-  );
 });
 
 Deno.test("ServeDatastoreClient: uses the global fetch when none is given", async () => {

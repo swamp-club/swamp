@@ -161,6 +161,16 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     load: async () => (await import("./commands/config.ts")).configCommand,
   },
   {
+    name: "profile",
+    shortDescription:
+      "Manage named profiles: a server and its settings, chosen with SWAMP_PROFILE or --profile",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/profile.ts",
+    needsFullTree: false,
+    load: async () => (await import("./commands/profile.ts")).profileCommand,
+  },
+  {
     name: "source",
     shortDescription: "Manage swamp source code for troubleshooting",
     aliases: [],

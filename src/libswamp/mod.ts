@@ -68,6 +68,16 @@ export {
 export type { WhoamiTrial } from "../infrastructure/http/swamp_club_client.ts";
 
 export {
+  type EffectiveSetting,
+  listProfiles,
+  type ProfileView,
+  removeProfile,
+  setProfile,
+  type SettingSource,
+  showProfile,
+} from "./profile/profiles.ts";
+
+export {
   billingUrl,
   subscriptionStatus,
   type SubscriptionStatusEvent,

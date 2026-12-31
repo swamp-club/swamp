@@ -37,13 +37,14 @@ const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
  */
 export function parseExtraHeaders(
   raw: string,
+  source = "SWAMP_SERVE_EXTRA_HEADERS",
 ): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const [index, line] of raw.split("\n").entries()) {
     const trimmed = line.trim();
     if (trimmed === "") continue;
 
-    const where = `line ${index + 1} of SWAMP_SERVE_EXTRA_HEADERS`;
+    const where = `line ${index + 1} of ${source}`;
     const colonIndex = trimmed.indexOf(":");
     if (colonIndex < 1) {
       throw new UserError(

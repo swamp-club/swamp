@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  credentialVariablesApplyTo,
+  namedServeAddresses,
+  profileTokenFileFor,
+} from "../infrastructure/profile/serve_settings.ts";
 import { findDefinitionByIdOrName } from "../domain/models/model_lookup.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { ServerCredentialRepository } from "../domain/auth/server_credential.ts";
@@ -58,10 +63,12 @@ export async function memberOfUpstream(
   serverUrl: string,
   credentials: Pick<ServerCredentialRepository, "get">,
 ): Promise<string | undefined> {
+  if (profileTokenFileFor(serverUrl) !== undefined) return undefined;
   const tokenFile = Deno.env.get("SWAMP_SERVER_TOKEN_FILE");
   if (
-    tokenFile && tokenFileBoundTo(serverUrl, [
-      Deno.env.get("SWAMP_SERVE_URL"),
+    tokenFile && credentialVariablesApplyTo(serverUrl) &&
+    tokenFileBoundTo(serverUrl, [
+      ...namedServeAddresses(),
       Deno.env.get("SWAMP_SERVER_URL"),
     ])
   ) return undefined;

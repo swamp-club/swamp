@@ -16,6 +16,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+import { PROFILE_ENV } from "../../infrastructure/profile/active_profile_state.ts";
 import { isAbsolute, join, resolve } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
@@ -117,6 +118,7 @@ const CA_CERT_NAME = "SWAMP_CA_CERT";
 
 const OWNER_DROPPED_NAMES: ReadonlySet<string> = new Set([
   SERVE_VIA_HOST_GATE_VARIABLE,
+  PROFILE_ENV,
   ...Object.values(SERVE_ENV_MAP).filter((name) => name !== CA_CERT_NAME),
   "SWAMP_OAUTH_CLIENT_SECRET",
   "SWAMP_OAUTH_CLIENT_SECRET_FILE",
