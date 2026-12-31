@@ -1151,6 +1151,11 @@ Profiles may share settings through YAML aliases and merge keys. Swamp reads suc
 a file and never edits it: `profile set` and `profile rm` refuse, since a change
 to shared settings would move every profile that shares them.
 
+An edit is written only when the file then reads back as what was checked, with
+every other profile unchanged. `profile set` stores a relative path in full,
+from the folder it ran in, and keeps a leading `~` as typed. A relative path
+typed into the file by hand starts at the config directory.
+
 ```yaml
 profiles:
   staging:
@@ -1213,13 +1218,15 @@ reaches it, in scripts and with `--json` too.
 There is no default profile: with no server swamp runs locally, so one would
 send every local repo's commands to a server. An unknown or invalid profile is
 an error before telemetry starts and before the command runs, except for help,
-`version`, `completions` and `swamp profile`; those and hook commands go on
-without it and record no telemetry.
+`version`, `completions`, `swamp profile` and `swamp update`; those and hook
+commands go on without it and record no telemetry. `--profile` with no name
+after it is an error too, and never falls back to `SWAMP_PROFILE`.
 
 `src/infrastructure/profile/serve_settings.ts` holds the order, and each lookup
 takes the address it is for. `integration/profile_env_rules_test.ts` fails when
 another file reads one of the variables. `swamp profile current` shows each
-setting in effect and its source.
+setting in effect and its source. In a format 3 checkout its `datastoreServer`
+row names the server the datastore writes through, which a profile never sets.
 
 The local dashboard, a serve host and an attached serve drop `SWAMP_PROFILE`
 from the processes they start and pass its telemetry opt-out on as

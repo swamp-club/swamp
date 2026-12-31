@@ -55,13 +55,16 @@ export function startupLogLevel(): StartupLogLevel {
   return startup().logLevel;
 }
 
-/** read before Cliffy parses, since telemetry starts first; Cliffy reports a missing value */
+/** read before Cliffy parses, since telemetry starts first; empty when no name follows the flag */
 export function profileFlagFromArgs(
   args: readonly string[],
 ): string | undefined {
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--") return undefined;
-    if (args[i] === PROFILE_FLAG) return args[i + 1];
+    if (args[i] === PROFILE_FLAG) {
+      const next = args[i + 1] ?? "";
+      return next.startsWith("-") ? "" : next;
+    }
     if (args[i].startsWith(`${PROFILE_FLAG}=`)) {
       return args[i].slice(PROFILE_FLAG.length + 1);
     }
@@ -88,6 +91,12 @@ export async function loadSelectedProfile(
   selected: SelectedProfile,
   repository: ProfileFileRepository = new ProfileFileRepository(),
 ): Promise<ActiveProfile> {
+  if (selected.name === "") {
+    throw new UserError(
+      `${PROFILE_FLAG} needs the name of a profile after it. See: swamp profile list`,
+      "profile_name_missing",
+    );
+  }
   const profile = await repository.find(selected.name);
   if (profile === undefined) {
     const names = await repository.names();
@@ -144,13 +153,14 @@ function absolute(path: string): string {
     : resolve(getSwampConfigDir(), expanded);
 }
 
-/** these answer without a server, and swamp profile is how a bad name is fixed */
+/** these need no server, and swamp profile or swamp update is how an unusable one is fixed */
 const PROFILE_TOLERANT_COMMANDS: ReadonlySet<string> = new Set([
   "",
   "help",
   "version",
   "completions",
   "profile",
+  "update",
 ]);
 
 const HELP_OR_VERSION: ReadonlySet<string> = new Set([

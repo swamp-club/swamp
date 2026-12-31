@@ -17,10 +17,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
-import { ProfileFileRepository } from "./profile_file_repository.ts";
+import {
+  ProfileFileRepository,
+  readsBackAs,
+} from "./profile_file_repository.ts";
 
 async function withDir(
   body: (dir: string, repository: ProfileFileRepository) => Promise<void>,
@@ -29,7 +37,8 @@ async function withDir(
   try {
     await body(dir, new ProfileFileRepository(dir));
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 }
 
@@ -284,4 +293,60 @@ Deno.test("ProfileFileRepository: a profile that is no block of settings is refu
       assertEquals(await Deno.readTextFile(repository.path), text);
     }
   });
+});
+
+Deno.test("ProfileFileRepository: a name typed without quotes is the entry an edit acts on", async () => {
+  for (
+    const [typed, name] of [["9", "9"], ["true", "true"], ["1.5", "1.5"], [
+      "0x10",
+      "16",
+    ], ['"9"', "9"]]
+  ) {
+    await withDir(async (_dir, repository) => {
+      const text =
+        `profiles:\n  ${typed}:\n    server: ${PROD}\n  other:\n    server: ${STAGING}\n`;
+      await Deno.writeTextFile(repository.path, text);
+      await repository.update(name, { description: "x" });
+      assertEquals((await repository.find(name))?.settings, {
+        server: PROD,
+        description: "x",
+      }, typed);
+      assertEquals((await repository.names()).length, 2, typed);
+      assertEquals(await repository.remove(name), true, typed);
+      assertEquals(await repository.names(), ["other"], typed);
+      assertEquals(await repository.remove(name), false, typed);
+    });
+  }
+});
+
+Deno.test("ProfileFileRepository: a file already holding both spellings keeps the one a read answers from", async () => {
+  await withDir(async (_dir, repository) => {
+    const text =
+      `profiles:\n  9:\n    server: ${STAGING}\n  "9":\n    server: ${PROD}\n`;
+    await Deno.writeTextFile(repository.path, text);
+    await repository.update("9", { description: "x" });
+    const settings = { server: PROD, description: "x" };
+    assertEquals((await repository.find("9"))?.settings, settings);
+    // the hidden entry would answer again if the other were removed by hand
+    const left = await Deno.readTextFile(repository.path);
+    assertEquals(left.includes(STAGING), false);
+    await Deno.writeTextFile(repository.path, text);
+    await repository.remove("9");
+    assertEquals(await repository.names(), []);
+  });
+});
+
+Deno.test("readsBackAs: any lost, changed or added setting is a difference, and order is not", () => {
+  const file = { a: { server: PROD, timeoutMs: 5 }, b: null };
+  assert(readsBackAs({ b: null, a: { timeoutMs: 5, server: PROD } }, file));
+  for (
+    const read of [
+      { a: { timeoutMs: 5 }, b: null },
+      { a: { server: STAGING, timeoutMs: 5 }, b: null },
+      { a: { server: PROD, timeoutMs: "5" }, b: null },
+      { a: { server: PROD, timeoutMs: 5 } },
+      { a: { server: PROD, timeoutMs: 5 }, b: {} },
+      { ...file, c: {} },
+    ]
+  ) assertEquals(readsBackAs(read, file), false, JSON.stringify(read));
 });

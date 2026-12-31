@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { resolve } from "@std/path";
 import { createRootCommand } from "../mod.ts";
 import { ProfileFileRepository } from "../../infrastructure/persistence/profile_file_repository.ts";
 import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
@@ -37,9 +38,9 @@ Deno.test("profile set: every option is accepted beside the root's global option
         "profile", "set", "p", "--json",
         "--description", "d",
         "--server", "wss://p.example:9090",
-        "--token-file", "t",
-        "--ca-cert", "c",
-        "--extra-headers-file", "h",
+        "--token-file", "secrets/t",
+        "--ca-cert", "~/c",
+        "--extra-headers-file", resolve("/h"),
         "--timeout-ms", "5",
         "--default-log-level", "debug",
         "--usage-telemetry", "disabled",
@@ -52,9 +53,9 @@ Deno.test("profile set: every option is accepted beside the root's global option
       {
         description: "d",
         server: "wss://p.example:9090",
-        tokenFile: "t",
-        caCert: "c",
-        extraHeadersFile: "h",
+        tokenFile: resolve(Deno.cwd(), "secrets", "t"),
+        caCert: "~/c",
+        extraHeadersFile: resolve("/h"),
         timeoutMs: 5,
         logLevel: "debug",
         telemetry: "disabled",
@@ -64,7 +65,8 @@ Deno.test("profile set: every option is accepted beside the root's global option
     );
   } finally {
     console.log = log;
-    await Deno.remove(dir, { recursive: true });
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 });
 
@@ -94,6 +96,7 @@ Deno.test("profile set --unset: takes a flag's spelling or the key's", async () 
     });
   } finally {
     console.log = log;
-    await Deno.remove(dir, { recursive: true });
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 });

@@ -163,7 +163,8 @@ Deno.test("extraHeadersFor: a profile's headers go to its origin alone, and --pr
       assertEquals(extraHeadersFor(PROD), {});
     });
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 });
 
@@ -180,7 +181,8 @@ Deno.test("extraHeadersFor: a bad headers file names the profile, never the line
       assertEquals(error.message.includes("topsecret"), false);
     });
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 });
 

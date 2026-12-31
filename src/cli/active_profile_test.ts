@@ -44,7 +44,16 @@ Deno.test("activateProfile: a bad profile stops every command but the ones that 
     for (const command of ["data", "workflow", "serve", "audit"]) {
       await assertRejects(() => start("bad", command), UserError);
     }
-    for (const command of ["", "help", "version", "completions", "profile"]) {
+    for (
+      const command of [
+        "",
+        "help",
+        "version",
+        "completions",
+        "profile",
+        "update",
+      ]
+    ) {
       assertEquals(await start("bad", command), false);
       assertEquals(getActiveProfile(), undefined);
     }
@@ -64,6 +73,39 @@ Deno.test("activateProfile: a bad profile stops every command but the ones that 
     assertEquals(getActiveProfile(), undefined);
   } finally {
     setActiveProfile(undefined);
-    await Deno.remove(dir, { recursive: true });
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
+  }
+});
+
+Deno.test("activateProfile: --profile with no name fails as itself and never uses SWAMP_PROFILE", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await new ProfileFileRepository(dir).update("exported", {});
+    const forms = [
+      ["--profile"],
+      ["data", "list", "--profile"],
+      ["--profile", "--json", "data", "list"],
+      ["--profile", "-q", "data"],
+      ["--profile=", "data"],
+      ["data", "--profile", "--", "x"],
+    ];
+    for (const args of forms) {
+      await withMockedEnv(
+        { SWAMP_CONFIG_DIR: dir, SWAMP_PROFILE: "exported" },
+        async () => {
+          const error = await assertRejects(
+            () => activateProfile(args, "data", false),
+            UserError,
+          );
+          assertEquals(error.code, "profile_name_missing", args.join(" "));
+          assertEquals(getActiveProfile(), undefined);
+        },
+      );
+    }
+  } finally {
+    setActiveProfile(undefined);
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 });

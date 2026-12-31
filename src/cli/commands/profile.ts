@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { resolve } from "@std/path";
+import { markerSaysV3 } from "../repo_context.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -121,7 +123,10 @@ const profileShowCommand = new Command()
 const profileSetCommand = new Command()
   .description(
     "Create a profile or change its settings. Settings not named are kept, " +
-      "and so are comments in profiles.yaml.",
+      "and so are comments in profiles.yaml.\n\n" +
+      "A relative path starts at the current folder and is stored in full. " +
+      "Quote a path that starts with ~ ('~/token') to store it as typed, " +
+      "which stays right on another machine.",
   )
   .example(
     "Describe a server",
@@ -204,9 +209,9 @@ function changesFrom(options: AnyOptions): ProfileChanges {
     ...definedOnly({
       description: options.description,
       server: options.server,
-      tokenFile: options.tokenFile,
-      caCert: options.caCert,
-      extraHeadersFile: options.extraHeadersFile,
+      tokenFile: pathFromHere(options.tokenFile),
+      caCert: pathFromHere(options.caCert),
+      extraHeadersFile: pathFromHere(options.extraHeadersFile),
       timeoutMs: options.timeoutMs,
       logLevel: options.defaultLogLevel,
       telemetry: options.usageTelemetry,
@@ -214,6 +219,13 @@ function changesFrom(options: AnyOptions): ProfileChanges {
       explicitOnly: options.explicitOnly,
     }),
   };
+}
+
+/** as a shell command's path is meant; ~ is kept, which stays right on another machine */
+function pathFromHere(path: string | undefined): string | undefined {
+  return path === undefined || path === "" || /^~(?=[\\/]|$)/.test(path)
+    ? path
+    : resolve(Deno.cwd(), path);
 }
 
 function definedOnly(values: Record<string, unknown>): ProfileChanges {
@@ -238,7 +250,10 @@ const profileCurrentCommand = new Command()
       "From highest to lowest: the command's own flag, --profile, the " +
       "SWAMP_* variable, SWAMP_PROFILE, .swamp.yaml, the default. With " +
       "--profile, token and header variables are not used for that " +
-      "profile's server. Any telemetry opt-out wins.",
+      "profile's server. Any telemetry opt-out wins.\n\n" +
+      "In a format 3 checkout, datastoreServer is the server its datastore " +
+      "writes through. Data commands run here and write there, unless a " +
+      "profile names another server.",
   )
   .option(
     "--repo-dir <dir:string>",
@@ -263,7 +278,11 @@ const profileCurrentCommand = new Command()
         markerServerAddress: marker?.serverAddress,
         markerLogLevel: marker?.logLevel,
         markerTelemetryEndpoint: marker?.telemetryEndpoint,
+        format3: markerSaysV3(marker),
         credentials: new FileServerCredentialRepository(),
+        storedCredentials: new FileServerCredentialRepository({
+          fileOnly: true,
+        }),
         logLevel: startupLogLevel().level,
         logLevelFlag: logLevelFlagOf(
           options,

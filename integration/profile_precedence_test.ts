@@ -111,7 +111,8 @@ async function withSetup(body: (setup: Setup) => Promise<void>): Promise<void> {
         }),
     });
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 }
 
