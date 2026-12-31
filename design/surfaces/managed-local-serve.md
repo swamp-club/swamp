@@ -58,7 +58,7 @@ behavior's lock, and serves claim each trigger firing, so it fires once.
 
 ## The mark
 
-`<state folder>/workspaces/<name>.local.yaml` says that `up` started the
+`<state folder>/<name>.local.yaml` says that `up` started the
 workspace. It holds the repo's real path, whether `up` installed the login
 service and, for the root, the dates and user of the sign-in. It holds no
 address and no token, and it is never in the repo, so a clone cannot send a

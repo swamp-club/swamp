@@ -41,6 +41,7 @@ export function renderLocalUpEvent(
   mode: OutputMode,
 ): void {
   switch (event.kind) {
+    case "starting-host":
     case "auth-written":
     case "registered":
     case "resuming":
@@ -60,10 +61,22 @@ export function renderLocalUpEvent(
 function logText(
   event: Extract<
     LocalUpEvent,
-    { kind: "auth-written" | "registered" | "resuming" | "up" }
+    {
+      kind:
+        | "starting-host"
+        | "auth-written"
+        | "registered"
+        | "resuming"
+        | "up";
+    }
   >,
 ): string {
   switch (event.kind) {
+    // a login service and a detached host are stopped and logged differently, so neither is named
+    case "starting-host":
+      return yellow(
+        "No serve host is running; starting one. It keeps running after this command ends.",
+      );
     case "auth-written":
       return yellow(
         `Wrote ${one(event.folder)}/.swamp/serve.yaml: token sign-in, with ${
