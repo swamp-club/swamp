@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
+  type RequestResponseOptions,
   requestServerResponse,
   resetMarkerServerAddress,
   resetRemoteIndicatorMode,
@@ -43,11 +44,42 @@ interface Setup {
 }
 
 interface Heard {
-  readonly url: string;
+  /** the options of a request to the serve */
+  readonly target: RequestResponseOptions;
   /** the request types the server received, in order */
   readonly requests: string[];
   readonly stderr: string[];
   setup: Setup;
+}
+
+/** opens once onopen is assigned, and gives each message to `answer` */
+function inMemorySocket(
+  answer: (
+    request: { type: string; id: string },
+  ) => Record<string, unknown> | undefined,
+): WebSocket {
+  let onopen: (() => void) | null = null;
+  const socket = {
+    binaryType: "blob",
+    readyState: WebSocket.OPEN,
+    onmessage: null as ((event: { data: string }) => void) | null,
+    onerror: null,
+    onclose: null,
+    get onopen() {
+      return onopen;
+    },
+    set onopen(handler: (() => void) | null) {
+      onopen = handler;
+      if (handler) queueMicrotask(handler);
+    },
+    send(data: string) {
+      const reply = answer(JSON.parse(data));
+      if (reply === undefined) return;
+      queueMicrotask(() => socket.onmessage?.({ data: JSON.stringify(reply) }));
+    },
+    close() {},
+  };
+  return socket as unknown as WebSocket;
 }
 
 /** a serve in team-b and a checkout in team-a, unless the setup says otherwise */
@@ -58,47 +90,39 @@ async function withServe(
   const requests: string[] = [];
   const stderr: string[] = [];
   const heard = { requests, stderr, setup } as Heard;
-  const server = Deno.serve(
-    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
-    (req) => {
-      if (req.headers.get("upgrade") !== "websocket") {
-        return new Response(null, { status: 404 });
-      }
-      const { socket, response } = Deno.upgradeWebSocket(req);
-      socket.onmessage = (event) => {
-        const { type, id } = JSON.parse(event.data as string);
-        requests.push(type);
-        if (
-          heard.setup.onFirstAsk && type === "server.version" &&
-          requests.length === 1
-        ) {
-          heard.setup.onFirstAsk();
-          return;
-        }
-        const { version = { version: "1", namespace: "team-b" } } = heard.setup;
-        socket.send(JSON.stringify(
-          type === "workflow.run"
-            ? { type: "error", id, error: { code: "ran", message: "ran" } }
-            : type !== "server.version"
-            ? { type, id, payload: { done: true } }
-            : version === "refused"
-            ? { type: "error", id, error: { code: "forbidden", message: "no" } }
-            : { type, id, payload: version },
-        ));
-      };
-      return response;
-    },
-  );
-  const url = `ws://127.0.0.1:${server.addr.port}`;
+  const answer = (
+    { type, id }: { type: string; id: string },
+  ): Record<string, unknown> | undefined => {
+    requests.push(type);
+    const {
+      onFirstAsk,
+      version = { version: "1", namespace: "team-b" },
+    } = heard.setup;
+    if (type === "workflow.run") {
+      return { type: "error", id, error: { code: "ran", message: "ran" } };
+    }
+    if (type !== "server.version") return { type, id, payload: { done: true } };
+    if (onFirstAsk && requests.length === 1) return void onFirstAsk();
+    return version === "refused"
+      ? { type: "error", id, error: { code: "forbidden", message: "no" } }
+      : { type, id, payload: version };
+  };
+  const target = {
+    server: "ws://serve.test",
+    createSocket: () => inMemorySocket(answer),
+    fetch: () => Promise.resolve(new Response(null, { status: 404 })),
+  };
   const originalError = console.error;
   try {
     console.error = (...args: unknown[]) => stderr.push(args.join(" "));
     await withMockedEnv({
-      SWAMP_SERVE_URL: setup.chosenBy === "variable" ? url : undefined,
+      SWAMP_SERVE_URL: setup.chosenBy === "variable"
+        ? target.server
+        : undefined,
       SWAMP_SERVER_URL: undefined,
       SWAMP_PROFILE: undefined,
     }, async () => {
-      setMarkerServerAddress(url);
+      setMarkerServerAddress(target.server);
       setRemoteIndicatorMode(
         setup.json ? "json" : "log",
         setup.chosenBy === "flag",
@@ -107,19 +131,18 @@ async function withServe(
       setCheckoutNamespace(
         checkout === undefined ? undefined : () => Promise.resolve(checkout),
       );
-      await fn(Object.assign(heard, { url }));
+      await fn(Object.assign(heard, { target }));
     });
   } finally {
     console.error = originalError;
     setCheckoutNamespace(undefined);
     resetRemoteIndicatorMode();
     resetMarkerServerAddress();
-    await server.shutdown();
   }
 }
 
-const ask = (url: string, type = "data.list") =>
-  requestServerResponse({ server: url }, { type });
+const ask = (target: RequestResponseOptions, type = "data.list") =>
+  requestServerResponse(target, { type });
 
 const notes = (stderr: string[]) =>
   stderr.filter((line) => line.startsWith("Runs on"));
@@ -127,15 +150,19 @@ const notes = (stderr: string[]) =>
 const WRONG = "This checkout is set to namespace team-a";
 
 Deno.test("checkServeNamespace: a checkout whose serverAddress names a serve of another namespace is refused before anything is sent", async () => {
-  await withServe({}, async ({ url, requests, stderr }) => {
+  await withServe({}, async ({ target, requests, stderr }) => {
     for (const type of ["data.list", "model.create"]) {
-      const error = await assertRejects(() => ask(url, type), UserError, WRONG);
+      const error = await assertRejects(
+        () => ask(target, type),
+        UserError,
+        WRONG,
+      );
       assertStringIncludes(error.message, "Nothing was changed.");
       assertEquals(error.code, "serve_namespace_mismatch");
     }
     await assertRejects(
       async () => {
-        const stream = streamServerResponse({ server: url }, {
+        const stream = streamServerResponse(target, {
           type: "data.list",
         });
         for await (const _ of stream) { /* refused */ }
@@ -146,7 +173,8 @@ Deno.test("checkServeNamespace: a checkout whose serverAddress names a serve of 
     await assertRejects(
       async () => {
         const run = runWorkflowOverServer({
-          server: url,
+          server: target.server,
+          createSocket: target.createSocket,
           payload: { workflowIdOrName: "w" },
         });
         for await (const _ of run) { /* refused */ }
@@ -161,9 +189,9 @@ Deno.test("checkServeNamespace: a checkout whose serverAddress names a serve of 
 
 Deno.test("checkServeNamespace: a server the user named runs the command, with one line per server", async () => {
   for (const chosenBy of ["flag", "variable"] as const) {
-    await withServe({ chosenBy }, async ({ url, requests, stderr }) => {
-      await ask(url);
-      await ask(url);
+    await withServe({ chosenBy }, async ({ target, requests, stderr }) => {
+      await ask(target);
+      await ask(target);
       assertEquals(requests, ["server.version", "data.list", "data.list"]);
       assertEquals(notes(stderr).length, 1);
       assertStringIncludes(notes(stderr)[0], "in namespace team-b");
@@ -173,11 +201,11 @@ Deno.test("checkServeNamespace: a server the user named runs the command, with o
 
 Deno.test("checkServeNamespace: --json leaves the line out and still refuses", async () => {
   await withServe({ chosenBy: "flag", json: true }, async (heard) => {
-    await ask(heard.url);
+    await ask(heard.target);
     assertEquals(notes(heard.stderr), []);
   });
-  await withServe({ json: true }, async ({ url }) => {
-    await assertRejects(() => ask(url), UserError, WRONG);
+  await withServe({ json: true }, async ({ target }) => {
+    await assertRejects(() => ask(target), UserError, WRONG);
   });
 });
 
@@ -185,8 +213,8 @@ Deno.test("checkServeNamespace: the same namespace, or a serve that does not nam
   for (
     const version of [{ version: "1", namespace: "team-a" }, { version: "1" }]
   ) {
-    await withServe({ version }, async ({ url, requests, stderr }) => {
-      await ask(url);
+    await withServe({ version }, async ({ target, requests, stderr }) => {
+      await ask(target);
       assertEquals(requests, ["server.version", "data.list"]);
       assertEquals(notes(stderr), []);
     });
@@ -194,31 +222,31 @@ Deno.test("checkServeNamespace: the same namespace, or a serve that does not nam
 });
 
 Deno.test("checkServeNamespace: a checkout without a namespace never asks", async () => {
-  await withServe({ checkout: undefined }, async ({ url, requests }) => {
-    await ask(url);
+  await withServe({ checkout: undefined }, async ({ target, requests }) => {
+    await ask(target);
     assertEquals(requests, ["data.list"]);
   });
 });
 
 Deno.test("checkServeNamespace: server.version and a host's own requests are not checked", async () => {
-  await withServe({}, async ({ url, requests }) => {
+  await withServe({}, async ({ target, requests }) => {
     const types = ["server.version", ...HOST_FOLDER_REQUESTS];
-    for (const type of types) await ask(url, type);
+    for (const type of types) await ask(target, type);
     assertEquals(requests, types);
   });
 });
 
 Deno.test("checkServeNamespace: when serve will not answer, the checkout's own server fails the command and one the user named runs it", async () => {
   await withServe({ version: "refused" }, async (heard) => {
-    await assertRejects(() => ask(heard.url));
+    await assertRejects(() => ask(heard.target));
     assertEquals(heard.requests, ["server.version"]);
     // a failed check is asked again rather than remembered
     heard.setup = { version: { version: "1", namespace: "team-a" } };
-    await ask(heard.url);
+    await ask(heard.target);
     assertEquals(heard.requests.at(-1), "data.list");
   });
   await withServe({ chosenBy: "flag", version: "refused" }, async (heard) => {
-    await ask(heard.url);
+    await ask(heard.target);
     assertEquals(heard.requests, ["server.version", "data.list"]);
   });
 });
@@ -231,13 +259,13 @@ Deno.test("checkServeNamespace: a caller that gives up does not fail another wai
       version: { version: "1", namespace: "team-a" },
       onFirstAsk: () => first.abort(),
     };
-    await withServe(setup, async ({ url, requests }) => {
+    await withServe(setup, async ({ target, requests }) => {
       const gaveUp = assertRejects(() =>
-        requestServerResponse({ server: url, signal: first.signal }, {
+        requestServerResponse({ ...target, signal: first.signal }, {
           type: "data.list",
         })
       );
-      await Promise.all([gaveUp, ask(url, "model.search")]);
+      await Promise.all([gaveUp, ask(target, "model.search")]);
       assertEquals(requests, [
         "server.version",
         "server.version",
@@ -248,8 +276,8 @@ Deno.test("checkServeNamespace: a caller that gives up does not fail another wai
 });
 
 Deno.test("checkServeNamespace: case and spaces around a namespace make no difference", async () => {
-  await withServe({ checkout: " Team-B " }, async ({ url, stderr }) => {
-    await ask(url);
+  await withServe({ checkout: " Team-B " }, async ({ target, stderr }) => {
+    await ask(target);
     assertEquals(notes(stderr), []);
   });
 });
