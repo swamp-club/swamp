@@ -924,6 +924,7 @@ export const ServerVersionReplySchema = z.object({
   version: text,
   gitSha: optText,
   workspaceName: optText,
+  namespace: optText,
   capabilities: texts.optional(),
 });
 

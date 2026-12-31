@@ -23,6 +23,10 @@
  * kept so the exit code matches a local run
  */
 
+import {
+  namespaceMismatchText,
+  type NamespacePair,
+} from "../../domain/data/serve_namespace.ts";
 import { loginHintFor } from "../auth/workspace_sign_in_notes.ts";
 import {
   COMMIT_MAY_LAND_CODE,
@@ -313,6 +317,14 @@ export class ServeUpstreamError extends UserError {
   constructor(readonly status: number, code: string, message: string) {
     super(message, code);
     this.name = "ServeUpstreamError";
+  }
+}
+
+/** this checkout's namespace is not the one serve has */
+export class ServeNamespaceError extends ServeUpstreamError {
+  constructor(serveUrl: string, pair: NamespacePair) {
+    super(404, "not_found", namespaceMismatchText(serveUrl, pair));
+    this.name = "ServeNamespaceError";
   }
 }
 

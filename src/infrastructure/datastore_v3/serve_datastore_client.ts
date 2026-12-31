@@ -23,6 +23,8 @@
  * ServeUnreachableError, saying whether the request may have reached serve
  */
 
+import { reportedNamespace } from "../../domain/data/serve_namespace.ts";
+import { UNNAMESPACED_STORAGE_NAMESPACE } from "../../domain/datastore_v3/chunk_store.ts";
 import { requestTimeoutMsFor } from "../profile/serve_settings.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import {
@@ -89,6 +91,7 @@ import {
   serveErrorFromReply,
   ServeLeaseLapsedLatch,
   ServeLeaseLapsedRequestError,
+  ServeNamespaceError,
   ServePartitionUnreadableError,
   ServeReplyTooLargeError,
   ServeUnreachableError,
@@ -1111,7 +1114,7 @@ export class ServeDatastoreClient {
       // a wrong namespace, or a proxy's own 404, hides no partition
       if (
         error instanceof ServeUpstreamError && error.status === 404 &&
-        error.code === "not_found" && error.message !== NO_SUCH_NAMESPACE
+        error.code === "not_found" && !(error instanceof ServeNamespaceError)
       ) {
         throw new ServePartitionUnreadableError(
           error.code,
@@ -2382,6 +2385,19 @@ export class ServeDatastoreClient {
     } catch (error) {
       if (isNetworkFailure(error)) throw error;
       body = undefined;
+    }
+    if (
+      response.status === 404 && typeof body === "object" && body !== null &&
+      "message" in body && body.message === NO_SUCH_NAMESPACE
+    ) {
+      return new ServeNamespaceError(this.baseUrl, {
+        checkout: this.namespace === UNNAMESPACED_STORAGE_NAMESPACE
+          ? ""
+          : this.namespace,
+        serve: "namespace" in body
+          ? reportedNamespace(body.namespace)
+          : undefined,
+      });
     }
     return serveErrorFromReply(
       response.status,

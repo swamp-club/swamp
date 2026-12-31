@@ -2737,6 +2737,7 @@ export function handleMessage(
               ...(ctx.workspaceName !== undefined
                 ? { workspaceName: ctx.workspaceName }
                 : {}),
+              namespace: ctx.datastoreConfig.namespace ?? "",
               capabilities: [
                 SERVE_CAPABILITY_LITERAL_INPUTS,
                 SERVE_CAPABILITY_RESUME_FROM_JOB,

@@ -112,6 +112,23 @@ async function resolveDatastoreFields(
   return resolved as ResolvedDatastoreFields;
 }
 
+/**
+ * the namespace .swamp.yaml sets, its expressions resolved; SWAMP_DATASTORE
+ * does not change it, since a command sent to serve does not use the override
+ */
+export async function resolveMarkerNamespace(
+  datastore: NonNullable<RepoMarkerData["datastore"]>,
+  repoDir: string,
+): Promise<string | undefined> {
+  const { namespace } = datastore;
+  if (namespace === undefined) return undefined;
+  const fields = await resolveDatastoreFields({ namespace }, {
+    repoDir,
+    managedConfig: await resolveManagedConfig(datastore.managedConfig, repoDir),
+  });
+  return fields.namespace ?? namespace;
+}
+
 /** absent when the block does not set it; anything but a boolean is refused */
 function durableField(
   ds: { durable?: unknown },

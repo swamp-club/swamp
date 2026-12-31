@@ -12,6 +12,20 @@ Without namespaces, two repos sharing one datastore prefix both write
 the first. **Namespacing is required before a second repo joins a shared
 datastore.**
 
+## Namespaces and Serve
+
+A serve uses one namespace. If a checkout's `datastore.namespace` differs from
+it:
+
+- With `serverAddress` in `.swamp.yaml`, or a v3 checkout that writes through
+  serve, the command is refused: "This checkout is set to namespace team-a, but
+  the serve at ... uses namespace team-b". Ask the user which side is wrong
+  before changing `datastore.namespace` or `serverAddress`, because the choice
+  decides whose data the next command changes.
+- With `--server` or `--profile`, or `SWAMP_SERVE_URL` on a checkout that is not
+  v3, the command runs in serve's namespace. A line on stderr says so, but not
+  with `--json`, so check the namespace first when scripting.
+
 ## CLI Commands
 
 All commands support `--json` for machine-readable output.

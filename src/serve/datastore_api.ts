@@ -894,7 +894,15 @@ async function answerDatastoreRequest(
     );
   }
   if (route.namespace !== storageNamespaceOf(namespaceOf(v3))) {
-    return failure(404, "not_found", NO_SUCH_NAMESPACE);
+    // released clients compare the message, so the name goes beside it
+    return Response.json(
+      {
+        code: "not_found",
+        message: NO_SUCH_NAMESPACE,
+        namespace: v3.namespace,
+      },
+      { status: 404 },
+    );
   }
   const api = new DatastoreApi(v3, caller, deps);
   try {
