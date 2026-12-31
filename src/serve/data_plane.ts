@@ -54,6 +54,7 @@ import {
   STAMP_CONTENT_REF,
   stampsContentRef,
 } from "../domain/models/data_writer.ts";
+import { FileMaskingError } from "../domain/models/stored_file_masking.ts";
 import type { MethodExecutionEvent } from "../domain/models/method_events.ts";
 import {
   ContentRefError,
@@ -152,6 +153,7 @@ interface WriterSession {
   workerName: string;
   dispatchId: string;
   warnings: WriteWarnings;
+  maskUnfinished: () => Promise<void>;
 }
 
 /** the worker raises these itself: a served writer has no run to report to */
@@ -165,15 +167,18 @@ class WriteWarnings {
       this.#vaultValues.push(event.message);
     }
   };
+  /** the warnings no reply has carried yet */
+  takeVaultValues(): string[] {
+    return this.#vaultValues.splice(0);
+  }
   reply(body: Record<string, unknown>): Record<string, unknown> {
+    const vaultValueWarnings = this.takeVaultValues();
     return {
       ...body,
       ...(this.#specChanges.length > 0
         ? { specChangeWarnings: [...this.#specChanges] }
         : {}),
-      ...(this.#vaultValues.length > 0
-        ? { vaultValueWarnings: [...this.#vaultValues] }
-        : {}),
+      ...(vaultValueWarnings.length > 0 ? { vaultValueWarnings } : {}),
     };
   }
 }
@@ -400,18 +405,32 @@ export class DataPlane {
 
   /**
    * called when a dispatch ends so an abandoned line-writer cannot leak across
-   * dispatches
+   * dispatches; settles once what such writers left on disk is masked, with the
+   * warnings that no reply carries any more
    */
-  releaseDispatch(dispatchId: string): void {
+  async releaseDispatch(dispatchId: string): Promise<readonly string[]> {
+    const left: WriterSession[] = [];
     for (const [id, session] of [...this.#writers.entries()]) {
       if (session.dispatchId === dispatchId) {
         this.#writers.delete(id);
+        left.push(session);
       }
     }
     this.#dispatchesWithWrites.delete(dispatchId);
     this.#writtenByDispatch.delete(dispatchId);
     this.#outputNamesByDispatch.delete(dispatchId);
     this.#writesByDispatch.delete(dispatchId);
+    for (const session of left) {
+      try {
+        await session.maskUnfinished();
+      } catch (error) {
+        logger.error(
+          "Could not mask or remove a file that a dispatch left unfinished: {error}",
+          { error: error instanceof Error ? error.message : String(error) },
+        );
+      }
+    }
+    return left.flatMap(({ warnings }) => warnings.takeVaultValues());
   }
 
   #writesOf(dispatch: ActiveDispatch): DispatchWrites {
@@ -1308,7 +1327,7 @@ export class DataPlane {
 
     const repo = this.#repoForWorker(workerName, dispatchId);
     const warnings = new WriteWarnings();
-    const { createFileWriter } = createFileWriterFactory(
+    const { createFileWriter, maskUnfinished } = createFileWriterFactory(
       repo,
       dispatch.modelType,
       dispatch.modelId,
@@ -1322,6 +1341,7 @@ export class DataPlane {
       false,
       Deno.build.os,
       this.#outputNames(dispatch),
+      { redactor: () => dispatch.redactor },
     );
     // A refused open (an undeclared spec, a reserved name or tag) is the
     // worker's request at fault, reported as the resource path reports it.
@@ -1345,6 +1365,7 @@ export class DataPlane {
       workerName,
       dispatchId: dispatch.dispatchId,
       warnings,
+      maskUnfinished,
     });
     return json({
       writerId,
@@ -1424,8 +1445,33 @@ export class DataPlane {
         finish,
       );
       this.#recordVersion(dispatch, handle);
-      this.#writers.delete(writerId);
+      // lines sent before whole content are in a version of their own
+      try {
+        await session.maskUnfinished();
+        this.#writers.delete(writerId);
+      } catch (error) {
+        // the file is saved: an error would make the worker save it again
+        logger.error(
+          "Could not mask or remove an earlier version of file {name}; trying again when the dispatch ends: {error}",
+          {
+            name: handle.name,
+            error: error instanceof Error ? error.message : String(error),
+          },
+        );
+        session.warnings.onEvent({
+          type: "vault_value_stored_warning",
+          message:
+            `File '${handle.name}' was saved, but lines written to it earlier could not be checked for values marked sensitive, or removed.`,
+        });
+      }
       return json(session.warnings.reply(handleToJson(handle)));
+    } catch (error) {
+      if (!(error instanceof FileMaskingError)) throw error;
+      logger.error("Could not save a file: {error}", { error: error.message });
+      throw new DataPlaneError(
+        500,
+        `File '${error.fileName}' could not be checked for values marked sensitive, so it was not saved; the reason is in serve's log`,
+      );
     } finally {
       done();
     }
@@ -1457,7 +1503,11 @@ export class DataPlane {
       return responseOf(reply);
     } catch (error) {
       // serve's log has the reason; the worker is told only that it failed
-      upload.settle({ error: "Serve could not save the file" });
+      upload.settle({
+        error: error instanceof DataPlaneError
+          ? error.message
+          : "Serve could not save the file",
+      });
       throw error;
     }
   }

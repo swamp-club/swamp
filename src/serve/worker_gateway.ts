@@ -2256,6 +2256,7 @@ export class WorkerGateway {
                   DataPlaneCapability.contentRef,
                   DataPlaneCapability.runModel,
                   DataPlaneCapability.writeOnce,
+                  DataPlaneCapability.maskFiles,
                 ],
                 ...(params.capabilities?.includes(
                     WorkerCapability.dispatchResume,

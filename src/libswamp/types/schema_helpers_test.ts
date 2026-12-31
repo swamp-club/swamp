@@ -295,3 +295,19 @@ Deno.test("zodToJsonSchema: keeps a data marker on top-level and nested fields",
   assertEquals(schema.properties.payload.data, true);
   assertEquals(schema.properties.body.properties?.text.data, true);
 });
+
+Deno.test("buildDataOutputSpecs: carries maskSecrets only when a file sets it", () => {
+  const file = {
+    contentType: "text/plain",
+    lifetime: "infinite",
+    garbageCollection: 5,
+  } as const;
+  const specs = buildDataOutputSpecs(undefined, {
+    kept: { ...file, maskSecrets: false },
+    masked: file,
+  });
+  assertEquals(
+    specs.map((spec) => ("maskSecrets" in spec ? spec.maskSecrets : "unset")),
+    [false, "unset"],
+  );
+});

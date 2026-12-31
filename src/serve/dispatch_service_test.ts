@@ -752,6 +752,38 @@ Deno.test("DispatchService: remote method error fails the lease and rethrows", a
   assertEquals(h.transitions[1].inputs.error, "boom in method");
 });
 
+for (const status of ["success", "error"] as const) {
+  Deno.test(`DispatchService: the run gets the warnings a dispatch's end answers with, after ${status}`, async () => {
+    const h = createHarness();
+    if (status === "error") {
+      h.setBehavior(() =>
+        Promise.resolve({
+          status,
+          error: "failed",
+          outputs: [],
+          logs: [],
+          durationMs: 1,
+        })
+      );
+    }
+    h.service.setOnDispatchEnd(() => Promise.resolve(["left unfinished"]));
+    const events: unknown[] = [];
+    const run = h.service.executeRemote(stepRequest({
+      onEvent: (event) => {
+        if (event.kind !== "method_event") return;
+        events.push(event.event);
+        throw new Error("listener trouble");
+      },
+    }));
+    // the listener's error neither fails the step nor hides the step's own
+    if (status === "error") await assertRejects(() => run, Error, "failed");
+    else await run;
+    assertEquals(events, [
+      { type: "vault_value_stored_warning", message: "left unfinished" },
+    ]);
+  });
+}
+
 Deno.test("DispatchService: a remote method error is scrubbed with the dispatch redactor before the lease and the step see it (swamp-club#3525)", async () => {
   const h = createHarness();
   const secret = `s3cret-${crypto.randomUUID()}`;

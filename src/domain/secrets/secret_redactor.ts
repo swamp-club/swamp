@@ -24,6 +24,7 @@ import {
 } from "../vaults/secret_bag_registry.ts";
 import { maskedField } from "./masked_field.ts";
 import { SecretPattern, unescapedOnce } from "./secret_pattern.ts";
+import { PieceMasker } from "./piece_masker.ts";
 
 export class SecretRedactor {
   private readonly secrets = new Map<string, SecretPattern>();
@@ -189,15 +190,41 @@ export class SecretRedactor {
         (sentinel) => this.isMaskedSentinel(sentinel) ? "***" : sentinel,
       );
     }
-    if (this.secrets.size > 0 || extras.some((extra) => extra?.secrets.size)) {
-      const sorted = [...this.secrets.values()];
-      for (const extra of extras) {
-        for (const secret of extra?.secrets.values() ?? []) sorted.push(secret);
-      }
-      sorted.sort((a, b) => b.value.length - a.value.length);
-      for (const secret of sorted) result = secret.replaceIn(result, "***");
+    for (const secret of this.longestFirst(...extras)) {
+      result = secret.replaceIn(result, "***");
     }
     return result;
+  }
+
+  private longestFirst(
+    ...extras: (SecretRedactor | undefined)[]
+  ): SecretPattern[] {
+    const sorted = [...this.secrets.values()];
+    for (const extra of extras) {
+      for (const secret of extra?.secrets.values() ?? []) sorted.push(secret);
+    }
+    return sorted.sort((a, b) => b.value.length - a.value.length);
+  }
+
+  /** redactStored for text that comes in pieces, with the secrets known now */
+  storedPieces(maxHeldUnits: number): PieceMasker {
+    return new PieceMasker(
+      this.longestFirst(),
+      this.masksSentinels
+        ? (sentinel) => this.isMaskedSentinel(sentinel)
+        : undefined,
+      maxHeldUnits,
+    );
+  }
+
+  /** the places in text that hold a stored secret, which may overlap */
+  storedMatchesIn(text: string): { start: number; end: number }[] {
+    return this.longestFirst().flatMap((secret) => secret.matchesIn(text));
+  }
+
+  /** the values that redactStored masks */
+  get storedValues(): string[] {
+    return [...this.secrets.keys()];
   }
 
   /**

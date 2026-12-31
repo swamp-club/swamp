@@ -504,7 +504,10 @@ interface RemoteWriters {
   getHandles: () => DataHandle[];
 }
 
-function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
+function createRemoteWriters(
+  options: RemoteContextOptions,
+  redactor: SecretRedactor,
+): RemoteWriters {
   const { client, scratchDir, signal } = options;
   const handles: DataHandle[] = [];
   const raiseWarnings = (remote: RemoteDataHandle) => {
@@ -519,6 +522,18 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
         if (typeof message === "string") options.onEvent?.({ type, message });
       }
     }
+  };
+  let mayWarnUnmasked = !options.dataPlaneCapabilities.includes(
+    DataPlaneCapability.maskFiles,
+  );
+  const warnUnmasked = (name: string) => {
+    if (!mayWarnUnmasked || !redactor.hasStoredSecrets) return;
+    mayWarnUnmasked = false;
+    options.onEvent?.({
+      type: "vault_value_stored_warning",
+      message:
+        `File '${name}' and any later file of this step were not checked for values marked sensitive: the swamp serve of this worker is too old to do that. Update serve.`,
+    });
   };
   const stampsContentRefs = options.dataPlaneCapabilities.includes(
     DataPlaneCapability.contentRef,
@@ -573,6 +588,7 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
     };
     const track = (remote: RemoteDataHandle): DataHandle => {
       raiseWarnings(remote);
+      warnUnmasked(name);
       const handle = toDataHandle(remote);
       handles.push(handle);
       finalized = true;
@@ -734,7 +750,7 @@ export function createRemoteMethodContext(
   const vaultService = createRemoteVaultService(options, redactor);
   const definitionRepository = createRemoteDefinitionRepository(options);
   const outputRepository = createRemoteOutputRepository(options);
-  const writers = createRemoteWriters(options);
+  const writers = createRemoteWriters(options, redactor);
   const nestedRuns = createRemoteNestedRuns(options);
 
   const dataQueryService = {

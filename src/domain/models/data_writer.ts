@@ -114,6 +114,19 @@ import {
   resourceLoadGuardOf,
 } from "../data/resource_load_guard.ts";
 import { logicalSizeOf } from "../data/log_content_ref.ts";
+import {
+  contentSource,
+  type FileMasking,
+  FileMaskingError,
+  fileMaskingOutcome,
+  fileMaskingWarning,
+  fileSource,
+  maskedContent,
+  maskedCopyOf,
+  type MaskedFile,
+  replaceWithCopy,
+} from "./stored_file_masking.ts";
+import type { FileMaskingOutcome } from "./file_masking.ts";
 import { StreamingJson } from "./streaming_json.ts";
 import { readLastKnownState } from "./last_known_state.ts";
 import { Utf8StreamDecoder } from "../utf8_stream_decoder.ts";
@@ -209,6 +222,19 @@ type AllocatedVersion = Awaited<
   ReturnType<UnifiedDataRepository["allocateVersion"]>
 >;
 
+interface WriterMasking extends FileMasking {
+  readonly keepsSecrets: boolean;
+}
+
+async function isFile(path: string): Promise<boolean> {
+  try {
+    return (await Deno.stat(path)).isFile;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
 export class DefaultDataWriter implements DataWriter, ContentRefStamping {
   readonly dataId: DataId;
   readonly name: string;
@@ -221,6 +247,13 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
 
   private allocated: AllocatedVersion | null = null;
   /**
+   * every version that writeLine or getFilePath began: a save of whole content
+   * takes another, and leaves the content of these on disk with no record
+   */
+  private readonly begun: AllocatedVersion[] = [];
+  private saved: AllocatedVersion | null = null;
+  private savingWhole = false;
+  /**
    * whether writeStream synced the content on its own handle, so finalize need
    * not have the repository sync it
    */
@@ -228,10 +261,21 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
   private data: Data | null = null;
   private lineBuffer: string[] | null = null;
   private finalized = false;
+  /** settles once a finalize that the method may not have waited for has */
+  private finalizing: Promise<unknown> = Promise.resolve();
+  /** its method ended and the content is masked, so nothing is added to it */
+  private unfinished = false;
   private pathHandedOut = false;
   private readonly deferred: boolean;
   private deferredReceipt: DeferredWriteReceipt | null = null;
   private stampedTags: Record<string, string> = {};
+  private readonly masking?: WriterMasking;
+  /**
+   * the calls that add to the file, each run after the one before it: together
+   * they would each begin a version, and split a secret of several lines
+   */
+  private added: Promise<unknown> = Promise.resolve();
+  private warnedDropped = false;
 
   constructor(
     repo: UnifiedDataRepository,
@@ -240,7 +284,9 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
     options: ResolvedDataWriterOptions,
     callbacks: DataWriterCallbacks = {},
     deferred = false,
+    masking?: WriterMasking,
   ) {
+    this.masking = masking;
     this.repo = repo;
     this.modelType = modelType;
     this.modelId = modelId;
@@ -312,8 +358,171 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
     };
   }
 
-  async writeAll(content: Uint8Array): Promise<DataHandle> {
+  /**
+   * the secrets to keep out of what is stored now. A content reference's own
+   * text is left whole, as a short secret can match inside its checksum
+   */
+  private secretsToMask(): SecretRedactor | undefined {
+    if (CONTENT_REF_TAG in this.stampedTags) return undefined;
+    const redactor = this.masking?.redactor();
+    return redactor?.hasStoredSecrets ? redactor : undefined;
+  }
+
+  private warnMasked(outcome: FileMaskingOutcome): void {
+    const message = fileMaskingWarning(
+      this.name,
+      outcome,
+      this.masking?.keepsSecrets === true,
+    );
+    if (message === undefined) return;
+    this.callbacks.onEvent?.({ type: "vault_value_stored_warning", message });
+  }
+
+  private async maskContent(content: Uint8Array): Promise<Uint8Array> {
+    const redactor = this.secretsToMask();
+    if (!redactor) return content;
+    if (this.masking?.keepsSecrets) {
+      this.warnMasked(
+        await fileMaskingOutcome(contentSource(content), redactor),
+      );
+      return content;
+    }
+    const masked = await maskedContent(content, redactor);
+    this.warnMasked(masked.outcome);
+    return masked.content;
+  }
+
+  /** a masked copy of the file at path, when it must not be stored as it is */
+  private async maskFileAt(
+    path: string,
+    allocated: AllocatedVersion,
+  ): Promise<MaskedFile | undefined> {
+    const redactor = this.secretsToMask();
+    if (!redactor) return undefined;
+    try {
+      if (this.masking?.keepsSecrets) {
+        this.warnMasked(
+          await fileMaskingOutcome(await fileSource(path), redactor),
+        );
+        return undefined;
+      }
+      const { outcome, copy } = await maskedCopyOf(
+        path,
+        redactor,
+        allocated.durable
+          ? allocated.syncContent ?? ((file) => file.sync())
+          : undefined,
+      );
+      this.warnMasked(outcome);
+      return copy;
+    } catch (error) {
+      throw new FileMaskingError(this.name, path, error);
+    }
+  }
+
+  /** masks what a method wrote itself, or line by line, where it lies */
+  private async maskAllocated(
+    allocated: AllocatedVersion,
+  ): Promise<MaskedFile | undefined> {
+    const { contentPath } = allocated;
+    // nothing written yet: finalizing says so itself
+    if (!await isFile(contentPath)) return undefined;
+    const copy = await this.maskFileAt(contentPath, allocated);
+    if (copy) {
+      try {
+        await replaceWithCopy(copy, contentPath);
+      } catch (error) {
+        throw new FileMaskingError(this.name, contentPath, error);
+      }
+    }
+    return copy;
+  }
+
+  /**
+   * masks a version that its method leaves unfinished: nothing records it, yet
+   * its content stays on disk, and a deferred one still becomes the latest
+   */
+  async maskUnfinished(): Promise<void> {
+    if (!this.secretsToMask()) return;
+    await this.settleAtEnd();
+    for (const version of this.begun) {
+      if (version === this.saved) continue;
+      try {
+        await this.maskAllocated(version);
+      } catch (error) {
+        // the current one is on its way to be the latest: the method must fail
+        if (this.deferred && version === this.allocated) throw error;
+        await this.remove(version, error);
+      }
+    }
+  }
+
+  private async settleAtEnd(): Promise<void> {
+    if (this.secretsToMask()) this.unfinished = !this.masking?.keepsSecrets;
+    // not a stream, which may never end: it masks its own temporary file
+    await Promise.all([this.added, this.finalizing]);
+  }
+
+  /** for a rollback, which must also remove what nothing records */
+  async begunReceipts(): Promise<DeferredWriteReceipt[]> {
+    await this.settleAtEnd();
+    return this.begun.map((version) => this.receiptOf(version));
+  }
+
+  private receiptOf({ version }: AllocatedVersion): DeferredWriteReceipt {
+    return {
+      type: this.modelType,
+      modelId: this.modelId,
+      dataName: this.name,
+      version,
+    };
+  }
+
+  private async remove(
+    version: AllocatedVersion,
+    error: unknown,
+  ): Promise<void> {
+    logger
+      .warn`Removing file ${this.name}, which was never finished: ${error}`;
+    this.callbacks.onEvent?.({
+      type: "vault_value_stored_warning",
+      message:
+        `File '${this.name}' was never finished and could not be checked for values marked sensitive, so it was removed.`,
+    });
+    await this.repo.rollbackVersions([this.receiptOf(version)]);
+  }
+
+  private async beginVersion(data: Data): Promise<AllocatedVersion> {
+    const allocated = await this.repo.allocateVersion(
+      this.modelType,
+      this.modelId,
+      data,
+      { deferred: this.deferred },
+    );
+    this.begun.push(allocated);
+    return allocated;
+  }
+
+  writeAll(content: Uint8Array): Promise<DataHandle> {
+    return this.saveWhole(() => this.saveContent(content));
+  }
+
+  /** what was added before goes first; what is added meanwhile is not saved */
+  private async saveWhole(
+    save: () => Promise<DataHandle>,
+  ): Promise<DataHandle> {
     this.ensureNotFinalized();
+    this.savingWhole = true;
+    try {
+      await this.added;
+      return await save();
+    } finally {
+      this.savingWhole = false;
+    }
+  }
+
+  private async saveContent(content: Uint8Array): Promise<DataHandle> {
+    content = await this.maskContent(content);
     const data = this.createDataEntity();
 
     if (this.deferred) {
@@ -325,6 +534,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       );
       this.deferredReceipt = receipt;
       this.finalized = true;
+      this.allocated = null;
       this.warnSpecReplaced(receipt.replacedSpec);
       return this.buildHandle(receipt.version, content.length);
     }
@@ -338,6 +548,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
     this.warnSpecReplaced(saveResult.replacedSpec);
 
     this.finalized = true;
+    this.allocated = null;
     return this.buildHandle(
       saveResult.version,
       content.length,
@@ -349,24 +560,50 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
     return this.writeAll(new TextEncoder().encode(text));
   }
 
-  async writeLine(line: string): Promise<void> {
-    this.ensureNotFinalized();
+  /** runs `add` after the calls before it, and after a finalize under way */
+  private addInTurn<T>(add: () => Promise<T>): Promise<T> {
+    const before = Promise.all([this.added, this.finalizing]);
+    const adding = before.then(add);
+    this.added = adding.then(() => {}, () => {});
+    return adding;
+  }
 
+  private async currentVersion(): Promise<AllocatedVersion> {
     if (!this.allocated) {
       const data = this.createDataEntity();
+      this.allocated = await this.beginVersion(data);
       this.data = data;
-      this.allocated = await this.repo.allocateVersion(
-        this.modelType,
-        this.modelId,
-        data,
-        { deferred: this.deferred },
-      );
-      await Deno.writeFile(this.allocated.contentPath, new Uint8Array());
+    }
+    return this.allocated;
+  }
+
+  /** not an error: an extension that does not wait for the call would crash */
+  private warnDropped(): void {
+    if (this.warnedDropped) return;
+    this.warnedDropped = true;
+    logger
+      .warn`File ${this.name}: what the method added while the file was being saved, or after the method ended, is not in it`;
+  }
+
+  async writeLine(line: string): Promise<void> {
+    this.ensureNotFinalized();
+    if (this.savingWhole || this.unfinished) return this.warnDropped();
+    await this.addInTurn(() => this.appendLine(line));
+  }
+
+  private async appendLine(line: string): Promise<void> {
+    if (this.finalized) return this.warnDropped();
+
+    if (!this.allocated) {
+      const { contentPath } = await this.currentVersion();
+      await Deno.writeFile(contentPath, new Uint8Array());
       this.lineBuffer = [];
     }
 
     const lineContent = line + "\n";
-    const file = await Deno.open(this.allocated.contentPath, { append: true });
+    const file = await Deno.open((await this.currentVersion()).contentPath, {
+      append: true,
+    });
     try {
       await file.write(new TextEncoder().encode(lineContent));
     } finally {
@@ -380,20 +617,25 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
     }
   }
 
-  async writeStream(
+  writeStream(
     stream: ReadableStream<Uint8Array>,
     options?: { onLine?: (line: string) => void },
   ): Promise<DataHandle> {
-    this.ensureNotFinalized();
+    return this.saveWhole(() => this.saveStream(stream, options));
+  }
 
+  private async saveStream(
+    stream: ReadableStream<Uint8Array>,
+    options?: { onLine?: (line: string) => void },
+  ): Promise<DataHandle> {
     const data = this.createDataEntity();
-    this.data = data;
     const allocated = await this.repo.allocateVersion(
       this.modelType,
       this.modelId,
       data,
       { deferred: this.deferred },
     );
+    this.data = data;
     this.allocated = allocated;
 
     try {
@@ -422,6 +664,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
     const tempPath = join(dirname(contentPath), `.${crypto.randomUUID()}.tmp`);
     const hash = createHash("sha256");
     let size = 0;
+    let masked: MaskedFile | undefined;
     try {
       const file = await Deno.open(tempPath, { write: true, createNew: true });
       try {
@@ -459,10 +702,12 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
           this.callbacks.onLine?.(this.name, buffer);
         }
 
+        masked = await this.maskFileAt(tempPath, allocated);
+
         // sync on the writing handle through the repository policy, as Linux
         // reports a write-back error only to handles open at the time; outside
         // finally so a sync error never hides a stream error
-        if (allocated.durable) {
+        if (allocated.durable && !masked) {
           try {
             await (allocated.syncContent ?? ((f) => f.sync()))(file, tempPath);
           } catch (error) {
@@ -477,17 +722,19 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
               [contentPath],
             );
           }
-          this.contentSynced = true;
         }
+        this.contentSynced = allocated.durable === true;
       } finally {
         file.close();
       }
-      await Deno.rename(tempPath, contentPath);
+      await Deno.rename(masked?.path ?? tempPath, contentPath);
+      if (masked) await Deno.remove(tempPath);
     } catch (error) {
       await Deno.remove(tempPath).catch(() => {});
+      if (masked) await Deno.remove(masked.path).catch(() => {});
       throw error;
     }
-    return { size, checksum: hash.digest("hex") };
+    return masked ?? { size, checksum: hash.digest("hex") };
   }
 
   /**
@@ -514,24 +761,31 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
 
   async getFilePath(): Promise<string> {
     this.ensureNotFinalized();
-
-    if (!this.allocated) {
-      const data = this.createDataEntity();
-      this.data = data;
-      this.allocated = await this.repo.allocateVersion(
-        this.modelType,
-        this.modelId,
-        data,
-        { deferred: this.deferred },
-      );
+    if (this.unfinished) {
+      this.warnDropped();
+      // nothing would mask the file, and an error could end the process
+      return await new Promise<string>(() => {});
     }
-
+    const saving = this.savingWhole;
+    const { contentPath } = await this.addInTurn(() => {
+      if (!saving && !this.finalized) return this.currentVersion();
+      this.warnDropped();
+      // of its own, so that it cannot touch the saved file
+      return this.beginVersion(this.createDataEntity());
+    });
     this.pathHandedOut = true;
-    return this.allocated.contentPath;
+    return contentPath;
   }
 
   finalize(): Promise<DataHandle> {
-    return this.finalizeAllocated(undefined);
+    const finalized = this.finalizeAfter(this.added);
+    this.finalizing = Promise.allSettled([this.finalizing, finalized]);
+    return finalized;
+  }
+
+  private async finalizeAfter(added: Promise<unknown>): Promise<DataHandle> {
+    await added;
+    return await this.finalizeAllocated(undefined);
   }
 
   private async finalizeAllocated(
@@ -543,6 +797,13 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       throw new Error(
         `DataWriter "${this.name}" has not been used — nothing to finalize`,
       );
+    }
+    if (!written) {
+      const masked = await this.maskAllocated(this.allocated);
+      if (masked) {
+        written = { size: masked.size, checksum: masked.checksum };
+        this.contentSynced = this.allocated.durable === true;
+      }
     }
 
     if (this.deferred) {
@@ -556,6 +817,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       );
       this.deferredReceipt = receipt;
       this.finalized = true;
+      this.saved = this.allocated;
       this.warnSpecReplaced(this.allocated.replacedSpec);
       return this.buildHandle(this.allocated.version, size);
     }
@@ -570,6 +832,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
     );
 
     this.finalized = true;
+    this.saved = this.allocated;
     this.warnSpecReplaced(this.allocated.replacedSpec);
     // as writeAll reports it: only what was hashed as it was written
     return this.buildHandle(
@@ -3281,13 +3544,21 @@ export function createFileWriterFactory(
   deferred = false,
   os: typeof Deno.build.os = Deno.build.os,
   outputNames?: ExecutionOutputNames,
+  masking?: FileMasking,
 ): {
+  /**
+   * masks what the method leaves unfinished, for its end. A version that cannot
+   * be masked is removed; with rollbackOnFailure the method fails instead
+   */
+  maskUnfinished: () => Promise<void>;
   createFileWriter: (
     specName: string,
     name: string,
     overrides?: FileWriterOverrides,
   ) => DataWriter;
   getHandles: () => DataHandle[];
+  /** for a rollback: getDeferredReceipts and every version left behind */
+  getAllDeferredReceipts: () => Promise<DeferredWriteReceipt[]>;
   getDeferredReceipts: () => DeferredWriteReceipt[];
   getUnfinalizedReceipts: () => DeferredWriteReceipt[];
 } {
@@ -3448,6 +3719,10 @@ export function createFileWriterFactory(
       resolvedOptions,
       callbacks,
       deferred,
+      masking && {
+        redactor: () => masking.redactor(),
+        keepsSecrets: spec.maskSecrets === false,
+      },
     );
     writers.push(writer);
 
@@ -3474,16 +3749,42 @@ export function createFileWriterFactory(
     return writer;
   };
 
+  const getDeferredReceipts = () => {
+    const receipts = [...deferredReceipts];
+    for (const writer of writers) {
+      const pending = writer.getPendingDeferredReceipt();
+      if (pending) receipts.push(pending);
+    }
+    return receipts;
+  };
+  const versionKey = ({ dataName, version }: DeferredWriteReceipt) =>
+    `${version} ${dataName}`;
+
+  const maskUnfinished = async () => {
+    const failures: unknown[] = [];
+    for (const writer of writers) {
+      try {
+        await writer.maskUnfinished();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 0) throw failures[0];
+  };
+
   return {
+    maskUnfinished,
     createFileWriter,
     getHandles: () => [...handles],
-    getDeferredReceipts: () => {
-      const receipts = [...deferredReceipts];
+    getDeferredReceipts,
+    getAllDeferredReceipts: async () => {
+      const begun: DeferredWriteReceipt[] = [];
       for (const writer of writers) {
-        const pending = writer.getPendingDeferredReceipt();
-        if (pending) receipts.push(pending);
+        for (const receipt of await writer.begunReceipts()) begun.push(receipt);
       }
-      return receipts;
+      const receipts = getDeferredReceipts();
+      const known = new Set(receipts.map(versionKey));
+      return [...receipts, ...begun.filter((r) => !known.has(versionKey(r)))];
     },
     getUnfinalizedReceipts: () => {
       const receipts: DeferredWriteReceipt[] = [];

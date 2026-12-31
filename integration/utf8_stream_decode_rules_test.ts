@@ -26,10 +26,12 @@ import {
 } from "./arch_fitness_helpers.ts";
 import { relative } from "@std/path";
 
-// Deno's streaming decoder drops a BOM that starts a later chunk; the other
-// two decode once on a fresh decoder, where a BOM can only lead the stream
+// Deno's streaming decoder drops a BOM that starts a later chunk; the others
+// decode once on a fresh decoder, and file_masking.ts, which must refuse
+// invalid text, sets ignoreBOM
 const PINNED_STREAMING_DECODES = [
   "src/domain/data/content_encoding.ts",
+  "src/domain/models/file_masking.ts",
   "src/domain/utf8_stream_decoder.ts",
   "src/infrastructure/process/process_executor.ts",
 ];

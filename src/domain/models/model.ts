@@ -103,6 +103,12 @@ export interface FileOutputSpec {
   tags?: Record<string, string>;
 
   display?: boolean;
+
+  /**
+   * false stores values marked sensitive as they are; otherwise *** takes their
+   * place, as in all else that is stored
+   */
+  maskSecrets?: boolean;
 }
 
 export const ResourceOutputSpecSchema = z.object({
@@ -125,6 +131,7 @@ export const FileOutputSpecSchema = z.object({
   streaming: z.boolean().optional(),
   tags: z.record(z.string(), z.string()).optional(),
   display: z.boolean().optional(),
+  maskSecrets: z.boolean().optional(),
 });
 
 export interface ReadResourcePathsOptions {
