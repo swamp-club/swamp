@@ -40,6 +40,12 @@ type Part =
     readonly indent: readonly Part[];
   };
 
+/** the text ends before it can be told, and more of it may follow */
+const MORE = "more";
+
+/** where a part ends in the text, or undefined when it is not there */
+type End = number | typeof MORE | undefined;
+
 /**
  * finds one secret in text however often the text was escaped, as JSON or by
  * an inspector. Each opening is searched for once along the text, and a run of
@@ -56,6 +62,48 @@ export class SecretPattern {
     return this.isPlain
       ? text.includes(this.value)
       : this.next(text, new Starts(this.parts[0], text), 0) !== undefined;
+  }
+
+  matchesIn(text: string): { start: number; end: number }[] {
+    const starts = new Starts(this.parts[0], text);
+    const matches: { start: number; end: number }[] = [];
+    for (
+      let match = this.next(text, starts, 0);
+      match !== undefined;
+      match = this.next(text, starts, match.end)
+    ) matches.push(match);
+    return matches;
+  }
+
+  /**
+   * replaces in the start of a longer text: `rest` is what a secret may still
+   * begin in, to be put before the text that follows
+   */
+  replaceInStart(
+    text: string,
+    standIn: string,
+  ): { done: string; rest: string; found: boolean } {
+    const starts = new Starts(this.parts[0], text);
+    let done = "";
+    let from = 0;
+    let found = false;
+    while (true) {
+      const match = this.nextOrMore(text, starts, from, true);
+      if (match === undefined) break;
+      done += text.slice(from, match.start);
+      if (match.end === MORE) {
+        return { done, rest: text.slice(match.start), found };
+      }
+      done += standIn;
+      from = match.end;
+      found = true;
+    }
+    const held = starts.partialAtEnd(from);
+    return {
+      done: done + text.slice(from, held),
+      rest: text.slice(held),
+      found,
+    };
   }
 
   replaceIn(text: string, standIn: string): string {
@@ -87,12 +135,24 @@ export class SecretPattern {
     starts: Starts,
     from: number,
   ): { start: number; end: number } | undefined {
+    const match = this.nextOrMore(text, starts, from, false);
+    return match === undefined || match.end === MORE
+      ? undefined
+      : { start: match.start, end: match.end };
+  }
+
+  private nextOrMore(
+    text: string,
+    starts: Starts,
+    from: number,
+    open: boolean,
+  ): { start: number; end: number | typeof MORE } | undefined {
     for (
       let start = starts.next(from);
       start !== -1;
       start = starts.next(Math.max(start + 1, endOfRun(text, start, "\\")))
     ) {
-      const end = endOfParts(this.parts, text, start);
+      const end = endOfParts(this.parts, text, start, open);
       if (end !== undefined) return { start, end };
     }
     return undefined;
@@ -200,31 +260,63 @@ class Starts {
     }
     return nearest;
   }
+
+  /** where the end of the text may be the start of an opening, or its length */
+  partialAtEnd(from: number): number {
+    const { length } = this.text;
+    let nearest = length;
+    for (const opening of this.openings) {
+      for (
+        let at = this.text.indexOf(
+          opening[0],
+          Math.max(from, length - opening.length + 1),
+        );
+        at !== -1 && at < nearest;
+        at = this.text.indexOf(opening[0], at + 1)
+      ) if (opening.startsWith(this.text.slice(at))) nearest = at;
+    }
+    return nearest;
+  }
 }
 
 function endOfParts(
   parts: readonly Part[],
   text: string,
   start: number,
-): number | undefined {
-  let at: number | undefined = start;
-  for (let i = 0; i < parts.length && at !== undefined; i++) {
-    at = endOfPart(parts[i], text, at);
+  open: boolean,
+): End {
+  let at = start;
+  for (const part of parts) {
+    const end = endOfPart(part, text, at, open);
+    if (typeof end !== "number") return end;
+    at = end;
   }
   return at;
+}
+
+/** the end of literal text, which the text may stop short of */
+function endOfText(
+  literal: string,
+  text: string,
+  start: number,
+  open: boolean,
+): End {
+  if (text.startsWith(literal, start)) return start + literal.length;
+  return open && text.length - start < literal.length &&
+      literal.startsWith(text.slice(start))
+    ? MORE
+    : undefined;
 }
 
 function endOfPart(
   part: Part,
   text: string,
   start: number,
-): number | undefined {
-  if (part.kind === "text") {
-    return text.startsWith(part.text, start)
-      ? start + part.text.length
-      : undefined;
-  }
+  open: boolean,
+): End {
+  if (part.kind === "text") return endOfText(part.text, text, start, open);
   const at = endOfRun(text, start, "\\");
+  if (open && at === text.length) return MORE;
   const run = at - start;
   if (run < part.least) return undefined;
   if (part.kind === "quoted") {
@@ -233,10 +325,10 @@ function endOfPart(
   if (
     spellingsOf(part.char).includes(text[at]) && (part.least > 0 || run === 0)
   ) {
-    return endAfterIndent(part, text, at + 1);
+    return endAfterIndent(part, text, at + 1, open);
   }
-  const end = run === 0 ? undefined : endOfEscape(part.char, text, at);
-  return end === undefined ? undefined : endAfterIndent(part, text, end);
+  const end = run === 0 ? undefined : endOfEscape(part.char, text, at, open);
+  return typeof end === "number" ? endAfterIndent(part, text, end, open) : end;
 }
 
 /** a nested error is indented at every line, so more tabs and spaces may come first */
@@ -244,10 +336,13 @@ function endAfterIndent(
   { char, indent }: Extract<Part, { kind: "control" }>,
   text: string,
   start: number,
-): number | undefined {
+  open: boolean,
+): End {
   if (char !== "\n") return start;
-  for (let at = endOfIndent(text, start); at >= start; at--) {
-    const end = endOfParts(indent, text, at);
+  const last = endOfIndent(text, start);
+  if (open && last === text.length) return MORE;
+  for (let at = last; at >= start; at--) {
+    const end = endOfParts(indent, text, at, open);
     if (end !== undefined) return end;
   }
   return undefined;
@@ -257,13 +352,16 @@ function endOfEscape(
   char: string,
   text: string,
   at: number,
-): number | undefined {
+  open: boolean,
+): End {
   if (text[at] === LETTERS[char]) return at + 1;
   const digits = text[at] === "u" ? 4 : text[at] === "x" ? 2 : 0;
   if (digits === 0) return undefined;
   const hex = char.charCodeAt(0).toString(16).padStart(digits, "0");
   const end = at + 1 + digits;
-  return text.slice(at + 1, end).toLowerCase() === hex ? end : undefined;
+  const shown = text.slice(at + 1, end).toLowerCase();
+  if (shown === hex) return end;
+  return open && end > text.length && hex.startsWith(shown) ? MORE : undefined;
 }
 
 function endOfRun(text: string, start: number, char: string): number {

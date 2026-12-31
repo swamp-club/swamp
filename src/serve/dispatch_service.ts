@@ -204,6 +204,9 @@ export function withWrittenVersions(
   return error;
 }
 
+/** releases what a dispatch held; answers with warnings for its run */
+type DispatchEndCallback = (dispatchId: string) => Promise<readonly string[]>;
+
 export class DispatchService {
   readonly #options: DispatchServiceOptions;
   readonly #handover = new AbortController();
@@ -214,7 +217,7 @@ export class DispatchService {
   readonly #captureEnvironment: () => Record<string, string>;
   #dispatchEnvAllow: readonly string[] | undefined;
   #gateway: DispatchGateway | null = null;
-  #onDispatchEnd: ((dispatchId: string) => void) | null = null;
+  #onDispatchEnd: DispatchEndCallback | null = null;
   #writtenVersionsOf:
     | ((dispatchId: string) => Promise<readonly WrittenVersion[]>)
     | null = null;
@@ -282,7 +285,7 @@ export class DispatchService {
     await this.#transitions.settled();
   }
 
-  setOnDispatchEnd(callback: (dispatchId: string) => void): void {
+  setOnDispatchEnd(callback: DispatchEndCallback): void {
     this.#onDispatchEnd = callback;
   }
 
@@ -1166,7 +1169,20 @@ export class DispatchService {
     } finally {
       this.#options.dispatches.unregister(workerName, dispatchId);
       this.#writesByDispatch.delete(dispatchId);
-      this.#onDispatchEnd?.(dispatchId);
+      const warnings = await this.#onDispatchEnd?.(dispatchId) ?? [];
+      for (const message of warnings) {
+        try {
+          request.onEvent?.({
+            kind: "method_event",
+            event: { type: "vault_value_stored_warning", message },
+          });
+        } catch (error) {
+          logger.warn("Forwarding a warning of {dispatchId} failed: {error}", {
+            dispatchId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
     }
   }
 

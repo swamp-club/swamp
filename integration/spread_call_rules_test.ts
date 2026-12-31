@@ -225,6 +225,13 @@ const PINNED: ReadonlyArray<
     ],
   },
   {
+    file: "src/domain/models/file_masking.ts",
+    reason: "fixed-size chunk",
+    calls: [
+      "String.fromCharCode(...bytes.subarray(from, from + 0x2000))",
+    ],
+  },
+  {
     file: "src/domain/models/validation_service.ts",
     reason: "validation results or errors for one document",
     calls: [

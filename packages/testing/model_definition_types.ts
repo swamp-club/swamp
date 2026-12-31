@@ -69,6 +69,8 @@ export interface FileOutputSpec {
   sensitiveOutput?: boolean;
   vaultName?: string;
   display?: boolean;
+  /** False stores values marked sensitive as they are, not as `***`. */
+  maskSecrets?: boolean;
 }
 
 /**

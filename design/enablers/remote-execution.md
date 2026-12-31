@@ -2721,10 +2721,12 @@ credentials and extensions onto workers:
      read as each line arrives, so it holds every value delivered so far: a
      remote step loads nothing on serve, so the run's own redactor never
      sees the step's values and this is the second scrub of that output.
-     **Known limit:** the file-writer path (`POST /data/writers` and its
-     `line`/`content` requests) does not get the redactor (`#openWriter` in
-     `src/serve/data_plane.ts`), so file outputs rely on the worker-side layer
-     alone.
+     A file writer (`POST /data/writers`) asks for the dispatch's redactor when
+     it saves, not when it opens, and masks the file as a local run does (see
+     **Masking files** in [data](../primitives/data.md)). What a dispatch
+     leaves unfinished is masked when it is released, before its step ends.
+     Serve offers `data.maskFiles` at enrollment; a worker of a serve without
+     it warns once per step that holds a marked value.
 
   Both layers use the same `SecretRedactor` class and
   `extractSensitiveFieldValues` utility that local execution has always used;

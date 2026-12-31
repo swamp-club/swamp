@@ -298,6 +298,12 @@ gives the stored file's local path.
 | `streaming`         | True for line-oriented streaming               |
 | `tags`              | Additional tags                                |
 
+**Values marked sensitive** are stored as `***` in a file, as in a resource, and
+the run warns about it. Do not write such a value to a file. If a later step
+must read it there, for example in a generated config file, set
+`maskSecrets: false` on that file's spec. The value is then stored in clear, and
+the run warns about that instead. Files that are not UTF-8 text are not masked.
+
 ---
 
 ## DataWriter Methods

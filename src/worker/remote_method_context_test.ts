@@ -1360,6 +1360,7 @@ Deno.test("remote context: output list reads go over the data plane, single read
 function stampingHarness(
   capabilities: readonly string[] | undefined,
   acks: boolean,
+  more: Partial<Parameters<typeof createRemoteMethodContext>[0]> = {},
 ) {
   const opens: Record<string, unknown>[] = [];
   const uploads: string[] = [];
@@ -1408,6 +1409,7 @@ function stampingHarness(
     scratchDir: "/tmp/unused",
     signal: new AbortController().signal,
     dataPlaneCapabilities: capabilities ?? [],
+    ...more,
   });
   return { context, opens, uploads };
 }
@@ -1697,4 +1699,32 @@ Deno.test("remote context: endNestedRuns waits for an unawaited runModel, then r
     assert(!late.ok);
     assertStringIncludes(late.error.message, "runModel was called after");
   });
+});
+
+Deno.test("remote context: with a serve that masks no files, a step that holds a marked value is told once", async () => {
+  const said = async (capabilities: string[], ...secrets: string[]) => {
+    const warnings: string[] = [];
+    const redactor = new SecretRedactor();
+    for (const secret of secrets) redactor.addSecret(secret);
+    const { context } = stampingHarness(capabilities, true, {
+      redactor,
+      onEvent: (event) => {
+        if (event.type === "vault_value_stored_warning") {
+          warnings.push(event.message);
+        }
+      },
+    });
+    await context.createFileWriter!("log", "a").writeText("text");
+    await context.createFileWriter!("log", "b").writeText("text");
+    return warnings;
+  };
+  const [warning, ...others] = await said([], "made-up-secret");
+  assertStringIncludes(warning, "File 'a' and any later file");
+  assertStringIncludes(warning, "Update serve");
+  assertEquals(others, []);
+  assertEquals(await said([]), []);
+  assertEquals(
+    await said([DataPlaneCapability.maskFiles], "made-up-secret"),
+    [],
+  );
 });

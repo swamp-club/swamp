@@ -8439,3 +8439,29 @@ Deno.test("createResourcePathReader and createResourceIterator: a bare version i
   );
   assertEquals(calls.findVersion.length, 0);
 });
+
+Deno.test("createFileWriterFactory: a stamped content reference is stored whole, and any other shell log is masked", async () => {
+  const redactor = new SecretRedactor();
+  redactor.addSecret("abc");
+  const text = '{"sha256":"0abc1"}';
+  const contents: string[] = [];
+  const { repo } = savingRepo();
+  const save = repo.save.bind(repo);
+  repo.save = (type, id, data, content) => {
+    contents.push(new TextDecoder().decode(content));
+    return save(type, id, data, content);
+  };
+  for (const stamped of [true, false]) {
+    const { createFileWriter } = createFileWriterFactory(
+      ...[repo, shellType, modelId, testFiles] as const,
+      ...[undefined, undefined, undefined, undefined, undefined] as const,
+      ...[undefined, false, undefined, undefined] as const,
+      { redactor: () => redactor },
+    );
+    const writer = createFileWriter("log", "test-log");
+    assert(stampsContentRef(writer));
+    if (stamped) writer[STAMP_CONTENT_REF]("the-ref");
+    await writer.writeText(text);
+  }
+  assertEquals(contents, [text, '{"sha256":"0***1"}']);
+});

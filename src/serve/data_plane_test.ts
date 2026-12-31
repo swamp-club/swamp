@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import {
   assert,
   assertEquals,
@@ -227,6 +228,12 @@ const modelDef: ModelDefinition = {
       garbageCollection: 5,
       streaming: true,
     },
+    "kept": {
+      contentType: "text/plain",
+      lifetime: "infinite",
+      garbageCollection: 5,
+      maskSecrets: false,
+    },
   },
   methods: {},
 };
@@ -270,7 +277,9 @@ async function withHarness(
   fn: (h: Harness) => Promise<void>,
   options: {
     markDirty?: (path?: string) => Promise<void>;
-    onVault?: (h: { dispatches: DispatchRegistry; plane: DataPlane }) => void;
+    onVault?: (
+      h: { dispatches: DispatchRegistry; plane: DataPlane },
+    ) => void | Promise<void>;
     workerReads?: Partial<WorkerReads>;
     sizePolicy?: ResourceSizePolicy;
     repo?: UnifiedDataRepository;
@@ -335,11 +344,9 @@ async function withHarness(
       },
       // The writer only touches the vault for sensitive-field specs, which
       // these tests do not declare — an empty stub satisfies the wiring.
-      createVaultService: () => {
-        options.onVault?.({ dispatches, plane });
-        return Promise.resolve(
-          {} as unknown as import("../domain/vaults/vault_service.ts").VaultService,
-        );
+      createVaultService: async () => {
+        await options.onVault?.({ dispatches, plane });
+        return {} as unknown as import("../domain/vaults/vault_service.ts").VaultService;
       },
     });
     await fn({
@@ -1075,7 +1082,7 @@ Deno.test("DataPlane: writer sessions are scoped to their dispatch and worker", 
     );
     const { writerId } = await open!.json();
 
-    h.plane.releaseDispatch("d-1");
+    await h.plane.releaseDispatch("d-1");
     assertEquals(h.plane.openWriterCount, 0);
     const late = await h.plane.handle(
       request(`/data/writers/${writerId}/line`, {
@@ -1896,7 +1903,7 @@ Deno.test("DataPlane: writtenVersions reports the versions a dispatch's writes f
       versions.every((v) => typeof v.dataId === "string" && v.dataId !== ""),
     );
 
-    h.plane.releaseDispatch("d-1");
+    await h.plane.releaseDispatch("d-1");
     assertEquals(await h.plane.writtenVersions("d-1", 1_000), []);
   });
 });
@@ -2002,7 +2009,7 @@ Deno.test("DataPlane: a released dispatch's data names no longer clash", async (
     h.dispatches.register(activeDispatch());
     await writeFileOverPlane(h, "x");
 
-    h.plane.releaseDispatch("d-1");
+    await h.plane.releaseDispatch("d-1");
     assertEquals((await writeResourceOverPlane(h, "x"))?.status, 200);
   });
 });
@@ -2023,7 +2030,7 @@ Deno.test("DataPlane: a later dispatch writing a resource under a name an earlie
 
     h.dispatches.register(activeDispatch());
     await writeFileOverPlane(h, "x");
-    h.plane.releaseDispatch("d-1");
+    await h.plane.releaseDispatch("d-1");
 
     const clash = await writeResourceOverPlane(h, "x");
     assertEquals(clash?.status, 400);
@@ -2049,9 +2056,9 @@ Deno.test("DataPlane: a dispatch released while its write waits keeps no data na
     );
     assertEquals(open?.status, 200);
   }, {
-    onVault: ({ dispatches, plane }) => {
+    onVault: async ({ dispatches, plane }) => {
       dispatches.unregister("w1", "d-1");
-      plane.releaseDispatch("d-1");
+      await plane.releaseDispatch("d-1");
     },
   });
 });
@@ -2917,7 +2924,7 @@ Deno.test("DataPlane: write numbers belong to one dispatch, and end with it", as
     h.dispatches.register(activeDispatch());
     assertEquals((await send())!.status, 200);
     h.dispatches.unregister("w1", "d-1");
-    h.plane.releaseDispatch("d-1");
+    await h.plane.releaseDispatch("d-1");
     assertEquals((await send())!.status, 400);
     h.dispatches.register({ ...activeDispatch(), dispatchId: "d-2" });
     assertEquals((await send())!.status, 200);
@@ -3035,4 +3042,204 @@ Deno.test("DataPlane: a source run's credential opens its own bundle and config,
     sourceRuns.close(run);
     assertEquals((await ask("POST", "/data/source-config"))?.status, 401);
   }, { sourceRuns });
+});
+
+const MARKED = "made-up-secret";
+
+/** a file saved over the plane, by its content or line by line */
+async function saveMarked(
+  h: Harness,
+  how: "content" | "lines",
+  body: Record<string, unknown> = {},
+) {
+  const open = await h.plane.handle(
+    request("/data/writers", {
+      method: "POST",
+      body: JSON.stringify({ specName: "log", name: "log", ...body }),
+    }),
+  );
+  if (open!.status !== 200) return { response: open! };
+  const { writerId } = await open!.json();
+  // serve learns the value after the file was opened
+  const active = h.dispatches.forDispatch("w1", "d-1")!;
+  (active.redactor ??= new SecretRedactor()).addSecret(MARKED);
+  const post = (action: string, text: string) =>
+    h.plane.handle(
+      request(`/data/writers/${writerId}/${action}`, {
+        method: "POST",
+        body: text,
+      }),
+    );
+  const text = `token=${MARKED}\n`;
+  if (how === "content") {
+    return { writerId, response: (await post("content", text))! };
+  }
+  await post("line", text);
+  return { writerId, response: (await post("finalize", ""))! };
+}
+
+for (const how of ["content", "lines"] as const) {
+  Deno.test(`DataPlane: a marked value in a file sent as ${how} is masked, and the worker is told`, async () => {
+    await withHarness(async (h) => {
+      h.dispatches.register(activeDispatch());
+      const { response } = await saveMarked(h, how);
+      const reply = await response.json();
+      const [{ content }] = h.stored.values();
+      assertEquals(new TextDecoder().decode(content), "token=***\n");
+      assertEquals(reply.size, content.length);
+      assertEquals(reply.vaultValueWarnings.length, 1);
+      assertStringIncludes(reply.vaultValueWarnings[0], "File 'log' held");
+    });
+  });
+
+  Deno.test(`DataPlane: only the behavior's own spec keeps a marked value, sent as ${how}`, async () => {
+    await withHarness(async (h) => {
+      h.dispatches.register(activeDispatch());
+      const { response } = await saveMarked(h, how, { specName: "kept" });
+      const [{ content }] = h.stored.values();
+      assertEquals(new TextDecoder().decode(content), `token=${MARKED}\n`);
+      assertStringIncludes(
+        (await response.json()).vaultValueWarnings[0],
+        "maskSecrets: false",
+      );
+    });
+    await withHarness(async (h) => {
+      h.dispatches.register(activeDispatch());
+      await saveMarked(h, how, { overrides: { maskSecrets: false } });
+      for (const { content } of h.stored.values()) {
+        assert(!new TextDecoder().decode(content).includes(MARKED));
+      }
+    });
+  });
+
+  Deno.test(`DataPlane: a file sent as ${how} that cannot be checked is not saved, and the worker is told which`, async () => {
+    await withHarness(async (h) => {
+      const redactor = new SecretRedactor();
+      redactor.redactStored = () => {
+        throw new Error("disk trouble");
+      };
+      h.dispatches.register({ ...activeDispatch(), redactor });
+      const { response, writerId } = await saveMarked(h, how);
+      assertEquals(response.status, 500);
+      const said = await response.text();
+      assertStringIncludes(said, "File 'log' could not be checked");
+      assert(!said.includes("disk trouble"));
+      assertEquals(h.stored.size, 0);
+      if (how === "lines") return;
+      const state = await h.plane.handle(request(`/data/writers/${writerId}`));
+      assertStringIncludes((await state!.json()).error, "File 'log' could not");
+    });
+  });
+}
+
+Deno.test("DataPlane: a file that a dispatch leaves unfinished is masked once the dispatch is released", async () => {
+  await withHarness(async (h) => {
+    const redactor = new SecretRedactor();
+    redactor.addSecret(MARKED);
+    h.dispatches.register({ ...activeDispatch(), redactor });
+    const writerId = await openLog(h);
+    await h.plane.handle(
+      request(`/data/writers/${writerId}/line`, {
+        method: "POST",
+        body: `token=${MARKED}\n`,
+      }),
+    );
+    await h.plane.releaseDispatch("d-1");
+    const left: string[] = [];
+    for await (const { name } of Deno.readDir(h.tempDir)) {
+      left.push(await Deno.readTextFile(join(h.tempDir, name)));
+    }
+    assertEquals(left, ["token=***\n"]);
+  });
+});
+
+Deno.test("DataPlane: releasing a dispatch answers with the warnings of its unfinished files", async () => {
+  await withHarness(async (h) => {
+    const redactor = new SecretRedactor();
+    redactor.addSecret(MARKED);
+    h.dispatches.register({ ...activeDispatch(), redactor });
+    const send = async (id: string, action: string, body?: string) => {
+      const reply = await h.plane.handle(
+        request(`/data/writers/${id}/${action}`, { method: "POST", body }),
+      );
+      await reply!.body?.cancel();
+      assertEquals(reply!.status, 200);
+    };
+    const done = await openLog(h);
+    await send(done, "line", `token=${MARKED}\n`);
+    await send(done, "finalize");
+    assertEquals(await h.plane.releaseDispatch("d-1"), []);
+
+    const left = await openLog(h);
+    await send(left, "line", `token=${MARKED}\n`);
+    const warnings = await h.plane.releaseDispatch("d-1");
+    assertEquals(warnings.length, 1);
+    assertStringIncludes(warnings[0], "File 'log' held a value marked");
+  });
+});
+
+Deno.test("DataPlane: lines followed by whole content on one writer leave nothing in clear", async () => {
+  await withHarness(async (h) => {
+    const redactor = new SecretRedactor();
+    redactor.addSecret(MARKED);
+    h.dispatches.register({ ...activeDispatch(), redactor });
+    const writerId = await openLog(h);
+    const line = await h.plane.handle(
+      request(`/data/writers/${writerId}/line`, {
+        method: "POST",
+        body: `token=${MARKED}\n`,
+      }),
+    );
+    await line!.body?.cancel();
+    const saved = await h.plane.handle(
+      request(`/data/writers/${writerId}/content`, {
+        method: "POST",
+        body: "whole",
+      }),
+    );
+    assertEquals(saved!.status, 200);
+    assertEquals((await saved!.json()).vaultValueWarnings?.length, 1);
+    for await (const { name } of Deno.readDir(h.tempDir)) {
+      const text = await Deno.readTextFile(join(h.tempDir, name));
+      assert(!text.includes(MARKED), name);
+    }
+  });
+});
+
+Deno.test("DataPlane: a saved file stays saved when its earlier lines cannot be masked or removed, and the release tries again", async () => {
+  await withHarness(async (h) => {
+    class FailsOnMarked extends SecretRedactor {
+      override redactStored(text: string): string {
+        if (text.includes(MARKED)) throw new Error("disk trouble");
+        return super.redactStored(text);
+      }
+    }
+    const redactor = new FailsOnMarked();
+    redactor.addSecret(MARKED);
+    h.dispatches.register({ ...activeDispatch(), redactor });
+    h.repo.rollbackVersions = () => Promise.reject(new Error("cannot remove"));
+    const writerId = await openLog(h);
+    const send = async (action: string, body: string) =>
+      (await h.plane.handle(
+        request(`/data/writers/${writerId}/${action}`, {
+          method: "POST",
+          body,
+        }),
+      ))!;
+    await (await send("line", `token=${MARKED}\n`)).body?.cancel();
+    const saved = await send("content", "whole");
+    assertEquals(saved.status, 200);
+    const { vaultValueWarnings } = await saved.json();
+    assertStringIncludes(vaultValueWarnings.at(-1), "or removed");
+
+    const removed: number[] = [];
+    h.repo.rollbackVersions = (receipts) => {
+      removed.push(...receipts.map(({ version }) => version));
+      return Promise.resolve();
+    };
+    const later = await h.plane.releaseDispatch("d-1");
+    assertEquals(removed.length, 1);
+    assertEquals(later.length, 1);
+    assertStringIncludes(later[0], "so it was removed");
+  });
 });

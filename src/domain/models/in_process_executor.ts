@@ -373,7 +373,9 @@ export class InProcessExecutor {
       createFileWriter,
       getHandles: getFileHandles,
       getDeferredReceipts: getFileReceipts,
+      getAllDeferredReceipts: getAllFileReceipts,
       getUnfinalizedReceipts: getUnfinalizedFileReceipts,
+      maskUnfinished,
     } = createFileWriterFactory(
       this.context.dataRepository,
       this.context.modelType,
@@ -388,6 +390,7 @@ export class InProcessExecutor {
       deferred,
       Deno.build.os,
       outputNames,
+      { redactor: () => this.context.redactor },
     );
 
     const readResource = createResourceReader(
@@ -584,6 +587,7 @@ export class InProcessExecutor {
 
       const durationMs = performance.now() - start;
 
+      await maskUnfinished();
       if (deferred) {
         const receipts = [
           ...getResourceReceipts(),
@@ -612,13 +616,23 @@ export class InProcessExecutor {
       };
     } catch (error) {
       const durationMs = performance.now() - start;
+      // never put in place of the method's own error
+      const maskLeftOver = async () => {
+        try {
+          await maskUnfinished();
+        } catch (maskingError) {
+          this.context.logger
+            .warn`Masking the unfinished files of a failed method failed: ${maskingError}`;
+        }
+      };
 
       if (deferred) {
         const receipts = [
           ...getResourceReceipts(),
-          ...getFileReceipts(),
+          ...await getAllFileReceipts(),
         ];
         await this.context.dataRepository.rollbackVersions(receipts);
+        await maskLeftOver();
 
         return {
           status: "error",
@@ -643,6 +657,7 @@ export class InProcessExecutor {
             .warn`Rolling back the unfinalised file writes of a failed method failed: ${rollbackError}`;
         }
       }
+      await maskLeftOver();
 
       // collect handles for data already written before the throw, so a method
       // that writes then throws stays visible to workflow queries

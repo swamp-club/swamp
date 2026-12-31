@@ -320,6 +320,30 @@ vault does not hold (swamp-club#3585). On read, `resolveVaultRefsInData`
 expands the references and registers the values with the redactor
 (`data_writer.ts`, `data_record_mapper.ts`).
 
+**Masking files.** What a method writes through `createFileWriter` is masked
+with the same rules just before it is saved (`file_masking.ts`,
+`stored_file_masking.ts`), whichever writer method it uses. A file it never
+finalizes is masked when the method ends, or removed if that fails. With
+`rollbackOnFailure` the method fails instead, as that version would become the
+latest.
+
+- Only UTF-8 text without a zero byte is masked. Any other file stays as it is,
+  with a warning when it holds a marked value of 8 or more characters.
+- In JSON text of up to 16 MiB, values are masked as in a record and the layout
+  stays. A line of a JSON Lines file is plain text.
+- Larger files are masked in pieces (`piece_masker.ts`). When more than 16 MiB
+  would have to be held back for one value, the rest of the file becomes `***`.
+- The masked text goes to a temporary file that replaces the first one. Its own
+  size and checksum are recorded.
+- A file that cannot be checked is not saved.
+- `maskSecrets: false` on the file spec keeps marked values. Every save that
+  masks or keeps one raises `vault_value_stored_warning`.
+- A log stored as a content reference is left out, as a short value could match
+  inside its checksum.
+
+Not covered: values in compressed, encrypted or base64 content, and the
+unmasked text on disk while the method still writes.
+
 **Deletion by a method.** When a `delete`-kind method succeeds,
 `method_execution_service.ts` writes a tombstone version (`lifecycle: deleted`)
 for every declared resource: the last known attributes plus `deletedAt` /

@@ -319,6 +319,8 @@ export const DataPlaneCapability = {
   runModel: "run.model",
   /** a numbered write takes effect once, and an upload reports its progress */
   writeOnce: "data.writeOnce",
+  /** serve masks marked secrets in the files it stores for a worker */
+  maskFiles: "data.maskFiles",
 } as const;
 
 /** a write's number within its dispatch, counted from 1 */

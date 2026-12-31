@@ -1055,6 +1055,8 @@ Resources and files share these properties:
   `workflow resume`; the writer stamps them `_swamp.display: hidden`. The method
   still returns the handle, and the run record, `data list` and every `--json`
   output keep the data.
+- For a file, an optional `maskSecrets` flag. `maskSecrets: false` stores values
+  marked sensitive as they are; without it `***` takes their place.
 
 Data is immutable. Each write to the same spec name creates a new version.
 Versions are auto-incrementing integers starting at 1. The latest version can

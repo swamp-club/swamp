@@ -265,6 +265,9 @@ export function buildDataOutputSpecs(
         streaming: spec.streaming,
         tags: spec.tags,
         ...(spec.display !== undefined ? { display: spec.display } : {}),
+        ...(spec.maskSecrets !== undefined
+          ? { maskSecrets: spec.maskSecrets }
+          : {}),
       }),
     )
     : [];
