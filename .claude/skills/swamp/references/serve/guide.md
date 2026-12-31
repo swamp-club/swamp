@@ -878,6 +878,8 @@ swamp profile current                 # each setting in effect, and its source
 - `--profile` never sends `SWAMP_SERVER_TOKEN`, `SWAMP_SERVER_TOKEN_FILE` or
   `SWAMP_SERVE_EXTRA_HEADERS` to that profile's server. In CI, pair the token
   variable with `SWAMP_PROFILE` instead.
+- Suggest `swamp profile set prod --explicit-only` for production: it refuses
+  `SWAMP_PROFILE`, so only `--profile prod` reaches that server.
 - An unknown profile fails; the command never runs locally instead.
 
 If you set `SWAMP_API_KEY` where `SWAMP_SERVER_TOKEN` is expected, serve rejects

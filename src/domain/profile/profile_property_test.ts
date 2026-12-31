@@ -46,6 +46,7 @@ const settings = fc.record({
   logLevel: fc.constantFrom(...PROFILE_LOG_LEVELS),
   telemetry: fc.constantFrom(...PROFILE_TELEMETRY),
   telemetryEndpoint: host.map((name) => `https://${name}.example`),
+  explicitOnly: fc.boolean(),
 }, { requiredKeys: [] });
 
 Deno.test("Profile: valid settings round trip unchanged", () => {
@@ -98,6 +99,7 @@ Deno.test("Profile: a value it cannot use is refused, an unknown key is reported
       { timeoutMs: "5" },
       { logLevel: "loud" },
       { server: "prod.example" },
+      { explicitOnly: "true" },
       { tokenFile: " " },
       { telemetryEndpoint: "wss://x.example" },
     ]

@@ -1161,6 +1161,7 @@ profiles:
     timeoutMs: 60000
     telemetry: disabled
     telemetryEndpoint: https://telemetry.example.com
+    explicitOnly: true
 ```
 
 ### Order of precedence
@@ -1200,6 +1201,10 @@ Four rules hold whatever the order gives:
   commands run on it as `--server` runs them (`profileRoutesPastUpstream`).
 - **Any telemetry opt-out wins.** `telemetry: disabled` turns it off;
   `enabled` never undoes another opt-out.
+
+`explicitOnly: true` refuses the profile when `SWAMP_PROFILE` chooses it, so a
+forgotten export never sends a command to its server. Only `--profile` then
+reaches it, in scripts and with `--json` too.
 
 There is no default profile: with no server swamp runs locally, so one would
 send every local repo's commands to a server. An unknown or invalid profile is

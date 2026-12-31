@@ -100,6 +100,10 @@ const profileSetCommand = new Command()
     "Turn telemetry off for a profile",
     "swamp profile set prod --usage-telemetry disabled",
   )
+  .example(
+    "Keep a forgotten SWAMP_PROFILE off production",
+    "swamp profile set prod --explicit-only",
+  )
   .example("Remove one setting", "swamp profile set prod --unset caCert")
   .arguments("<name:string>")
   .option("--description <text:string>", "What the profile is for")
@@ -125,6 +129,10 @@ const profileSetCommand = new Command()
   .option(
     "--telemetry-endpoint <url:string>",
     "Where usage telemetry is sent",
+  )
+  .option(
+    "--explicit-only",
+    "Refuse this profile when SWAMP_PROFILE chooses it, so only --profile runs commands on its server",
   )
   .option("--unset <key:string>", "Remove a setting", { collect: true })
   .action(async function (options: AnyOptions, name: string) {
@@ -165,6 +173,7 @@ function changesFrom(options: AnyOptions): ProfileChanges {
       logLevel: options.defaultLogLevel,
       telemetry: options.usageTelemetry,
       telemetryEndpoint: options.telemetryEndpoint,
+      explicitOnly: options.explicitOnly,
     }),
   };
 }

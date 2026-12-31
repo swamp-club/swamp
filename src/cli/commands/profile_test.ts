@@ -44,6 +44,7 @@ Deno.test("profile set: every option is accepted beside the root's global option
         "--default-log-level", "debug",
         "--usage-telemetry", "disabled",
         "--telemetry-endpoint", "https://t.example",
+        "--explicit-only",
       ]);
     });
     assertEquals(
@@ -58,6 +59,7 @@ Deno.test("profile set: every option is accepted beside the root's global option
         logLevel: "debug",
         telemetry: "disabled",
         telemetryEndpoint: "https://t.example",
+        explicitOnly: true,
       },
     );
   } finally {

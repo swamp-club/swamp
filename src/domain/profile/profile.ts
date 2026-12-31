@@ -58,6 +58,8 @@ export interface ProfileSettings {
   readonly logLevel?: ProfileLogLevel;
   readonly telemetry?: ProfileTelemetry;
   readonly telemetryEndpoint?: string;
+  /** only --profile may choose it, so a forgotten SWAMP_PROFILE never does */
+  readonly explicitOnly?: boolean;
 }
 
 export const PROFILE_KEYS = [
@@ -70,6 +72,7 @@ export const PROFILE_KEYS = [
   "logLevel",
   "telemetry",
   "telemetryEndpoint",
+  "explicitOnly",
 ] as const satisfies readonly (keyof ProfileSettings)[];
 
 export type ProfileKey = typeof PROFILE_KEYS[number];
@@ -143,6 +146,10 @@ function parseSetting(name: string, key: ProfileKey, value: unknown): unknown {
       typeof value === "number" && Number.isSafeInteger(value) && value > 0
     ) return value;
     throw refused(name, "timeoutMs must be a whole number of milliseconds");
+  }
+  if (key === "explicitOnly") {
+    if (typeof value === "boolean") return value;
+    throw refused(name, "explicitOnly must be true or false");
   }
   if (typeof value !== "string" || value.trim() === "") {
     throw refused(name, `${key} must be text`);

@@ -96,6 +96,15 @@ export async function loadSelectedProfile(
       [repository.path],
     );
   }
+  if (
+    profile.settings.explicitOnly === true &&
+    selected.selectedBy === "environment"
+  ) {
+    throw new UserError(
+      `SWAMP_PROFILE names the profile "${profile.name}", which only --profile may choose (explicitOnly in profiles.yaml). Add --profile ${profile.name} to this command, or unset SWAMP_PROFILE`,
+      "profile_needs_flag",
+    );
+  }
   return activate(profile, selected.selectedBy);
 }
 

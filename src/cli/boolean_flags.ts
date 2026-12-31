@@ -53,6 +53,7 @@ export const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   "--stdin",
   "--literal-inputs",
   "--no-upgrade-dependencies",
+  "--explicit-only",
 ]);
 
 export function isBooleanFlag(option: string): boolean {

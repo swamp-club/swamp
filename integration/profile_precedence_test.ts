@@ -439,3 +439,22 @@ Deno.test("serve host and attached serve: their children lose the profile and ke
     [undefined, "1", "1"],
   );
 });
+
+Deno.test("explicitOnly: SWAMP_PROFILE is refused and --profile is not", async () => {
+  await withSetup(async (setup) => {
+    await setup.profiles.update("prod", {
+      server: "wss://prod.example",
+      explicitOnly: true,
+    });
+    const address = () => Promise.resolve(implicitServeUrl());
+    const error = await assertRejects(
+      () => setup.as([], { SWAMP_PROFILE: "prod" }, address),
+      UserError,
+    );
+    assertEquals(error.code, "profile_needs_flag");
+    assertEquals(
+      await setup.as(["--profile", "prod"], { SWAMP_PROFILE: "prod" }, address),
+      "wss://prod.example",
+    );
+  });
+});
