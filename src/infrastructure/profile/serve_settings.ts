@@ -26,6 +26,8 @@ import {
   parseExtraHeaders,
   resolveExtraHeaders,
 } from "../../domain/auth/extra_headers.ts";
+import { getSwampLogger } from "../logging/logger.ts";
+import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import { getActiveProfile } from "./active_profile_state.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -119,12 +121,25 @@ function envCaCert(): { path: string; source: string } | undefined {
 
 export function extraHeadersFor(address: string): Record<string, string> {
   const active = profileForOrigin(address);
-  if (
-    credentialVariablesApplyTo(address) && variable("SWAMP_SERVE_EXTRA_HEADERS")
-  ) return resolveExtraHeaders();
+  if (variable("SWAMP_SERVE_EXTRA_HEADERS")) {
+    if (credentialVariablesApplyTo(address)) return resolveExtraHeaders();
+    if (active?.paths.extraHeadersFile === undefined) warnWithheldHeaders();
+  }
   return active?.paths.extraHeadersFile === undefined
     ? {}
     : readHeadersFile(active, active.paths.extraHeadersFile);
+}
+
+const withheldHeaders = processRuntimeSlot<{ warned: boolean }>(() => ({
+  warned: false,
+}));
+
+/** a tunnel that needs them refuses the connection without saying why */
+function warnWithheldHeaders(): void {
+  if (withheldHeaders().warned) return;
+  withheldHeaders().warned = true;
+  getSwampLogger(["profile"])
+    .warn`SWAMP_SERVE_EXTRA_HEADERS was not sent because --profile chose the server; set extraHeadersFile in the profile, or choose it with SWAMP_PROFILE to send the variable`;
 }
 
 function readHeadersFile(

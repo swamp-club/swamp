@@ -49,6 +49,8 @@ import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpe
 import { ProfileFileRepository } from "../src/infrastructure/persistence/profile_file_repository.ts";
 import { FileServerCredentialRepository } from "../src/infrastructure/persistence/server_credential_repository.ts";
 import { setActiveProfile } from "../src/infrastructure/profile/active_profile_state.ts";
+import { attachedEnvOf } from "../src/serve/host/attached_env_file.ts";
+import { hostChildEnv } from "../src/serve/host/child_env.ts";
 import { actionEnv } from "../src/serve/local/workspace_hub.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 
@@ -421,4 +423,19 @@ Deno.test("local dashboard: its children lose the profile and keep its telemetry
       return Promise.resolve();
     });
   });
+});
+
+Deno.test("serve host and attached serve: their children lose the profile and keep an opt-out", () => {
+  const shell = { SWAMP_PROFILE: "quiet", KEPT: "1" };
+  const pinned = { swampHome: "/h", configDir: "/c", cwd: "/" };
+  const child = hostChildEnv({ ...shell, SWAMP_NO_TELEMETRY: "1" }, pinned);
+  assertEquals(
+    [child.SWAMP_PROFILE, child.SWAMP_NO_TELEMETRY, child.KEPT],
+    [undefined, "1", "1"],
+  );
+  const attached = attachedEnvOf(shell, "/", { telemetryOff: true });
+  assertEquals(
+    [attached.SWAMP_PROFILE, attached.SWAMP_NO_TELEMETRY, attached.KEPT],
+    [undefined, "1", "1"],
+  );
 });

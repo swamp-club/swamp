@@ -1184,7 +1184,7 @@ Four rules hold whatever the order gives:
   `SWAMP_SERVER_TOKEN_FILE` and `SWAMP_SERVE_EXTRA_HEADERS` are not sent to that
   profile's server, even when the profile has no credential of its own, so a
   token left in the shell for staging never reaches production. A withheld token
-  is reported. `SWAMP_PROFILE` leaves them in force, which lets CI pair it with
+  or header variable is reported. `SWAMP_PROFILE` leaves them in force, which lets CI pair it with
   a token variable. The AWS CLI treats `--profile` and `AWS_PROFILE` the same
   way. It differs for other settings, where its variables outrank `--profile`;
   here that would let a leftover `SWAMP_SERVE_URL` redirect

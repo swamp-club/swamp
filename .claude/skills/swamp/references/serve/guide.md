@@ -867,7 +867,7 @@ Use a profile when someone works with several servers:
 
 ```bash
 swamp profile set staging --server wss://staging.example.com:9090
-swamp profile set prod --server wss://prod.example.com:9090 --telemetry disabled
+swamp profile set prod --server wss://prod.example.com:9090 --usage-telemetry disabled
 export SWAMP_PROFILE=staging          # for the shell
 swamp auth server-login               # signs in to staging
 swamp --profile prod workflow list    # for one command

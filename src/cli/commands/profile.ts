@@ -98,7 +98,7 @@ const profileSetCommand = new Command()
   )
   .example(
     "Turn telemetry off for a profile",
-    "swamp profile set prod --telemetry disabled",
+    "swamp profile set prod --usage-telemetry disabled",
   )
   .example("Remove one setting", "swamp profile set prod --unset caCert")
   .arguments("<name:string>")
@@ -119,7 +119,7 @@ const profileSetCommand = new Command()
   .option("--timeout-ms <ms:integer>", "How long to wait for the server")
   .option("--default-log-level <level:string>", "Log level for this profile")
   .option(
-    "--telemetry <state:string>",
+    "--usage-telemetry <state:string>",
     "enabled or disabled; disabled can not be overridden, and enabled does not undo another opt-out",
   )
   .option(
@@ -163,7 +163,7 @@ function changesFrom(options: AnyOptions): ProfileChanges {
       extraHeadersFile: options.extraHeadersFile,
       timeoutMs: options.timeoutMs,
       logLevel: options.defaultLogLevel,
-      telemetry: options.telemetry,
+      telemetry: options.usageTelemetry,
       telemetryEndpoint: options.telemetryEndpoint,
     }),
   };
