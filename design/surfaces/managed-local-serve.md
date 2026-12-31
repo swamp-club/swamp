@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-31 @ ccb762cbb
+last-verified: 2026-12-31 @ fa4203675
 ---
 
 # Managed local serve
@@ -64,8 +64,8 @@ A format 3 datastore has a writer lease, so a second serve or a direct write is
 kept out by the datastore itself. A format 2 one has not. There `up` knows a
 running serve by `.swamp/serve.pid`. Three serves go unnoticed: one started in a
 terminal, which does not write the file; any on Windows, where no serve writes
-it; and one a person starts in a terminal after `up`. Direct writes take turns on each
-behavior's lock, and serves claim each trigger firing, so it fires once.
+it; and one a person starts in a terminal after `up`. Direct writes take turns
+on each behavior's lock, and serves claim each trigger firing, so it fires once.
 
 ## The mark
 
@@ -130,9 +130,11 @@ renewed.
 
 `down` names the work that runs and waits for it, because a stage that is cut
 off can do its paid work again. The serve still takes new work while `down`
-waits. Then `down` suspends the workspace, waits until its serve has stopped,
-and only then removes the mark. `--force` does not wait: the serve drains for
-30 s, or longer for a method a trigger started, and cuts off what is left.
+waits. It names each run and the workflow step it is at, again when that work
+changes and at least every minute. Then `down` suspends the workspace, waits
+until its serve has stopped, and only then removes the mark. `--force` does not
+wait: the serve drains for 30 s, or longer for a method a trigger started, and
+cuts off what is left.
 
 `down` names each run once, by the run a person knows: not a workflow that a
 step of another started. It reads the run tracker after the stop, so a run that
