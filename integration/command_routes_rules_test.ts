@@ -48,6 +48,7 @@ import {
 } from "../src/cli/commands/access_routes.ts";
 import {
   SERVE_HOST_ROUTES,
+  SERVE_LOCAL_ROUTES,
   SERVE_ROUTES,
   SERVE_WORKSPACE_ROUTES,
 } from "../src/cli/commands/serve_routes.ts";
@@ -146,6 +147,11 @@ const GROUP_TABLES: readonly GroupTable[] = [
     path: ["serve", "workspace"],
     file: "src/cli/commands/serve_routes.ts",
     routes: SERVE_WORKSPACE_ROUTES,
+  },
+  {
+    path: ["serve", "local"],
+    file: "src/cli/commands/serve_routes.ts",
+    routes: SERVE_LOCAL_ROUTES,
   },
 ];
 

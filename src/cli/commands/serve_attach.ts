@@ -31,22 +31,15 @@ import {
   attachedSettingsRefusals,
   type ServeOptionSpec,
 } from "../../domain/serve/attached_settings.ts";
-import {
-  API_KEY_FILE_ENV,
-  readCredentialFile,
-} from "../../infrastructure/persistence/api_key_source.ts";
+import { API_KEY_FILE_ENV } from "../../infrastructure/persistence/api_key_source.ts";
 import {
   SERVE_VIA_HOST_VARIABLE_DEPRECATED,
   type ServeViaHostOptIn,
 } from "../../domain/serve/serve_via_host_gate.ts";
-import { probeHostProcess } from "../../infrastructure/persistence/host_record_file.ts";
-import { hostStateLockHeld } from "../../infrastructure/persistence/host_state_lock.ts";
 import {
-  hostedWorkspaceFileOf,
   HostedWorkspaceFileRepository,
   hostedWorkspaceLock,
 } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
-import { writeHostStopRequest } from "../../infrastructure/persistence/host_stop_request_file.ts";
 import {
   readHostedWorkspaceApproval,
   readHostedWorkspaceStatus,
@@ -55,10 +48,7 @@ import {
   getSwampConfigDir,
   getSwampDataDir,
 } from "../../infrastructure/persistence/paths.ts";
-import {
-  takeWorkspaceOwnerLock,
-  tryWorkspaceOwnerLock,
-} from "../../infrastructure/persistence/workspace_owner_lock.ts";
+import { takeWorkspaceOwnerLock } from "../../infrastructure/persistence/workspace_owner_lock.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { result } from "../../libswamp/stream.ts";
@@ -76,37 +66,13 @@ import {
   runAttachedStart,
   VIA_HOST_COMMAND,
 } from "../../serve/host/attached_start_runner.ts";
-import {
-  hostLayout,
-  hostLogFile,
-  workspaceLogFile,
-} from "../../serve/host/host_layout.ts";
-import {
-  readLogTail,
-  startDetachedHost,
-} from "../../serve/host/detached_host_launcher.ts";
-import { launchDetachedHost } from "../../serve/detached_host_process.ts";
-import {
-  detachedHostEnv,
-  hostApiKeySource,
-} from "../../serve/host/detached_host_env.ts";
-import { isPidOneOnLinux } from "../../infrastructure/process/init_process.ts";
-import { refuseRootKeyIn } from "../../serve/host/root_key_refusal.ts";
-import { hostWorkspaceStore } from "../../serve/host/workspace_registration.ts";
-import { executableReplacedOf } from "../../infrastructure/runtime/process_ancestry.ts";
+import { hostLayout, workspaceLogFile } from "../../serve/host/host_layout.ts";
 import { isTelemetryDisabled } from "../telemetry_integration.ts";
-import { readHostStatusRecord } from "../../serve/host/host_status.ts";
-import {
-  HOST_RESTART_STOP_TIMEOUT_MS,
-  stopHostAndWait,
-} from "../../serve/host/host_stop.ts";
-import {
-  recordedRootFolder,
-  ROOT_WORKSPACE_NAME,
-} from "../../serve/host/root_workspace.ts";
+import { recordedRootFolder } from "../../serve/host/root_workspace.ts";
 import { followWorkspaceLog } from "../../serve/host/workspace_log_follower.ts";
 import { parseExplicitFlags } from "../../serve/serve_config.ts";
 import { SERVE_ENV_MAP } from "../../serve/serve_env_map.ts";
+import { createHostFinderDeps } from "../host_finder_deps.ts";
 import {
   createContext,
   type GlobalOptions,
@@ -239,18 +205,6 @@ export async function runServeAttach(
   }
 }
 
-/** whether another process holds the workspace's owner lock; an error reads as held */
-async function ownerAlive(stateDir: string, name: string): Promise<boolean> {
-  try {
-    const lock = await tryWorkspaceOwnerLock(stateDir, name);
-    if (lock === null) return true;
-    lock.release();
-    return false;
-  } catch {
-    return true;
-  }
-}
-
 /** the real effects of an attached start, over the host's state folder */
 export function createAttachDeps(options: {
   readonly stateDir: string;
@@ -266,106 +220,14 @@ export function createAttachDeps(options: {
   readonly logger: Logger;
 }): AttachedStartDeps {
   const { stateDir, shellEnv, cwd, signal } = options;
-  // taken now: once an update renames a new binary over this one, Deno.execPath() names the deleted file
-  const execPath = Deno.execPath();
-  const repository = new HostedWorkspaceFileRepository(stateDir);
-  const readHostRecord = () => readHostStatusRecord(stateDir, probeHostProcess);
-  const probeHostLock = () => hostStateLockHeld(stateDir);
-  const sleep = (ms: number, abortSignal?: AbortSignal) =>
-    new Promise<void>((done, fail) => {
-      if (abortSignal?.aborted) return fail(abortSignal.reason);
-      const timer = setTimeout(() => {
-        abortSignal?.removeEventListener("abort", onAbort);
-        done();
-      }, ms);
-      const onAbort = () => {
-        clearTimeout(timer);
-        fail(abortSignal!.reason);
-      };
-      abortSignal?.addEventListener("abort", onAbort, { once: true });
-    });
-  const now = () => new Date();
-  const hostLogPath = hostLogFile(stateDir);
-  const keySource = hostApiKeySource(shellEnv, { os: Deno.build.os, cwd });
-  return {
+  const finder = createHostFinderDeps({
+    ...options,
     command: VIA_HOST_COMMAND,
-    stateDir,
-    version: VERSION,
-    readHostRecord,
-    probeHostLock,
-    refuseHostRoot: () => {
-      const dirs = {
-        configDir: options.configDir,
-        dataDir: options.swampHome,
-      };
-      return refuseRootKeyIn(hostLayout(dirs), hostWorkspaceStore(dirs));
-    },
-    pidOne: isPidOneOnLinux({ os: Deno.build.os, pid: Deno.pid }),
-    bareApiKey: keySource.kind === "bare-key",
-    checkHostKeyFile: () => {
-      // read only to refuse what the host's account gate would; the value is dropped
-      if (keySource.kind === "key-file") {
-        readCredentialFile(keySource.path, API_KEY_FILE_ENV);
-      }
-    },
-    executableReplaced: (pid) => executableReplacedOf(pid) === true,
-    startDetachedHost: () =>
-      startDetachedHost({
-        version: VERSION,
-        readHostRecord,
-        probeHostLock,
-        launch: () =>
-          launchDetachedHost({
-            execPath,
-            env: detachedHostEnv(shellEnv, {
-              os: Deno.build.os,
-              cwd,
-              swampHome: options.swampHome,
-              configDir: options.configDir,
-              telemetryOff: options.telemetryOff,
-            }),
-            cwd: options.swampHome,
-          }),
-        readLogTail: () => readLogTail(hostLogPath),
-        sleep,
-        now,
-        signal,
-      }),
-    activeWorkspacesBesideRoot: async () => {
-      const active: string[] = [];
-      try {
-        for await (const entry of Deno.readDir(stateDir)) {
-          const file = hostedWorkspaceFileOf(entry.name);
-          if (file?.kind !== "wanted" || file.name === ROOT_WORKSPACE_NAME) {
-            continue;
-          }
-          const read = await repository.findByName(file.name);
-          if (read.kind === "absent") continue;
-          // a wanted file that cannot be read may be active
-          if (read.kind === "found") {
-            if (read.workspace.wanted !== "active") continue;
-            // an attached workspace runs only while its owner lives, whose lock dies with it
-            if (
-              read.workspace.start === "attached" &&
-              !await ownerAlive(stateDir, file.name)
-            ) continue;
-          }
-          active.push(file.name);
-        }
-      } catch (error) {
-        if (!(error instanceof Deno.errors.NotFound)) throw error;
-      }
-      return active;
-    },
-    stopHost: (reason, expectPid) =>
-      stopHostAndWait(reason, HOST_RESTART_STOP_TIMEOUT_MS, {
-        readRecord: readHostRecord,
-        requestStop: (why) => writeHostStopRequest(stateDir, why),
-        sleep: (ms) => sleep(ms, signal),
-        now: () => Date.now(),
-      }, expectPid),
-    hostLogPath,
-    readHostLogTail: () => readLogTail(hostLogPath),
+  });
+  const { sleep, now } = finder;
+  const repository = new HostedWorkspaceFileRepository(stateDir);
+  return {
+    ...finder,
     rootFolder: async () => {
       const folder = await recordedRootFolder(stateDir);
       if (folder === null) return null;
