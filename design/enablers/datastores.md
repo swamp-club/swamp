@@ -579,8 +579,9 @@ written to. "v3 read model" below says how the read model keeps the two apart
 #### A checkout set to another namespace than its serve
 
 A serve uses one namespace. A checkout's own namespace is `datastore.namespace`
-in its `.swamp.yaml`; a checkout without one, or whose datastore
-`SWAMP_DATASTORE` replaces with one that has none, is never checked. When the two
+in its `.swamp.yaml`, also while `SWAMP_DATASTORE` is set, because a command sent
+to serve does not use that override. A checkout without one is never checked.
+When the two
 differ (swamp-club#6714):
 
 - **A v3 checkout that writes through serve** is refused by serve's datastore

@@ -1497,12 +1497,12 @@ Deno.test("resolveMarkerNamespace: reads a plain name, an expression, and none",
   });
 });
 
-Deno.test("resolveMarkerNamespace: none while SWAMP_DATASTORE replaces the marker's datastore", async () => {
+Deno.test("resolveMarkerNamespace: SWAMP_DATASTORE does not change it", async () => {
   await withMockedEnv({ SWAMP_DATASTORE: "filesystem:/tmp/ds" }, async () => {
     const datastore = { type: "filesystem", namespace: "team-b" };
     assertEquals(
       await resolveMarkerNamespace(datastore, "/tmp/test"),
-      undefined,
+      "team-b",
     );
   });
 });
