@@ -49,6 +49,18 @@ export function localServeMarkPath(stateDir: string, name: string): string {
   return join(stateDir, `${parseWorkspaceName(name)}${MARK_FILE_SUFFIX}`);
 }
 
+/** a missing or unreadable state folder has none */
+export async function hasLocalServeMarks(stateDir: string): Promise<boolean> {
+  try {
+    for await (const entry of Deno.readDir(stateDir)) {
+      if (entry.name.endsWith(MARK_FILE_SUFFIX)) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /** one mark per workspace that swamp serve local up started, in the host's state folder */
 export class LocalServeMarkFileRepository {
   constructor(private readonly stateDir: string) {}
