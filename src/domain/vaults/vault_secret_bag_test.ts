@@ -216,6 +216,21 @@ Deno.test("VaultSecretBag", async (t) => {
     },
   );
 
+  await t.step(
+    "resolveForShell: a secret after a case pattern in a command substitution keeps its quotes",
+    () => {
+      const bag = new VaultSecretBag(new SecretBagRegistry());
+      const sentinel = issue(bag, "p w *");
+      const result = loaded(bag).resolveForShell(
+        `echo "$(case a in a) echo "${sentinel}";; esac)"`,
+      );
+      assertEquals(
+        result.command,
+        'echo "$(case a in a) echo "${__SWAMP_VAULT_0}";; esac)"',
+      );
+    },
+  );
+
   await t.step("resolveForShell: handles multiple secrets", () => {
     const bag = new VaultSecretBag(new SecretBagRegistry());
     const s1 = issue(bag, "user");

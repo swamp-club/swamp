@@ -55,6 +55,18 @@ Deno.test("placeShellData: data in each POSIX quoting context gets that context'
   }
 });
 
+Deno.test("placeShellData: data after a case pattern in a command substitution keeps its quotes", () => {
+  const { command, ranges } = spliced(
+    'echo "$(case a in a) printf "[%s]" "',
+    "a   b   *",
+    '";; esac)"',
+  );
+  assertEquals(
+    placeShellData(command, ranges, [], "posix").command,
+    'echo "$(case a in a) printf "[%s]" "${__SWAMP_IN_0}";; esac)"',
+  );
+});
+
 Deno.test("placeShellData: data in a quoted here-document is refused", () => {
   const { command, ranges } = spliced("cat <<'EOF'\n", "$(id)", "\nEOF");
   const placed = placeShellData(command, ranges, [], "posix");
