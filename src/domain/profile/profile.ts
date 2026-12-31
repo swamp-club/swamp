@@ -77,7 +77,6 @@ export const PROFILE_KEYS = [
 
 export type ProfileKey = typeof PROFILE_KEYS[number];
 
-/** a named set of the settings a user picks between when they use several servers */
 export class Profile {
   private constructor(
     readonly name: string,

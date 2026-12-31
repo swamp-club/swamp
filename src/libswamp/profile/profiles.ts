@@ -34,7 +34,6 @@ export interface ProfileView {
   readonly problem?: string;
 }
 
-/** where a setting's value came from */
 export type SettingSource =
   | "flag"
   | "--profile"

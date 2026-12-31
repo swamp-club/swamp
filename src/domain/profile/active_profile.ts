@@ -31,11 +31,10 @@ export interface ProfilePaths {
 export interface ActiveProfile {
   readonly profile: Profile;
   readonly selectedBy: ProfileSelection;
-  /** the profile's paths made absolute */
   readonly paths: ProfilePaths;
 }
 
-/** the first set value in the order the way the profile was chosen gives it */
+/** a profile outranks the variable when --profile chose it, and not when SWAMP_PROFILE did */
 export function rankProfileValue<T>(
   active: ActiveProfile | undefined,
   profileValue: T | undefined,

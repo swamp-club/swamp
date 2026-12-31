@@ -182,7 +182,6 @@ export function upstreamServeUrl(markerValue?: string): string | undefined {
     remoteRunState().cachedMarkerServerAddress;
 }
 
-/** a profile chose a server other than the one this checkout writes through */
 export function profileRoutesPastUpstream(markerValue?: string): boolean {
   const routed = implicitServeUrl(markerValue);
   if (!routed || profileNameRoutedTo(routed) === undefined) return false;

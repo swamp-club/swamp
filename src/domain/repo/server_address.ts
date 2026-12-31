@@ -47,7 +47,7 @@ export function assertStorableServerAddress(value: string): void {
   );
 }
 
-/** the parts of a parseable URL that can carry a credential */
+/** throws on a value that is not a URL */
 export function credentialPartsOf(value: string): string[] {
   const url = new URL(value);
   const parts: string[] = [];
