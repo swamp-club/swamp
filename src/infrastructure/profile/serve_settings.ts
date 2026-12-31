@@ -172,7 +172,8 @@ export function requestTimeoutMsFor(address: string): number {
   ) ?? DEFAULT_TIMEOUT_MS;
 }
 
-function variableTimeoutMs(): number | undefined {
+/** undefined for a value that is not a usable timeout, which is ignored */
+export function variableTimeoutMs(): number | undefined {
   const parsed = parseInt(Deno.env.get("SWAMP_SERVE_TIMEOUT_MS") ?? "", 10);
   return !Number.isNaN(parsed) && parsed > 0 ? parsed : undefined;
 }

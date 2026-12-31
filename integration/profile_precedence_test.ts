@@ -45,10 +45,16 @@ import {
 import { UserError } from "../src/domain/errors.ts";
 import { resetWithheldTokenFiles } from "../src/domain/auth/server_login_hint.ts";
 import type { RepoMarkerData } from "../src/infrastructure/persistence/repo_marker_repository.ts";
-import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import {
+  assertPathEquals,
+  withMockedEnv,
+} from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { ProfileFileRepository } from "../src/infrastructure/persistence/profile_file_repository.ts";
 import { FileServerCredentialRepository } from "../src/infrastructure/persistence/server_credential_repository.ts";
-import { setActiveProfile } from "../src/infrastructure/profile/active_profile_state.ts";
+import {
+  getActiveProfile,
+  setActiveProfile,
+} from "../src/infrastructure/profile/active_profile_state.ts";
 import { attachedEnvOf } from "../src/serve/host/attached_env_file.ts";
 import { hostChildEnv } from "../src/serve/host/child_env.ts";
 import { actionEnv } from "../src/serve/local/workspace_hub.ts";
@@ -74,7 +80,6 @@ interface Setup {
   readonly dir: string;
   readonly profiles: ProfileFileRepository;
   readonly credentials: FileServerCredentialRepository;
-  /** runs as a command started with these arguments and variables */
   as<T>(
     args: string[],
     env: Record<string, string>,
@@ -115,7 +120,6 @@ interface Recorded {
   readonly seen: Headers[];
 }
 
-/** answers every request, keeping the headers it was sent */
 async function withServers(
   body: (first: Recorded, second: Recorded) => Promise<void>,
 ): Promise<void> {
@@ -455,6 +459,28 @@ Deno.test("explicitOnly: SWAMP_PROFILE is refused and --profile is not", async (
     assertEquals(
       await setup.as(["--profile", "prod"], { SWAMP_PROFILE: "prod" }, address),
       "wss://prod.example",
+    );
+  });
+});
+
+Deno.test("profile paths: a leading ~ is home, and a relative path starts at the config folder", async () => {
+  await withSetup(async (setup) => {
+    await setup.profiles.update("p", {
+      tokenFile: "~/token",
+      caCert: "certs/ca.pem",
+      extraHeadersFile: "~other/headers",
+    });
+    const home = join(setup.dir, "home");
+    const paths = await setup.as(
+      ["--profile", "p"],
+      { HOME: home },
+      () => Promise.resolve(getActiveProfile()?.paths),
+    );
+    assertPathEquals(paths?.tokenFile ?? "", join(home, "token"));
+    assertPathEquals(paths?.caCert ?? "", join(setup.dir, "certs", "ca.pem"));
+    assertPathEquals(
+      paths?.extraHeadersFile ?? "",
+      join(setup.dir, "~other", "headers"),
     );
   });
 });

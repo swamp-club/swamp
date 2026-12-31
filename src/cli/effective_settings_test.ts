@@ -70,6 +70,7 @@ async function sources(
     markerLogLevel: undefined,
     markerTelemetryEndpoint: undefined,
     logLevel: "info",
+    logLevelFlag: undefined,
     telemetryEndpoint: "https://telemetry.example",
     telemetryOptOut: undefined,
     credentials: stored(token),
@@ -161,6 +162,7 @@ Deno.test("effectiveSettings: a token's value is never in the result", async () 
       markerLogLevel: undefined,
       markerTelemetryEndpoint: undefined,
       logLevel: "info",
+      logLevelFlag: undefined,
       telemetryEndpoint: undefined,
       telemetryOptOut: undefined,
       credentials: stored("me.topsecret"),
@@ -203,4 +205,51 @@ Deno.test("telemetryOptOutOrigin: names what turned telemetry off", () => {
     telemetryOptOutOrigin({ ...none, markerDisabled: true })?.source,
     ".swamp.yaml",
   );
+});
+
+Deno.test("effectiveSettings: a flag and an unusable timeout variable are told as commands treat them", async () => {
+  const active: ActiveProfile = {
+    profile: Profile.create("p", {
+      server: PROD,
+      timeoutMs: 5000,
+      logLevel: "error",
+    }),
+    selectedBy: "environment",
+    paths: {},
+  };
+  setActiveProfile(active);
+  try {
+    await withMockedEnv({
+      SWAMP_SERVE_URL: undefined,
+      SWAMP_SERVER_URL: undefined,
+      SWAMP_LOG_LEVEL: undefined,
+      SWAMP_SERVE_TIMEOUT_MS: "soon",
+    }, async () => {
+      const settings = await effectiveSettings({
+        active,
+        markerServerAddress: undefined,
+        markerLogLevel: undefined,
+        markerTelemetryEndpoint: undefined,
+        logLevel: "debug",
+        logLevelFlag: "--log-level",
+        telemetryEndpoint: undefined,
+        telemetryOptOut: undefined,
+        credentials: stored(undefined),
+      });
+      const row = (key: string) => settings.find((one) => one.key === key);
+      assertEquals(row("logLevel"), {
+        key: "logLevel",
+        value: "debug",
+        source: "flag",
+        variable: "--log-level",
+      });
+      assertEquals(row("timeoutMs"), {
+        key: "timeoutMs",
+        value: "5000",
+        source: "SWAMP_PROFILE",
+      });
+    });
+  } finally {
+    setActiveProfile(undefined);
+  }
 });

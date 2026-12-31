@@ -115,7 +115,6 @@ import {
   setActiveProfile,
 } from "../infrastructure/profile/active_profile_state.ts";
 import { rankProfileValue } from "../domain/profile/active_profile.ts";
-import { routedServeAddress } from "../infrastructure/profile/serve_settings.ts";
 import {
   serveUpstreamCommandPath,
   serveUpstreamRunsLocally,
@@ -1109,7 +1108,7 @@ export function isThinClientCommand(
   if (servesUpstreamLocally) return false;
   return Boolean(
     readEnv("SWAMP_SERVE_URL") || readEnv("SWAMP_SERVER_URL") ||
-      routedServeAddress(),
+      getActiveProfile()?.profile.settings.server,
   );
 }
 
@@ -2760,6 +2759,12 @@ const HELP_OR_VERSION: ReadonlySet<string> = new Set([
   "--version",
 ]);
 
+function asksHelpOrVersion(args: readonly string[]): boolean {
+  const end = args.indexOf("--");
+  return (end < 0 ? args : args.slice(0, end))
+    .some((arg) => HELP_OR_VERSION.has(arg));
+}
+
 /** false when a profile is selected and could not be used, by a command that runs anyway */
 async function activateProfile(
   args: readonly string[],
@@ -2775,7 +2780,7 @@ async function activateProfile(
     if (
       isHookCommand(commandInfo) ||
       PROFILE_TOLERANT_COMMANDS.has(commandInfo.command) ||
-      args.some((arg) => HELP_OR_VERSION.has(arg))
+      asksHelpOrVersion(args)
     ) return false;
     throw error;
   }

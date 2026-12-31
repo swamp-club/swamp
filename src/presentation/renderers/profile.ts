@@ -88,7 +88,11 @@ export function renderProfileSaved(
   }
   writeOutput(`${green("✓")} Profile ${bold(esc(view.name))} saved`);
   for (const line of settingLines(view)) writeOutput(line);
-  writeOutput(dim(`Use it with: export SWAMP_PROFILE=${esc(view.name)}`));
+  writeOutput(dim(
+    view.settings.explicitOnly === true
+      ? `Use it with: swamp --profile ${esc(view.name)} <command>`
+      : `Use it with: export SWAMP_PROFILE=${esc(view.name)}`,
+  ));
 }
 
 export function renderProfileRemoved(mode: OutputMode, name: string): void {

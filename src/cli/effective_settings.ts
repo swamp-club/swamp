@@ -35,6 +35,7 @@ import {
   profileNameRoutedTo,
   profileTokenFileFor,
   requestTimeoutMsFor,
+  variableTimeoutMs,
 } from "../infrastructure/profile/serve_settings.ts";
 import { implicitServeUrl, tokenFileBoundTo } from "./remote_run.ts";
 
@@ -43,6 +44,8 @@ export interface EffectiveSettingsInput {
   readonly markerServerAddress: string | undefined;
   readonly markerLogLevel: string | undefined;
   readonly logLevel: string;
+  /** --log-level, --quiet or --verbose, when one decided the level */
+  readonly logLevelFlag: string | undefined;
   /** undefined when this run sends no telemetry */
   readonly telemetryEndpoint: string | undefined;
   /** what turned telemetry off, when something did */
@@ -91,8 +94,8 @@ export async function effectiveSettings(
     profileValue: unknown,
     variable: string,
     marker?: unknown,
+    set = Boolean(Deno.env.get(variable)),
   ): Origin => {
-    const set = Boolean(Deno.env.get(variable));
     const has = profileValue !== undefined;
     if (has && (active?.selectedBy === "flag" || !set)) return { source: own };
     if (set) return { source: "variable", variable };
@@ -131,17 +134,21 @@ export async function effectiveSettings(
       ...originOf(
         forServer?.profile.settings.timeoutMs,
         "SWAMP_SERVE_TIMEOUT_MS",
+        undefined,
+        variableTimeoutMs() !== undefined,
       ),
     });
   }
   settings.push({
     key: "logLevel",
     value: input.logLevel,
-    ...originOf(
-      active?.profile.settings.logLevel,
-      "SWAMP_LOG_LEVEL",
-      input.markerLogLevel,
-    ),
+    ...input.logLevelFlag !== undefined
+      ? { source: "flag" as const, variable: input.logLevelFlag }
+      : originOf(
+        active?.profile.settings.logLevel,
+        "SWAMP_LOG_LEVEL",
+        input.markerLogLevel,
+      ),
   }, {
     key: "telemetry",
     value: input.telemetryEndpoint === undefined ? "disabled" : "enabled",

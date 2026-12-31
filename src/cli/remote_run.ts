@@ -155,8 +155,8 @@ export function resetImplicitServeRouting(): void {
 
 /**
  * precedence: flag > --profile > SWAMP_SERVE_URL > SWAMP_SERVER_URL >
- * SWAMP_PROFILE > .swamp.yaml serverAddress; only the flag counts for a command running locally with serve
- * as its datastore upstream
+ * SWAMP_PROFILE > .swamp.yaml serverAddress; only the flag counts for a
+ * command running locally with serve as its datastore upstream
  */
 export function resolveServeUrl(
   flagValue: string | undefined,

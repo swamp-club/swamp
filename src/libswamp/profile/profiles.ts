@@ -34,8 +34,9 @@ export interface ProfileView {
   readonly problem?: string;
 }
 
-/** where a setting's value came from, highest rank first */
+/** where a setting's value came from */
 export type SettingSource =
+  | "flag"
   | "--profile"
   | "variable"
   | "SWAMP_PROFILE"
@@ -50,7 +51,7 @@ export interface EffectiveSetting {
   /** undefined for a secret, whose source alone is told, and for an unset one */
   readonly value?: string;
   readonly source: SettingSource;
-  /** the variable's name, when one gave the value */
+  /** the variable's or flag's name, when one gave the value */
   readonly variable?: string;
 }
 

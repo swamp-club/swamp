@@ -919,9 +919,9 @@ function parseFrame(
 }
 
 /**
- * drops the serve URL variables and SWAMP_PROFILE so actions act on the local repo the dashboard
- * shows; a repo whose marker names a server still sends them there, as the CLI
- * does
+ * drops the serve URL variables and SWAMP_PROFILE so actions act on the local
+ * repo the dashboard shows; a repo whose marker names a server still sends its
+ * actions there, as the CLI does
  */
 export function actionEnv(): Record<string, string> {
   const env = Deno.env.toObject();

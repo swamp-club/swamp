@@ -1217,9 +1217,10 @@ takes the address it is for. `integration/profile_env_rules_test.ts` fails when
 another file reads one of the variables. `swamp profile current` shows each
 setting in effect and its source.
 
-A profile reaches no child process. The local dashboard, a serve host and an
-attached serve drop `SWAMP_PROFILE` and pass its telemetry opt-out on as
-`SWAMP_NO_TELEMETRY`. `swamp worker connect` takes no connection setting from a
+The local dashboard, a serve host and an attached serve drop `SWAMP_PROFILE`
+from the processes they start and pass its telemetry opt-out on as
+`SWAMP_NO_TELEMETRY`. A command chosen with `--profile` tells its children
+nothing of it. `swamp worker connect` takes no connection setting from a
 profile.
 
 ## Running primitives through serve

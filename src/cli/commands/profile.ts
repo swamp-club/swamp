@@ -132,7 +132,7 @@ const profileSetCommand = new Command()
   )
   .option(
     "--explicit-only",
-    "Refuse this profile when SWAMP_PROFILE chooses it, so only --profile runs commands on its server",
+    "Refuse this profile when SWAMP_PROFILE chooses it, so only --profile runs commands on its server; undo with --unset explicitOnly",
   )
   .option("--unset <key:string>", "Remove a setting", { collect: true })
   .action(async function (options: AnyOptions, name: string) {
@@ -227,6 +227,13 @@ const profileCurrentCommand = new Command()
         markerTelemetryEndpoint: marker?.telemetryEndpoint,
         credentials: new FileServerCredentialRepository(),
         logLevel: startupLogLevel(),
+        logLevelFlag: options.quiet
+          ? "--quiet"
+          : options.logLevel !== undefined
+          ? "--log-level"
+          : options.verbose
+          ? "--verbose"
+          : undefined,
         telemetryEndpoint: telemetry?.telemetryEndpoint,
         telemetryOptOut: telemetryOptOutOrigin({
           active: getActiveProfile(),
