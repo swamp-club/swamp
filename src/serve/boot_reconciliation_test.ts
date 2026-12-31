@@ -3268,24 +3268,64 @@ Deno.test("replayPendingRuns: a claim of this process that landed unseen is repl
   assertEquals(h.cronReplays.map((r) => r.pendingRunId), ["landed"]);
 });
 
-Deno.test("replayPendingRuns: claims that point back to a visited claimant stop the chain", async () => {
+Deno.test("replayPendingRuns: claims that form a loop of gone claimants are claimed on from, by one serve whichever owner it began at", async () => {
+  // y claimed from x, and x stalled, came back and claimed from y
+  const claims = {
+    "claims/pending-runs/loop/x": claimRecord({ instanceId: "y", pid: 2 }),
+    "claims/pending-runs/loop/y": claimRecord({ instanceId: "x", pid: 1 }),
+  };
+  for (const [first, second] of [["x", "y"], ["y", "x"]]) {
+    const data = createInMemoryControlPlaneStore(claims);
+    const pass = (seen: string, claimAs: PendingRunOwner) => {
+      const h = sweeper({
+        ...data,
+        get: (key) =>
+          key === "pending-runs/loop"
+            ? Promise.resolve(new TextEncoder().encode(
+              JSON.stringify(cronEntry("loop", { instanceId: seen, pid: 1 })),
+            ))
+            : data.get(key),
+        list: async (prefix) =>
+          prefix === "pending-runs/"
+            ? ["pending-runs/loop"]
+            : await data.list(prefix),
+      });
+      return replayPendingRuns({
+        ...h.deps,
+        ownerAlive: ({ instanceId }) =>
+          Promise.resolve(["self", "peer-b"].includes(instanceId)),
+        claimAs,
+      });
+    };
+
+    const counts = await Promise.all([pass(first, SELF), pass(second, PEER_B)]);
+
+    assertEquals(counts[0] + counts[1], 1);
+    assertEquals(
+      [...data.data.keys()].filter((key) => key.includes("~")),
+      ["claims/pending-runs/loop/x~2"],
+    );
+  }
+});
+
+Deno.test("replayPendingRuns: a claim of this process that a live peer has claimed from since is not started", async () => {
   const controlPlaneStore = createInMemoryControlPlaneStore({
-    "pending-runs/loop": cronEntry("loop", GONE_PEER),
-    "claims/pending-runs/loop/peer-gone": claimRecord({
-      instanceId: "x",
-      pid: 1,
-    }),
-    "claims/pending-runs/loop/x": claimRecord(GONE_PEER),
+    "pending-runs/taken": cronEntry("taken", GONE_PEER),
+    "claims/pending-runs/taken/peer-gone": claimRecord(SELF),
+    "claims/pending-runs/taken/self": claimRecord(LIVE_PEER),
   });
   const h = sweeper(controlPlaneStore);
+  const deferred = new Set<string>();
 
   const count = await replayPendingRuns({
     ...h.deps,
     ownerAlive: peerAlive,
     claimAs: SELF,
+    deferred,
   });
 
   assertEquals(count, 0);
+  assertEquals([...deferred], ["taken"]);
 });
 
 Deno.test("replayPendingRuns: an unreadable claim leaves the run for the next pass", async () => {
@@ -3377,15 +3417,18 @@ Deno.test("replayPendingRuns: with no control plane the replayed set forgets run
   assertEquals([...replayedRuns], ["left"]);
 });
 
-Deno.test("replayPendingRuns: a claim chain through more gone instances than the hop limit is left alone", async () => {
+Deno.test("replayPendingRuns: a run is started however many gone instances its claims pass through", async () => {
   const entries: Record<string, unknown> = {
     "pending-runs/long": cronEntry("long", GONE_PEER),
+    "claims/pending-runs/long/peer-gone": claimRecord({
+      instanceId: "g0",
+      pid: 200,
+    }),
   };
-  const chain = ["peer-gone", "g1", "g2", "g3", "g4"];
-  for (let i = 0; i < chain.length - 1; i++) {
-    entries[`claims/pending-runs/long/${chain[i]}`] = claimRecord({
-      instanceId: chain[i + 1],
-      pid: 200 + i,
+  for (let i = 0; i < 40; i++) {
+    entries[`claims/pending-runs/long/g${i}`] = claimRecord({
+      instanceId: `g${i + 1}`,
+      pid: 201 + i,
     });
   }
   const controlPlaneStore = createInMemoryControlPlaneStore(entries);
@@ -3397,11 +3440,8 @@ Deno.test("replayPendingRuns: a claim chain through more gone instances than the
     claimAs: SELF,
   });
 
-  assertEquals(count, 0);
-  assertEquals(
-    controlPlaneStore.data.has("claims/pending-runs/long/g4"),
-    false,
-  );
+  assertEquals(count, 1);
+  assert(controlPlaneStore.data.has("claims/pending-runs/long/g40"));
 });
 
 Deno.test("replayPendingRuns: with no scheduler, keepCronRuns leaves cron runs pending and still discards others", async () => {

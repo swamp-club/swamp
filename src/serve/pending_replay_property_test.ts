@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import fc from "fast-check";
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
 import type {
@@ -275,5 +275,120 @@ Deno.test("replayPendingRuns: instances sweeping one control plane queue each go
       await runScenario(size, runOwners, actions);
     }),
     { numRuns: 300 },
+  );
+});
+
+interface Takeover {
+  /** the serve that sweeps; one met before stalled and has come back */
+  by: number;
+  /** which owner the entry it reads names, of those written so far */
+  sees: number;
+  /** the claim lands and is not seen to, so the sweep starts nothing */
+  unseen: boolean;
+  /** the serve that claimed last is alive, so the run is its */
+  leftAlive: boolean;
+}
+
+const takeoverArb: fc.Arbitrary<Takeover> = fc.record({
+  by: fc.nat(4),
+  sees: fc.nat(40),
+  unseen: fc.boolean(),
+  leftAlive: fc.boolean(),
+});
+
+/** two separate loops, s0 with s1 and s2 with s3, and then racers from each */
+const TWO_LOOPS: [Takeover[], number[]] = [
+  [0, 1, 0, 2, 3, 2].map((by, sees) => ({
+    by,
+    sees,
+    unseen: true,
+    leftAlive: false,
+  })),
+  [1, 2, 4, 5],
+];
+
+Deno.test("replayPendingRuns: however often serves stall, return and claim a run again, a sweep starts it unless a live serve claimed it last, and one of several does", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(takeoverArb, { maxLength: 14 }),
+      fc.array(fc.nat(40), { minLength: 2, maxLength: 4 }),
+      async (takeovers, racers) => {
+        const faults: Faults = { ...NO_FAULTS };
+        const { store, data } = sharedControlPlane(faults);
+        const key = "pending-runs/run";
+        const entryOf = (owner: PendingRunOwner) =>
+          encode({
+            id: "run",
+            source: "cron",
+            workflowIdOrName: "nightly",
+            createdAt: "2026-01-01T00:00:00Z",
+            owner,
+          });
+        data.set(key, entryOf(ORIGIN));
+        const alive = new Set<string>();
+        const owners = [ORIGIN];
+        const sweep = (owner: PendingRunOwner, sees: number) => {
+          const seen = entryOf(owners[sees % owners.length]);
+          return replayPendingRuns({
+            runTracker: {
+              findAllPendingRuns: () => [],
+              deletePendingRun: () => {},
+            } as unknown as ReplayPendingRunsDeps["runTracker"],
+            scheduledExecution: {
+              enqueueForReplay: () => true,
+            } as unknown as ReplayPendingRunsDeps["scheduledExecution"],
+            controlPlaneStore: {
+              ...store,
+              get: (name) =>
+                name === key ? Promise.resolve(seen) : store.get(name),
+            },
+            configuredWebhookWorkflows: new Set(),
+            configuredWebhookRoutes: new Set(),
+            configuredCronWorkflows: new Set(["nightly"]),
+            ownerAlive: ({ instanceId }) =>
+              Promise.resolve(alive.has(instanceId)),
+            claimAs: owner,
+            sweep: true,
+          });
+        };
+
+        for (const { by, sees, unseen, leftAlive } of takeovers) {
+          const owner = { instanceId: `s${by}`, pid: 10 + by, host: "h" };
+          const last = owners.at(-1)!.instanceId;
+          const isLast = last === owner.instanceId;
+          alive.clear();
+          alive.add(owner.instanceId);
+          if (leftAlive) alive.add(last);
+          const read = owners[sees % owners.length].instanceId;
+          faults.claimLandsUnseen = unseen;
+          const claims = data.size;
+          const count = await sweep(owner, sees);
+          faults.claimLandsUnseen = false;
+          // its own entry is in its queue already
+          if (read === owner.instanceId) {
+            assertEquals(count, 0);
+            continue;
+          }
+          if (leftAlive && !isLast) {
+            assertEquals(count, 0, `${last} is alive and claimed it last`);
+            continue;
+          }
+          assertEquals(count, unseen && data.size > claims ? 0 : 1);
+          if (!isLast) owners.push(owner);
+        }
+
+        alive.clear();
+        const racing = racers.map((sees, i) => {
+          const owner = { instanceId: `r${i}`, pid: 50 + i, host: "h" };
+          alive.add(owner.instanceId);
+          return { owner, sees };
+        });
+        const counts = await Promise.all(
+          racing.map(({ owner, sees }) => sweep(owner, sees)),
+        );
+        assertEquals(counts.reduce((sum, count) => sum + count, 0), 1);
+      },
+    ),
+    { numRuns: 1000, examples: [TWO_LOOPS] },
   );
 });

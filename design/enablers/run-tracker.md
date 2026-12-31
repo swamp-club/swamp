@@ -451,9 +451,13 @@ presence is replicated through the `ControlPlaneStore`:
   (`src/serve/active_run_tracker.ts`).
 - Cron and webhook pending runs are also written to `pending-runs/<id>`
   (`src/cli/commands/serve.ts`). An instance replays a gone owner's run only
-  after winning `putIfAbsent` on `claims/pending-runs/<id>/<previous owner>`,
-  so peers that judge the same owner gone replay it once; a claimant that is
-  itself gone is claimed from in turn. The pending-run sweep counts an owner
+  after winning `putIfAbsent` on `claims/pending-runs/<id>/<previous owner>`, so
+  peers that judge the same owner gone replay it once; a claimant that is itself
+  gone is claimed from in turn, however many there are. A serve that stalled and
+  came back can claim from one that claimed from it. Such a loop counts as one
+  owner, claimed from at `<lowest instance id in it>~<round>`, so every serve
+  ends at the same free key whichever owner it began at. An instance's own claim
+  stands until another claims from it. The pending-run sweep counts an owner
   whose heartbeat cannot be read as alive (`src/serve/boot_reconciliation.ts`,
   `src/serve/pending_run_owner.ts`).
 - Boot reconciliation marks runs owned by a dead peer `failed` with reason
