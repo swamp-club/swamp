@@ -43,6 +43,7 @@ export type SettingSource =
   | "--no-telemetry"
   | "telemetry.collection"
   | "sign-in"
+  | "host sign-in"
   | "default";
 
 export interface EffectiveSetting {

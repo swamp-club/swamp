@@ -880,6 +880,8 @@ swamp profile current                 # each setting in effect, and its source
   variable with `SWAMP_PROFILE` instead.
 - Suggest `swamp profile set prod --explicit-only` for production: it refuses
   `SWAMP_PROFILE`, so only `--profile prod` reaches that server.
+- `profile set` stores a relative path in full. Quote a path that starts with
+  `~` to keep `profiles.yaml` usable on another machine.
 - An unknown profile fails; the command never runs locally instead.
 
 If you set `SWAMP_API_KEY` where `SWAMP_SERVER_TOKEN` is expected, serve rejects

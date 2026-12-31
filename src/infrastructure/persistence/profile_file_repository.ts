@@ -100,26 +100,27 @@ export class ProfileFileRepository implements ProfileRepository {
       // validated whole before anything is written
       const profile = Profile.create(name, merged);
 
-      if (!isMap(document.get(ROOT_KEY, true))) {
-        document.set(ROOT_KEY, document.createNode({}));
-      }
-      if (!isMap(document.getIn([ROOT_KEY, name], true))) {
-        document.setIn([ROOT_KEY, name], document.createNode({}));
-      }
-      const node = document.getIn([ROOT_KEY, name], true) as YAMLMap;
+      const node = settingsNode(document, name);
       for (const key of changed) {
         if (changes[key] === null) node.delete(key);
         else node.set(key, changes[key]);
       }
-      return { result: profile, changed: true };
+      return {
+        result: profile,
+        expected: { ...profiles, [name]: merged },
+      };
     });
   }
 
   async remove(name: string): Promise<boolean> {
     return await this.#edit((document) => {
-      const found = Object.hasOwn(this.#profilesOf(document), name);
-      if (found) document.deleteIn([ROOT_KEY, name]);
-      return { result: found, changed: found };
+      const { [name]: _removed, ...expected } = this.#profilesOf(document);
+      const root = document.get(ROOT_KEY, true);
+      if (
+        !isMap(root) || !root.items.some((pair) => keyText(pair.key) === name)
+      ) return { result: false };
+      root.items = root.items.filter((pair) => keyText(pair.key) !== name);
+      return { result: true, expected };
     });
   }
 
@@ -139,6 +140,10 @@ export class ProfileFileRepository implements ProfileRepository {
         [this.path, ...errorPaths(error)],
       );
     }
+    return this.#parse(text);
+  }
+
+  #parse(text: string): Document {
     const document: Document = parseDocument(text, { merge: true });
     if (document.errors.length > 0) {
       throw this.#malformed(document.errors[0].message.split("\n")[0]);
@@ -177,6 +182,18 @@ export class ProfileFileRepository implements ProfileRepository {
     return profiles as Record<string, unknown>;
   }
 
+  /** the last guard against an edit that loses a server, whatever the file holds */
+  #assertReadsBackAs(text: string, expected: Record<string, unknown>): void {
+    if (readsBackAs(this.#profilesOf(this.#parse(text)), expected)) return;
+    throw markErrorPaths(
+      new UserError(
+        `${this.path} holds something swamp cannot edit without changing another setting, so nothing was changed. Change it by hand`,
+        "profiles_not_editable",
+      ),
+      [this.path],
+    );
+  }
+
   /** an edit to shared settings would change every profile that shares them */
   #assertNothingShared(document: Document): void {
     let shared = false;
@@ -208,8 +225,11 @@ export class ProfileFileRepository implements ProfileRepository {
     );
   }
 
+  /** expected is every profile as the file must then read; without it nothing is written */
   async #edit<T>(
-    change: (document: Document) => { result: T; changed: boolean },
+    change: (
+      document: Document,
+    ) => { result: T; expected?: Record<string, unknown> },
   ): Promise<T> {
     await Deno.mkdir(dirname(this.path), { recursive: true });
     const lock = await Deno.open(join(this.#configDir, PROFILES_LOCK_FILE), {
@@ -228,13 +248,11 @@ export class ProfileFileRepository implements ProfileRepository {
       }
       const document = await this.#load();
       this.#assertNothingShared(document);
-      const { result, changed } = change(document);
-      if (changed) {
-        await atomicWriteTextFile(
-          this.path,
-          document.toString({ lineWidth: 0 }),
-          { mode: 0o600 },
-        );
+      const { result, expected } = change(document);
+      if (expected !== undefined) {
+        const text = document.toString({ lineWidth: 0 });
+        this.#assertReadsBackAs(text, expected);
+        await atomicWriteTextFile(this.path, text, { mode: 0o600 });
       }
       return result;
     } finally {
@@ -251,4 +269,52 @@ function isSettings(value: unknown): boolean {
 /** the parser holds a merge key as a symbol */
 function isMergeKey(key: unknown): boolean {
   return key === "<<" || (typeof key === "symbol" && key.description === "<<");
+}
+
+/** a key's text as reading gives it, so 9 typed without quotes is the profile "9" */
+function keyText(key: unknown): string {
+  const value = isScalar(key) ? key.value : key;
+  return value === null ? "" : String(value);
+}
+
+/** the entry a read answers from, which is the last with the name; any other is dropped */
+function settingsNode(document: Document, name: string): YAMLMap {
+  let root = document.get(ROOT_KEY, true);
+  if (!isMap(root)) {
+    root = document.createNode({});
+    document.set(ROOT_KEY, root);
+  }
+  const profiles = root as YAMLMap;
+  if (profiles.items.length === 0) profiles.flow = false;
+  const entry = profiles.items.findLast((pair) => keyText(pair.key) === name);
+  if (entry === undefined) {
+    const node = document.createNode({}) as YAMLMap;
+    profiles.set(document.createNode(name), node);
+    return node;
+  }
+  profiles.items = profiles.items.filter((pair) =>
+    pair === entry || keyText(pair.key) !== name
+  );
+  if (!isMap(entry.value)) entry.value = document.createNode({});
+  return entry.value as YAMLMap;
+}
+
+export function readsBackAs(
+  read: Record<string, unknown>,
+  expected: Record<string, unknown>,
+): boolean {
+  return canonical(read) === canonical(expected);
+}
+
+/** key order carries no meaning in the file, so it is left out of the comparison */
+function canonical(value: unknown): string {
+  return JSON.stringify(
+    value,
+    (_key, held) =>
+      typeof held === "object" && held !== null && !Array.isArray(held)
+        ? Object.fromEntries(
+          Object.entries(held).sort(([a], [b]) => a < b ? -1 : 1),
+        )
+        : held,
+  );
 }

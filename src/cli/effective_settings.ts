@@ -37,7 +37,12 @@ import {
   requestTimeoutMsFor,
   variableTimeoutMs,
 } from "../infrastructure/profile/serve_settings.ts";
-import { implicitServeUrl, tokenFileBoundTo } from "./remote_run.ts";
+import {
+  implicitServeUrl,
+  tokenFileBoundTo,
+  upstreamServeUrl,
+} from "./remote_run.ts";
+import { splitWorkspaceAddress } from "../domain/workspace/workspace_address.ts";
 
 export interface EffectiveSettingsInput {
   readonly active: ActiveProfile | undefined;
@@ -51,7 +56,11 @@ export interface EffectiveSettingsInput {
   /** what turned telemetry off, when something did */
   readonly telemetryOptOut: Origin | undefined;
   readonly markerTelemetryEndpoint: string | undefined;
+  /** whether the checkout's datastore is format 3, which writes through a server or here */
+  readonly format3: boolean;
   readonly credentials: Pick<ServerCredentialRepository, "get">;
+  /** what is stored alone, as signing in through a host uses no variable */
+  readonly storedCredentials: Pick<ServerCredentialRepository, "get">;
 }
 
 export type Origin = Pick<EffectiveSetting, "source" | "variable">;
@@ -119,11 +128,14 @@ export async function effectiveSettings(
       : redactServerUrl(server) ?? "(invalid URL)",
     ...serverOrigin(server, own),
   }];
+  if (input.format3) {
+    settings.push(datastoreServer(input.markerServerAddress));
+  }
   if (server !== undefined) {
     const forServer = active?.profile.sharesOriginWith(server)
       ? active
       : undefined;
-    settings.push(await tokenOrigin(server, own, input.credentials));
+    settings.push(await tokenOrigin(server, own, input));
     const caCert = caCertPathFor(server);
     settings.push({
       key: "caCert",
@@ -183,6 +195,22 @@ export async function effectiveSettings(
 function serverOrigin(server: string | undefined, own: SettingSource): Origin {
   if (server === undefined) return { source: "default" };
   if (profileNameRoutedTo(server) !== undefined) return { source: own };
+  return variableOrMarker();
+}
+
+function datastoreServer(marker: string | undefined): EffectiveSetting {
+  const key = "datastoreServer";
+  const upstream = upstreamServeUrl(marker) || undefined;
+  return upstream === undefined
+    ? { key, value: "none, so it is written here", source: "default" }
+    : {
+      key,
+      value: redactServerUrl(upstream) ?? "(invalid URL)",
+      ...variableOrMarker(),
+    };
+}
+
+function variableOrMarker(): Origin {
   for (const variable of ["SWAMP_SERVE_URL", "SWAMP_SERVER_URL"]) {
     if (Deno.env.get(variable)) return { source: "variable", variable };
   }
@@ -192,7 +220,10 @@ function serverOrigin(server: string | undefined, own: SettingSource): Origin {
 async function tokenOrigin(
   server: string,
   own: SettingSource,
-  credentials: Pick<ServerCredentialRepository, "get">,
+  { credentials, storedCredentials }: Pick<
+    EffectiveSettingsInput,
+    "credentials" | "storedCredentials"
+  >,
 ): Promise<EffectiveSetting> {
   const key = "token";
   let address: string;
@@ -216,7 +247,11 @@ async function tokenOrigin(
     ) return { key, source: "variable", variable: "SWAMP_SERVER_TOKEN" };
   }
   if (profileTokenFileFor(address) !== undefined) return { key, source: own };
-  return (await credentials.get(address))?.token
-    ? { key, source: "sign-in" }
+  if ((await credentials.get(address))?.token) {
+    return { key, source: "sign-in" };
+  }
+  const host = splitWorkspaceAddress(address)?.hostAddress;
+  return host !== undefined && (await storedCredentials.get(host))?.token
+    ? { key, source: "host sign-in" }
     : { key, value: "none", source: "default" };
 }

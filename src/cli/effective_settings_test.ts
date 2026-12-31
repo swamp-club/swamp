@@ -32,7 +32,11 @@ import {
   logLevelFlagOf,
   telemetryOptOutOrigin,
 } from "./effective_settings.ts";
-import { implicitServeUrl, resolveServerToken } from "./remote_run.ts";
+import {
+  implicitServeUrl,
+  resolveServerToken,
+  upstreamServeUrl,
+} from "./remote_run.ts";
 import { extraHeadersFor } from "../infrastructure/profile/serve_settings.ts";
 
 const PROD = "wss://prod.example:9090";
@@ -75,7 +79,9 @@ async function sources(
     logLevelFlag: undefined,
     telemetryEndpoint: "https://telemetry.example",
     telemetryOptOut: undefined,
+    format3: false,
     credentials: stored(token),
+    storedCredentials: stored(undefined),
   });
   return Object.fromEntries(
     settings.map(({ key, source, variable }) => [key, variable ?? source]),
@@ -147,7 +153,8 @@ Deno.test("effectiveSettings: the sources it names are the ones commands use", a
     }
   } finally {
     setActiveProfile(undefined);
-    await Deno.remove(dir, { recursive: true });
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 });
 
@@ -167,7 +174,9 @@ Deno.test("effectiveSettings: a token's value is never in the result", async () 
       logLevelFlag: undefined,
       telemetryEndpoint: undefined,
       telemetryOptOut: undefined,
+      format3: false,
       credentials: stored("me.topsecret"),
+      storedCredentials: stored(undefined),
     });
     assertEquals(JSON.stringify(settings).includes("topsecret"), false);
   });
@@ -236,7 +245,9 @@ Deno.test("effectiveSettings: a flag and an unusable timeout variable are told a
         logLevelFlag: "--log-level",
         telemetryEndpoint: undefined,
         telemetryOptOut: undefined,
+        format3: false,
         credentials: stored(undefined),
+        storedCredentials: stored(undefined),
       });
       const row = (key: string) => settings.find((one) => one.key === key);
       assertEquals(row("logLevel"), {
@@ -264,4 +275,88 @@ Deno.test("logLevelFlagOf: names the flag that decided the level", () => {
     logLevelFlagOf({ quiet: true, logLevel: "info" }, false),
     "--quiet",
   );
+});
+
+Deno.test("effectiveSettings: a format 3 checkout tells where its datastore writes, whatever a profile chose", async () => {
+  const read = async (
+    active: ActiveProfile | undefined,
+    marker: string | undefined,
+    serveUrl: string | undefined,
+    format3 = true,
+  ) => {
+    setActiveProfile(active);
+    try {
+      return await withMockedEnv(
+        { SWAMP_SERVE_URL: serveUrl, SWAMP_SERVER_URL: undefined },
+        async () => {
+          const rows = await effectiveSettings({
+            active,
+            markerServerAddress: marker,
+            markerLogLevel: undefined,
+            markerTelemetryEndpoint: undefined,
+            logLevel: "info",
+            logLevelFlag: undefined,
+            telemetryEndpoint: undefined,
+            telemetryOptOut: undefined,
+            format3,
+            credentials: stored(undefined),
+            storedCredentials: stored(undefined),
+          });
+          const row = rows.find(({ key }) => key === "datastoreServer");
+          const upstream = upstreamServeUrl(marker);
+          if (format3 && upstream) assertEquals(row?.value, upstream);
+          return row && [row.value, row.variable ?? row.source];
+        },
+      );
+    } finally {
+      setActiveProfile(undefined);
+    }
+  };
+  const here = ["none, so it is written here", "default"];
+  assertEquals(await read(undefined, undefined, undefined), here);
+  assertEquals(await read(profile("flag"), undefined, undefined), here);
+  assertEquals(await read(profile("flag"), TEAM, undefined), [
+    TEAM,
+    ".swamp.yaml",
+  ]);
+  assertEquals(await read(profile("environment"), PROD, TEAM), [
+    TEAM,
+    "SWAMP_SERVE_URL",
+  ]);
+  assertEquals(await read(undefined, TEAM, undefined, false), undefined);
+});
+
+Deno.test("effectiveSettings: a hosted workspace without a token names its host's stored sign-in", async () => {
+  const only = (address: string) => ({
+    get: (asked: string) =>
+      Promise.resolve(
+        asked === address ? { token: "me.x" } as ServerCredential : null,
+      ),
+  });
+  const host = "https://host.example";
+  const source = (storedFor: string, workspaceHas: boolean) =>
+    withMockedEnv({
+      SWAMP_SERVE_URL: `${host}/w/team`,
+      SWAMP_SERVER_URL: undefined,
+      SWAMP_SERVER_TOKEN: undefined,
+      SWAMP_SERVER_TOKEN_FILE: undefined,
+    }, async () => {
+      const rows = await effectiveSettings({
+        active: undefined,
+        markerServerAddress: undefined,
+        markerLogLevel: undefined,
+        markerTelemetryEndpoint: undefined,
+        logLevel: "info",
+        logLevelFlag: undefined,
+        telemetryEndpoint: undefined,
+        telemetryOptOut: undefined,
+        format3: false,
+        credentials: only(workspaceHas ? `${host}/w/team` : "none"),
+        storedCredentials: only(storedFor),
+      });
+      return rows.find(({ key }) => key === "token")?.source;
+    });
+  assertEquals(await source(host, true), "sign-in");
+  assertEquals(await source(host, false), "host sign-in");
+  assertEquals(await source("https://other.example", false), "default");
 });
