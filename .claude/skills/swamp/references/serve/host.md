@@ -78,26 +78,34 @@ Lifecycle triggers fire only while a serve watches the repo. In the repo:
 ```bash
 swamp serve local up       # serve it in the background, and sign you in
 swamp serve local status   # non-zero exit unless healthy; --json for scripts
-swamp serve local down     # stop; --wait lets running work finish first
+swamp serve local down     # wait for running work, then stop; --force cuts it off
 ```
 
 - While it is up, commands in the repo go to the serve and print a `Remote` line
   on stderr (not with `--json`). `--server`, `--profile`, the `SWAMP_*` server
   variables and `.swamp.yaml` still come first. A command that writes the
   datastore and cannot be sent is refused: run `down`, do it, run `up` again.
-- `up` starts the host as a login service. In a container, or to leave no
-  service behind, use `up --no-service`: the host then runs until it is stopped
-  or the computer restarts.
+- `up` starts the host as a login service. On Linux without a user service
+  manager (no `XDG_RUNTIME_DIR`, as for root through `su` or in a container) it
+  starts a background process instead. To leave no service behind, use
+  `up --no-service`: the host then runs until it is stopped or the computer
+  restarts.
 - With no `.swamp/serve.yaml`, `up` writes token sign-in with you as the only
   admin. It never edits an existing one, and refuses auth mode `none`. The host
   renews your sign-in while it runs.
 - It uses the repo's own datastore. A shared one (S3, GCS, a folder outside the
   repo) is refused for now, as is a set `SWAMP_DATASTORE`: unset it.
-- It needs a behavior with a lifecycle, and a `host.yaml` that stays on this
-  computer: loopback, no proxy, no `root:`.
-- `down` names the work it interrupts. An item whose stage was cut off, also by
-  a crash, stays where it was: look at what the stage did, then set its real
-  state with `swamp behavior lifecycle set <item> <state>`.
+- It needs a behavior type with a lifecycle (no item has to exist yet), and a
+  `host.yaml` that stays on this computer: loopback, no proxy, no `root:`.
+- `up` prints what `status` would complain of. The usual one is a missing grant:
+  `swamp access grant create --subject service:lifecycle-trigger --allow signal --on 'workflow:<name>'`.
+- Prefer plain `down`: a stage cut off by `--force` or a crash can do its paid
+  work again. For each interrupted run `down` and `status` say what to do: the
+  next `up` goes on with it (every cut-off step has a guard), or a person uses
+  `swamp workflow recover` (a step has none) or
+  `swamp behavior lifecycle set <item> <state>` (a method's own move was cut
+  off; look at what it did first). In a factory, `@swamp/factory/heal` starts a
+  stage again that does not go on by itself.
 - Never delete the state folder or edit its files to fix it. `status` gives the
   reason; `up` again repairs what it can. If it says the sign-in was refused,
   run `swamp serve host stop`, then `up`, which also stops the host's other
