@@ -44,12 +44,7 @@ function repository(): ProfileRepository & { updates: number } {
   return {
     updates: 0,
     list: () => Promise.resolve(entries),
-    find: (name) =>
-      Promise.resolve(
-        name === "prod"
-          ? Profile.create("prod", { server: SERVER })
-          : undefined,
-      ),
+    find: () => Promise.reject(new Error("unused")),
     update(name, changes) {
       this.updates++;
       return Promise.resolve(Profile.create(name, changes));

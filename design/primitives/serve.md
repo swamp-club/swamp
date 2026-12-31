@@ -1147,6 +1147,10 @@ live in `profiles.yaml` in the swamp config directory and are chosen with
 `--profile` or `SWAMP_PROFILE`. The file holds paths to secrets, never secrets;
 stored sign-ins stay in `servers.json`, keyed by address.
 
+Profiles may share settings through YAML aliases and merge keys. Swamp reads such
+a file and never edits it: `profile set` and `profile rm` refuse, since a change
+to shared settings would move every profile that shares them.
+
 ```yaml
 profiles:
   staging:

@@ -48,17 +48,21 @@ function profileForOrigin(address: string): ActiveProfile | undefined {
  * --profile outranks the variables, one chosen with SWAMP_PROFILE does not
  */
 export function routedServeAddress(): string | undefined {
-  return profileChoseServer()
-    ? getActiveProfile()?.profile.settings.server
-    : variableServeAddress();
+  const own = getActiveProfile()?.profile.settings.server;
+  if (own === undefined) return variableServeAddress();
+  return profileChoseServer() ? own : setServeVariable();
+}
+
+/** an empty variable counts as unset beside a profile, or it would send commands to local */
+function setServeVariable(): string | undefined {
+  return variable("SWAMP_SERVE_URL") ?? variable("SWAMP_SERVER_URL");
 }
 
 /** false when a variable outranks the profile, even one naming the same server */
 function profileChoseServer(): boolean {
   const active = getActiveProfile();
   if (active?.profile.settings.server === undefined) return false;
-  // an empty variable must not send a chosen profile's commands to local
-  return active.selectedBy === "flag" || !variableServeAddress();
+  return active.selectedBy === "flag" || setServeVariable() === undefined;
 }
 
 /**
@@ -151,7 +155,7 @@ function warnWithheldHeaders(address: string): void {
   withheldHeaders().warned = true;
   getSwampLogger(["profile"])
     .warn`SWAMP_SERVE_EXTRA_HEADERS was not sent to ${
-    redactServerUrl(address) ?? "the server"
+    redactServerUrl(address)
   } because --profile chose it; set extraHeadersFile in the profile, or choose it with SWAMP_PROFILE to send the variable`;
 }
 

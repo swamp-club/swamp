@@ -193,7 +193,7 @@ function changesFrom(options: AnyOptions): ProfileChanges {
       throw new UserError(
         `Unknown setting ${JSON.stringify(key)}. Settings: ${
           PROFILE_KEYS.join(", ")
-        }`,
+        }, or the name of the flag that sets one`,
         "unknown_setting",
       );
     }

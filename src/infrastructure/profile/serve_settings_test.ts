@@ -79,9 +79,13 @@ Deno.test("routedServeAddress: every combination follows --profile, SWAMP_SERVE_
       for (const serve of [undefined, "", STAGING]) {
         for (const server of [undefined, LEGACY]) {
           const own = selectedBy === undefined ? undefined : profileServer;
+          // with no profile an empty SWAMP_SERVE_URL still hides SWAMP_SERVER_URL
+          const variable = own === undefined
+            ? serve ?? server
+            : serve || server;
           const ranked = selectedBy === "flag"
-            ? [own, serve ?? server]
-            : [serve === "" ? undefined : serve ?? server, own];
+            ? [own, variable]
+            : [variable, own];
           const expected = ranked.find((value) => value) || undefined;
           await run(
             selectedBy === undefined

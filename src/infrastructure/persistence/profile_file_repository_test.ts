@@ -162,28 +162,62 @@ Deno.test("ProfileFileRepository: a file of comments alone keeps them", async ()
 
 const STAGING = "wss://staging.example:9090";
 
-Deno.test("ProfileFileRepository: what update returns is what a later read finds, however the profile is written", async () => {
+Deno.test("ProfileFileRepository: a file whose profiles share settings is read and never edited", async () => {
   const forms = {
     alias: `  staging: &base\n    server: ${STAGING}\n  prod: *base\n`,
-    merge:
-      `  staging: &base\n    server: ${STAGING}\n    caCert: c\n  prod:\n    <<: *base\n`,
-    anchored:
-      `  prod: &own\n    server: ${STAGING}\n    caCert: c\n  staging: *own\n`,
-    empty: `  prod:\n  staging:\n    server: ${STAGING}\n`,
+    aliased: `  prod: &own\n    server: ${STAGING}\n  staging: *own\n`,
+    merge: `  staging: &base\n    server: ${STAGING}\n  prod:\n    <<: *base\n`,
+    inline:
+      `  staging:\n    server: ${STAGING}\n  prod:\n    <<: {server: ${STAGING}}\n`,
+    value: `  staging:\n    server: &s ${STAGING}\n  prod:\n    server: *s\n`,
   };
+  for (const [form, body] of Object.entries(forms)) {
+    await withDir(async (_dir, repository) => {
+      const text = `profiles:\n${body}`;
+      await Deno.writeTextFile(repository.path, text);
+      for (const name of ["prod", "staging"]) {
+        const settings = (await repository.find(name))?.settings;
+        assertEquals(settings, { server: STAGING }, form);
+      }
+      const edits = [
+        () => repository.update("prod", { server: PROD }),
+        () => repository.update("staging", { caCert: null }),
+        () => repository.update("new", { server: PROD }),
+        () => repository.remove("prod"),
+        () => repository.remove("staging"),
+      ];
+      for (const edit of edits) {
+        const error = await assertRejects(edit, UserError, "by hand", form);
+        assertEquals(error.code, "profiles_shared", form);
+      }
+      assertEquals(await Deno.readTextFile(repository.path), text, form);
+    });
+  }
+});
+
+Deno.test("ProfileFileRepository: what update returns is what a later read finds, and no other profile changes", async () => {
   const edits = [
     { description: "live" },
     { server: PROD },
     { caCert: null, description: "x" },
     { server: null, telemetry: "disabled" as const },
   ];
-  for (const [form, text] of Object.entries(forms)) {
+  for (
+    const body of [
+      `    server: ${STAGING}\n    caCert: c\n`,
+      "",
+      "    # empty\n",
+    ]
+  ) {
     for (const edit of edits) {
       await withDir(async (_dir, repository) => {
-        await Deno.writeTextFile(repository.path, `profiles:\n${text}`);
+        await Deno.writeTextFile(
+          repository.path,
+          `profiles:\n  prod:\n${body}  staging:\n    server: ${STAGING}\n`,
+        );
         const before = (await repository.find("prod"))?.settings;
         const returned = await repository.update("prod", edit);
-        const label = JSON.stringify({ form, edit });
+        const label = JSON.stringify({ body, edit });
         const expected = Object.fromEntries(
           Object.entries({ ...before, ...edit })
             .filter(([, value]) => value !== null),
@@ -194,8 +228,35 @@ Deno.test("ProfileFileRepository: what update returns is what a later read finds
           expected,
           label,
         );
+        assertEquals(
+          (await repository.find("staging"))?.settings,
+          { server: STAGING },
+          label,
+        );
       });
     }
+  }
+});
+
+Deno.test("ProfileFileRepository: update repairs a value typed wrong by hand", async () => {
+  for (const fix of [{ timeoutMs: 5000 }, { timeoutMs: null }]) {
+    await withDir(async (_dir, repository) => {
+      await Deno.writeTextFile(
+        repository.path,
+        `profiles:\n  prod:\n    server: ${PROD}\n    timeoutMs: "5s"\n`,
+      );
+      await assertRejects(() => repository.find("prod"), UserError);
+      await assertRejects(
+        () => repository.update("prod", { description: "x" }),
+        UserError,
+        "timeoutMs",
+      );
+      await repository.update("prod", fix);
+      assertEquals((await repository.find("prod"))?.settings, {
+        server: PROD,
+        ...(fix.timeoutMs === null ? {} : { timeoutMs: 5000 }),
+      });
+    });
   }
 });
 
@@ -208,19 +269,6 @@ Deno.test("ProfileFileRepository: a merge key gives a profile the other's settin
     const profile = await repository.find("p");
     assertEquals(profile?.settings, { server: PROD, timeoutMs: 9 });
     assertEquals(profile?.unknownKeys, []);
-  });
-});
-
-Deno.test("ProfileFileRepository: removing a profile another reuses is refused and writes nothing", async () => {
-  await withDir(async (_dir, repository) => {
-    await Deno.writeTextFile(
-      repository.path,
-      `profiles:\n  base: &b\n    server: ${PROD}\n  p: *b\n`,
-    );
-    const before = await Deno.readTextFile(repository.path);
-    await assertRejects(() => repository.remove("base"), UserError, "reuses");
-    assertEquals(await Deno.readTextFile(repository.path), before);
-    assertEquals(await repository.remove("p"), true);
   });
 });
 

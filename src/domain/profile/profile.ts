@@ -90,7 +90,10 @@ export class Profile {
     parseProfileName(name);
     if (data === null || data === undefined) return new Profile(name, {}, []);
     if (typeof data !== "object" || Array.isArray(data)) {
-      throw refused(name, "it must be a list of settings, such as server: ...");
+      throw refused(
+        name,
+        "it must be a block of settings, such as server: ...",
+      );
     }
     const raw = data as Record<string, unknown>;
     const settings: Record<string, unknown> = {};

@@ -101,9 +101,7 @@ export async function setProfile(
   }
   const removesOnly = Object.values(changes)
     .every((value) => value === undefined || value === null);
-  if (removesOnly && await repository.find(name) === undefined) {
-    throw unknownProfile(name);
-  }
+  if (removesOnly) await showProfile(repository, name, active);
   const profile = await repository.update(name, changes);
   return viewOf({ kind: "valid", profile }, active);
 }
