@@ -37,14 +37,14 @@ import type { DelegationCapability } from "../src/serve/delegation_capability_ch
 import { DelegationLinkService } from "../src/serve/delegation_link_service.ts";
 import type { DelegationRouteDeps } from "../src/serve/delegation_routes.ts";
 import { DelegationStore } from "../src/serve/delegation_store.ts";
+import { createRecordLock } from "../src/serve/deps.ts";
+import { IntegrationStore } from "../src/serve/integration_store.ts";
+import type { FollowerGate } from "../src/serve/follower_requests.ts";
 import {
   bindAuthenticatedConnection,
   type ConnectionContext,
   linkedInitiator,
 } from "../src/serve/handlers/shared.ts";
-import { createRecordLock } from "../src/serve/deps.ts";
-import { IntegrationStore } from "../src/serve/integration_store.ts";
-import type { FollowerGate } from "../src/serve/follower_requests.ts";
 import type { ForwardOptions, LeaderLink } from "../src/serve/leader_link.ts";
 import { createMcpRoute } from "../src/serve/mcp/mcp_route.ts";
 import {
@@ -538,7 +538,6 @@ Deno.test("mcp oauth: an AI app that signed in never counts as an app that the p
     const recordOf = (id: string) => rig.delegations.recordOf(id);
     assert(recordOf(auth.delegation)?.oauth !== undefined);
     assertEquals(linkedIn({ recordOf }), undefined);
-    // the sign-in alone is what keeps it out
     const plain = linkedIn({
       recordOf: (id) => ({ ...recordOf(id)!, oauth: undefined }),
     });

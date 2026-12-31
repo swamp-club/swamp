@@ -59,7 +59,6 @@ import {
 await initializeLogging({});
 
 const FORGED = { app: "forged", link: "forged", consentedAt: "forged" };
-/** the app may run the workflow, and one method on its own */
 const CEILING = Ceiling.parse({
   version: 1,
   ceiling: [
@@ -80,10 +79,8 @@ interface Fixture {
   readonly seen: Seen[];
   readonly ctx: ConnectionContext;
   readonly access: string;
-  /** what a run that the app started must see */
   readonly linked: Seen;
   save(name: string, steps: Step[]): Promise<void>;
-  /** sends one action as the app does, with the person's delegated token */
   act(
     type: string,
     payload: Record<string, unknown>,

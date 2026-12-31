@@ -240,10 +240,9 @@ export interface MethodContext {
   readonly initiatorChecked?: { readonly client: string };
 
   /**
-   * present when an app started exactly this run for the person it names in
-   * initiatedBy, under a link they agreed to. It proves the link, not that they
-   * clicked. Never beside initiatorChecked, in a resumed run or in what this run
-   * starts
+   * an app started exactly this run for the person in initiatedBy, under a link
+   * they agreed to. It proves the link, not a click. Never beside
+   * initiatorChecked, in a resumed run or in what this run starts
    */
   readonly initiatorLinked?: LinkedInitiatorView;
 
