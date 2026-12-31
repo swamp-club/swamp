@@ -533,7 +533,8 @@ Deno.test("mcp oauth: an AI app that signed in never counts as an app that the p
           standingOf: (id: string) => rig.delegations.standingOf(id),
           ...directory,
         },
-      } as ConnectionContext, {});
+        integrationDirectory: { standingOf: () => ({ kind: "active" }) },
+      } as unknown as ConnectionContext, {});
     const recordOf = (id: string) => rig.delegations.recordOf(id);
     assert(recordOf(auth.delegation)?.oauth !== undefined);
     assertEquals(linkedIn({ recordOf }), undefined);

@@ -1970,7 +1970,10 @@ export function checkedInitiator(
 export function linkedInitiator(
   socket: WebSocket,
   principal: Principal | null,
-  ctx: Pick<ConnectionContext, "authConfig" | "delegationDirectory">,
+  ctx: Pick<
+    ConnectionContext,
+    "authConfig" | "delegationDirectory" | "integrationDirectory"
+  >,
   request: Parameters<typeof checkedInitiator>[3],
 ): LinkedInitiator | undefined {
   if (ctx.authConfig.mode === "none" || principal?.kind !== "user") {
@@ -1985,6 +1988,9 @@ export function linkedInitiator(
   if (isAppStartedRun(request.runtimeTags)) return undefined;
   if (request.lockHolderTokens !== undefined) return undefined;
   if (request.lastEvaluated === true) return undefined;
+  if (ctx.integrationDirectory?.standingOf(app.id).kind !== "active") {
+    return undefined;
+  }
   const directory = ctx.delegationDirectory;
   const record = directory?.recordOf(delegation);
   if (

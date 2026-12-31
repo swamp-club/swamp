@@ -146,3 +146,44 @@ Deno.test("initiatorLinked rules: the same files name it, only linkedInitiator m
   const checked = shared.slice(start, shared.indexOf("\n}\n", start));
   assert(start !== -1 && !/linked/i.test(checked));
 });
+
+Deno.test("initiatorLinked rules: what checkedInitiator asks of a request, linkedInitiator asks too", async () => {
+  const shared = await Deno.readTextFile(
+    join(SRC_DIR, "serve/handlers/shared.ts"),
+  );
+  const bodyOf = (name: string) => {
+    const start = shared.indexOf(`export function ${name}(`);
+    assert(start !== -1, name);
+    const end = shared.indexOf("\n}\n", start);
+    return shared.slice(shared.indexOf(" | undefined {\n", start), end);
+  };
+  const checked = bodyOf("checkedInitiator");
+  const linked = bodyOf("linkedInitiator");
+  const asked = [
+    ...checked.matchAll(
+      /\brequest\.\w+|\bctx\.[\w.]+|\bprincipal\?\.\w+|\b(?:is[A-Z]\w*|\w+\.has)\(/g,
+    ),
+  ].map(([text]) => text);
+  assertEquals([...new Set(asked)].sort(), [
+    "ctx.authConfig.mode",
+    "dispatchedSockets.has(",
+    "isAppStartedRun(",
+    "isCeilinged(",
+    "principal?.kind",
+    "request.lastEvaluated",
+    "request.lockHolderTokens",
+    "request.runtimeTags",
+  ]);
+  // a linked app always has a ceiling, so there only the agent is left to ask
+  const same = asked.map((text) =>
+    text === "isCeilinged(" ? "agent !== undefined" : text
+  );
+  for (const text of same) {
+    assert(linked.includes(text), `linkedInitiator does not ask ${text}`);
+  }
+  assertEquals(
+    checked.split("return undefined").length - 1,
+    5,
+    "a new reason to refuse a person's own run is one to refuse an app's",
+  );
+});

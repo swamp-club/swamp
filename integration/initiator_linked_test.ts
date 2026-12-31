@@ -21,6 +21,8 @@ import "../src/domain/models/models.ts";
 import { assert, assertEquals } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { z } from "zod";
+import { Ceiling } from "../src/domain/access/ceiling.ts";
+import type { IntegrationDirectory } from "../src/domain/access/integration_directory.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import {
   type MethodContext,
@@ -47,11 +49,24 @@ import {
   startAndConsent,
   withRig,
 } from "./delegation_link_harness.ts";
-import { createServeCtx, grant, sendRequest } from "./serve_request_harness.ts";
+import {
+  createServeCtx,
+  errorFrame,
+  grant,
+  sendRequest,
+} from "./serve_request_harness.ts";
 
 await initializeLogging({});
 
 const FORGED = { app: "forged", link: "forged", consentedAt: "forged" };
+/** the app may run the workflow, and one method on its own */
+const CEILING = Ceiling.parse({
+  version: 1,
+  ceiling: [
+    { actions: ["read", "run"], resource: "workflow:deploy" },
+    { actions: ["read", "run"], resource: "model:seer" },
+  ],
+});
 const PERSON = { kind: "user", id: "person-1" } as const;
 
 interface Seen {
@@ -145,7 +160,7 @@ async function withLinkedApp(
           Definition.create({ name }),
         );
       }
-      const { pendingId, redeemSecret } = await startAndConsent(rig);
+      const { pendingId, redeemSecret } = await startAndConsent(rig, CEILING);
       const redeemed = await rig.post("redeem", { pendingId, redeemSecret });
       assertEquals(redeemed.status, 200, JSON.stringify(redeemed.body));
       const access = redeemed.body.accessToken as string;
@@ -166,6 +181,7 @@ async function withLinkedApp(
         },
       );
       ctx.delegationDirectory = rig.directory;
+      ctx.integrationDirectory = rig.integrations as IntegrationDirectory;
       const act: Fixture["act"] = async (type, payload) => {
         const response = await handleHttpActionRequest(
           new Request(`http://127.0.0.1${SERVE_ACTION_PATH}`, {
@@ -234,7 +250,7 @@ async function withLinkedApp(
           return (body.data as { runId: string }).runId;
         },
       });
-    });
+    }, { ceiling: CEILING });
   } finally {
     modelRegistry.invalidateType(type);
   }
@@ -254,6 +270,32 @@ linkedTest(
     assertEquals(seen, [linked, linked]);
   },
 );
+
+for (const detached of [true, false]) {
+  linkedTest(
+    `a method that an app runs on its own has it, ${
+      detached ? "with" : "without"
+    } a registry of runs`,
+    async ({ ctx, seen, linked }) => {
+      const frames = await sendRequest(
+        detached ? ctx : { ...ctx, activeRunRegistry: undefined },
+        {
+          type: "model.method.run",
+          id: "direct",
+          payload: { modelIdOrName: "seer", methodName: "look", inputs: {} },
+        },
+        PERSON,
+        {
+          client: "integration:slack-bot",
+          delegation: (linked.linked as { link: string }).link,
+          timeoutMs: 60_000,
+        },
+      );
+      assertEquals(errorFrame(frames), undefined);
+      assertEquals(seen, [linked]);
+    },
+  );
+}
 
 linkedTest(
   "nobody can send it",
