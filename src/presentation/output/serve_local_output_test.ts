@@ -43,6 +43,7 @@ const DOWN: LocalDownEvent = {
   kind: "down",
   name: "shop",
   interrupted: [{ id: "r1", what: "order ship" }],
+  finished: [],
   serviceRemoved: false,
   hostRuns: true,
 };

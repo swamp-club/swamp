@@ -145,9 +145,9 @@ function downText(event: LocalDownEvent): string[] {
         ];
       }
       return [
-        event.waiting
-          ? "Waiting for running work to finish:"
-          : yellow("Interrupting running work:"),
+        event.waiting ? "Waiting for running work to finish:" : yellow(
+          "Stopping while work runs, which has a short while to finish:",
+        ),
         ...runLines(event.runs),
       ];
     case "down":
@@ -155,10 +155,14 @@ function downText(event: LocalDownEvent): string[] {
         `${green("✓")} Stopped serving ${
           bold(one(event.name))
         }; this repo's commands run here again.`,
+        ...(event.finished.length > 0
+          ? ["Finished first:", ...runLines(event.finished)]
+          : []),
         ...(event.interrupted.length > 0
           ? [
-            "Interrupted:",
+            yellow("Interrupted:"),
             ...runLines(event.interrupted),
+            "An item whose stage was cut off stays in its state, and its stage is not run again until you say which state it is really in: swamp behavior lifecycle set <item> <state>",
             dim(
               "A terminal still waiting for one of these tries to reconnect for up to two minutes, then gives up.",
             ),

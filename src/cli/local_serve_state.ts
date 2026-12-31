@@ -38,13 +38,24 @@ import { LocalServeMarkFileRepository } from "../infrastructure/persistence/loca
 import {
   getSwampConfigDir,
   getSwampDataDir,
+  swampPath,
 } from "../infrastructure/persistence/paths.ts";
+import { RunTrackerStore } from "../infrastructure/persistence/run_tracker_store.ts";
 import { WorkspaceRegistryFileRepository } from "../infrastructure/persistence/workspace_registry_file_repository.ts";
 import { findCurrentWorkspace } from "../libswamp/workspace/current_workspace.ts";
 import { realPathOrSelf } from "../libswamp/workspace/workspace_store.ts";
 import { hostLayout } from "../serve/host/host_layout.ts";
 import { readHostStatusRecord } from "../serve/host/host_status.ts";
-import type { LocalDownDeps } from "../serve/host/local_down_runner.ts";
+import { processExists } from "../serve/serve_pid_file.ts";
+import type { ActiveRun } from "../domain/models/active_run.ts";
+import { isDirectRun } from "../domain/models/model_output.ts";
+import { createDefinitionId } from "../domain/definitions/definition.ts";
+import { ModelType } from "../domain/models/model_type.ts";
+import { requireInitializedRepoReadOnly } from "./repo_context.ts";
+import type {
+  LocalDownDeps,
+  LocalRun,
+} from "../serve/host/local_down_runner.ts";
 import { ROOT_WORKSPACE_NAME } from "../serve/host/root_workspace.ts";
 import type {
   DoctorExtensionsResponse,
@@ -107,30 +118,59 @@ export function localServeState(repoDir: string) {
   };
 }
 
+async function namedRuns(
+  folder: string,
+  runs: readonly ActiveRun[],
+): Promise<LocalRun[]> {
+  const { repoContext } = await requireInitializedRepoReadOnly({
+    repoDir: folder,
+    outputMode: "json",
+  });
+  return await Promise.all(runs.map(async (run) => {
+    const { id, modelType, definitionId, methodName, workflowName } = run;
+    if (modelType === null || definitionId === null) {
+      return { id, what: workflowName ?? methodName ?? "a run" };
+    }
+    const definition = await repoContext.definitionRepo.findById(
+      ModelType.create(modelType),
+      createDefinitionId(definitionId),
+    );
+    return { id, what: `${definition?.name ?? modelType} ${methodName}` };
+  }));
+}
+
 export function createLocalDownDeps(repoDir: string): LocalDownDeps {
   const state = localServeState(repoDir);
   const { stateDir, marks, wantedFiles } = state;
-  const addressOf = async (name: string) => {
-    const record = await state.hostRecord();
-    return record.kind === "found"
-      ? workspaceAddress(record.record.address, name)
-      : null;
+  const readTracker = async <T>(read: (tracker: RunTrackerStore) => T) => {
+    const tracker = RunTrackerStore.fromSwampDir(
+      swampPath(await state.folder()),
+    );
+    try {
+      return read(tracker);
+    } finally {
+      tracker.close();
+    }
   };
   return {
     ...state,
-    runs: async (name) => {
-      const address = await addressOf(name);
-      if (address === null) return null;
-      try {
-        return (await readHealth(address)).activeRuns.map((run) => ({
-          id: run.runId,
-          what: run.methodName === undefined
-            ? run.resourceName
-            : `${run.resourceName} ${run.methodName}`,
-        }));
-      } catch {
-        return null;
-      }
+    completed: (ids) =>
+      readTracker((tracker) =>
+        new Set(
+          ids.filter((id) => tracker.findById(id)?.status === "completed"),
+        )
+      ),
+    // from the tracker, since the serve's own report has another id for a run a trigger started
+    runs: async () => {
+      const rows = await readTracker((tracker) =>
+        tracker.findAllRunning().filter((run) =>
+          processExists(run.pid) &&
+          (run.runKind !== "model_method" || isDirectRun(run.triggeredBy))
+        )
+      );
+      return rows.length === 0
+        ? []
+        : await namedRuns(await state.folder(), rows);
     },
     suspend: async (address, name) => {
       await sendWorkspaceRequest<WorkspaceChangeResponse>(

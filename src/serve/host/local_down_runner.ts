@@ -35,6 +35,10 @@ export interface LocalRun {
 }
 
 export interface LocalDownDeps {
+  /** the ids of those that completed, read once their serve has stopped */
+  readonly completed: (
+    ids: readonly string[],
+  ) => Promise<ReadonlySet<string>>;
   readonly name: () => Promise<string | null>;
   readonly mark: (name: string) => Promise<LocalServeMark | null>;
   readonly wanted: (name: string) => Promise<HostedWorkspace | null>;
@@ -67,6 +71,8 @@ export type LocalDownEvent =
     readonly kind: "down";
     readonly name: string;
     readonly interrupted: readonly LocalRun[];
+    /** ran when the stop began and still completed */
+    readonly finished: readonly LocalRun[];
     readonly serviceRemoved: boolean;
     readonly hostRuns: boolean;
   };
@@ -88,6 +94,7 @@ export async function* runLocalDown(
     : null;
   const active = (await deps.wanted(name))?.wanted === "active";
   let interrupted: readonly LocalRun[] = [];
+  let finished: readonly LocalRun[] = [];
   if (active && address === null) {
     await deps.suspendOffline(name);
   } else if (active && address !== null) {
@@ -101,7 +108,11 @@ export async function* runLocalDown(
     }
     await deps.suspend(address, name);
     await waitStopped(name, deps);
-    interrupted = runs ?? [];
+    if (runs !== null && runs.length > 0) {
+      const completed = await deps.completed(runs.map((run) => run.id));
+      finished = runs.filter((run) => completed.has(run.id));
+      interrupted = runs.filter((run) => !completed.has(run.id));
+    }
   }
   let serviceRemoved = false;
   if (mark.installedService && !await deps.keepService(name)) {
@@ -113,6 +124,7 @@ export async function* runLocalDown(
     kind: "down",
     name,
     interrupted,
+    finished,
     serviceRemoved,
     hostRuns: address !== null && !serviceRemoved,
   };

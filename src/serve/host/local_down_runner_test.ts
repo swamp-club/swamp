@@ -39,6 +39,7 @@ class World {
   runs: LocalRun[] | null = [];
   /** how many looks a suspended serve is still draining */
   drains = 2;
+  completed: string[] = [];
   otherRepoServed = false;
   clock = 0;
   did: string[] = [];
@@ -60,6 +61,10 @@ class World {
           record: { address: "http://127.0.0.1:8080" },
         } as unknown as HostRecordView),
       runs: () => Promise.resolve(this.runs),
+      completed: (ids) =>
+        Promise.resolve(
+          new Set(ids.filter((id) => this.completed.includes(id))),
+        ),
       suspend: () => suspend("suspend"),
       suspendOffline: () => suspend("suspend-offline"),
       status: () =>
@@ -101,6 +106,7 @@ const DOWN = {
   kind: "down",
   name: "shop",
   interrupted: [],
+  finished: [],
   serviceRemoved: false,
   hostRuns: true,
 } as const;
@@ -114,8 +120,14 @@ Deno.test("runLocalDown: unmarks only once the serve has stopped, and again does
 
 Deno.test("runLocalDown: names what it interrupts, and with wait interrupts nothing", async () => {
   const cut = new World();
-  cut.runs = [RUN];
-  assertEquals(await cut.down(), { ...DOWN, interrupted: [RUN] });
+  const other = { id: "r2", what: "order pack" };
+  cut.runs = [RUN, other];
+  cut.completed = ["r2"];
+  assertEquals(await cut.down(), {
+    ...DOWN,
+    interrupted: [RUN],
+    finished: [other],
+  });
   const waited = new World();
   waited.runs = [RUN];
   assertEquals(await waited.down(true), DOWN);
