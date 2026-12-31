@@ -27,6 +27,7 @@ import { realPathOrSelf } from "../libswamp/workspace/workspace_store.ts";
 import {
   ensureLocalSignIn,
   type LocalSignInOutcome,
+  type RootTokens,
 } from "../serve/host/local_sign_in.ts";
 import {
   rootTokenCommands,
@@ -47,6 +48,8 @@ export interface RootSignInOptions {
   readonly childEnv: Readonly<Record<string, string>>;
   readonly cwd: string;
   readonly logger: Pick<Logger, "warn">;
+  /** for tests: runs swamp access token when absent */
+  readonly tokens?: (target: RootTokenTarget) => RootTokens;
 }
 
 /** the mark of a root that swamp serve local up made, or null for any other root */
@@ -79,10 +82,11 @@ export async function ensureRootSignIn(
   try {
     const credentials = new FileServerCredentialRepository({ fileOnly: true });
     const outcome = await ensureLocalSignIn(address, username, {
-      tokens: rootTokenCommands(options.target, {
-        env: options.childEnv,
-        cwd: options.cwd,
-      }),
+      tokens: options.tokens?.(options.target) ??
+        rootTokenCommands(options.target, {
+          env: options.childEnv,
+          cwd: options.cwd,
+        }),
       listProvesStored: options.target.kind === "server",
       stored: () => credentials.get(address),
       store: (credential) => credentials.save(credential),

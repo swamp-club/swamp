@@ -39,6 +39,7 @@ const isoTime = z.union([z.string().min(1), z.date()]).transform((value) =>
   value instanceof Date ? value.toISOString() : value
 );
 
+// a field a newer swamp wrote is ignored, so its mark still routes
 const MarkSchema = z.object({
   folder: z.string().min(1),
   installedService: z.boolean(),
@@ -48,7 +49,7 @@ const MarkSchema = z.object({
     expiresAt: isoTime,
   }).strict()
     .optional(),
-}).strict();
+});
 
 export type LocalServeMarkRead =
   | { readonly kind: "found"; readonly mark: LocalServeMark }

@@ -289,9 +289,9 @@ export class LifecycleTriggerService {
     await this.tick();
   }
 
-  /** whether it knows the behaviors it watches; false until the first look after taking the lead */
-  get looked(): boolean {
-    return this.#built;
+  /** the types with triggers at its last look; null until the first one after taking the lead */
+  get watchedTypes(): ReadonlySet<string> | null {
+    return this.#built ? this.#declarations.types : null;
   }
 
   /** a transition this serve recorded: the behavior is observed on the next tick */

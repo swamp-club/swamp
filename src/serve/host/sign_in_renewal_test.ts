@@ -51,21 +51,25 @@ for (
 Deno.test("startSignInRenewal: a failed renewal is reported and tried again, and stopping waits for one", async () => {
   const third = Promise.withResolvers<void>();
   let tries = 0;
-  let finished = 0;
+  const release = Promise.withResolvers<void>();
+  let finished = false;
   const warned: unknown[] = [];
   const stop = startSignInRenewal({
     signIn: () => Promise.resolve(DATES),
     renew: async () => {
       if (++tries < 3) throw new Error("offline");
       third.resolve();
-      await new Promise((done) => setTimeout(done, 20));
-      finished = tries;
+      await release.promise;
+      finished = true;
     },
     now: () => new Date("2026-01-25"),
     warn: (error) => warned.push(error),
   }, 1);
   await third.promise;
-  await stop();
-  assertEquals(finished, tries);
+  const stopped = stop();
+  assertEquals(finished, false);
+  release.resolve();
+  await stopped;
+  assertEquals(finished, true);
   assertEquals(warned.length, 2);
 });

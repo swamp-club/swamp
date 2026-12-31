@@ -40,12 +40,20 @@ import {
 import { hasSystemctl } from "../infrastructure/daemon/has_systemctl.ts";
 import { v3WriterLeaseHolder } from "../infrastructure/datastore_v3/v3_writer_lock.ts";
 import { AuthRepository } from "../infrastructure/persistence/auth_repository.ts";
-import { acquireHostStateLock } from "../infrastructure/persistence/host_state_lock.ts";
+import {
+  acquireHostStateLock,
+  HOST_LOCK_RETRY_MS,
+} from "../infrastructure/persistence/host_state_lock.ts";
 import { HostedWorkspaceFileRepository } from "../infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { readHostedWorkspaceStatus } from "../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { LocalServeMarkFileRepository } from "../infrastructure/persistence/local_serve_mark_file.ts";
 import { RepoMarkerRepository } from "../infrastructure/persistence/repo_marker_repository.ts";
 import { FileServerCredentialRepository } from "../infrastructure/persistence/server_credential_repository.ts";
+import { swampPath } from "../infrastructure/persistence/paths.ts";
+import {
+  readProcessCommand,
+  readProcessStartTime,
+} from "../infrastructure/process/process_kill.ts";
 import { WorkspaceRegistryFileRepository } from "../infrastructure/persistence/workspace_registry_file_repository.ts";
 import { tryWorkspaceOwnerLock } from "../infrastructure/persistence/workspace_owner_lock.ts";
 import { VERSION } from "../infrastructure/runtime/build_info.ts";
@@ -61,6 +69,11 @@ import { startDetachedHost } from "../serve/host/detached_host_launcher.ts";
 import { findHost } from "../serve/host/host_finder.ts";
 import { HostConfig, isWithin } from "../serve/host/host_config.ts";
 import { DEFAULT_HOST_YAML } from "../serve/host/default_host_yaml.ts";
+import { refuseHostConfig } from "../serve/host/local_host_config.ts";
+import {
+  pidFileNamesAnotherServe,
+  processExists,
+} from "../serve/serve_pid_file.ts";
 import type { HealthSnapshot } from "../serve/health_collector.ts";
 import { hostLayout, readHostYamlFile } from "../serve/host/host_layout.ts";
 import { checkHostConfig } from "../serve/host/serve_host.ts";
@@ -190,26 +203,6 @@ export async function writeTokenServeConfig(
   }
 }
 
-/** the sign-in is this user's alone, and only a listener on this computer keeps the serve so */
-function refuseHostConfig(config: HostConfig): void {
-  if (config.root !== null) {
-    throw markErrorPaths(
-      new UserError(
-        `${config.source} sets root: ${config.root}, and a host with a root of its own takes no repo from ${LOCAL_UP_COMMAND}. Remove root: from it and restart the host, or use that host's own swamp serve workspace commands.`,
-      ),
-      [config.root],
-    );
-  }
-  if (
-    config.offLoopback || config.trustProxy ||
-    config.allowUnauthenticatedBehindProxy || config.noAuthRefusal() !== null
-  ) {
-    throw new UserError(
-      `${config.source} makes the serve host reachable from outside this computer (its listen.host, address or trust-proxy), and ${LOCAL_UP_COMMAND} is for this computer alone. Use that host's swamp serve workspace commands instead.`,
-    );
-  }
-}
-
 export async function readLocalRepo(repoDir: string): Promise<LocalRepoFacts> {
   const folder = await Deno.realPath(resolve(repoDir));
   const marker = await new RepoMarkerRepository().read(
@@ -293,7 +286,7 @@ export async function lifecyclesOf(folder: string): Promise<RepoLifecycles> {
 /** the serve that holds the repo's datastore for its whole life, if one does */
 async function servedNow(folder: string): Promise<boolean> {
   const resolution = await resolveDatastoreForRepo(folder);
-  if (resolution.engine !== "v3") return false;
+  if (resolution.engine !== "v3") return await servePidAlive(folder);
   const holder = await v3WriterLeaseHolder(
     (await v3LocationOf(resolution)).path,
   );
@@ -316,6 +309,19 @@ export async function readHealth(address: string): Promise<HealthSnapshot> {
     throw new Error(`it answered ${response.status} to a health request`);
   }
   return await response.json() as HealthSnapshot;
+}
+
+/** a format 2 datastore has no writer lease, so a serve is known by its pid file, which one in a terminal does not write */
+async function servePidAlive(folder: string): Promise<boolean> {
+  return await pidFileNamesAnotherServe(
+    swampPath(folder, "serve.pid"),
+    Deno.pid,
+    {
+      processExists,
+      startTime: (pid) => readProcessStartTime(pid),
+      command: (pid) => readProcessCommand(pid),
+    },
+  );
 }
 
 async function rootAnswers(address: string): Promise<boolean> {
@@ -394,7 +400,9 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
       const record = await finder.readHostRecord();
       if (record.kind === "found" && record.liveness === "live") return null;
       try {
-        return await acquireHostStateLock(stateDir);
+        return await acquireHostStateLock(stateDir, {
+          retryMs: HOST_LOCK_RETRY_MS,
+        });
       } catch (error) {
         if (
           userErrorCode(error) !== "host_state_locked" || Date.now() >= until

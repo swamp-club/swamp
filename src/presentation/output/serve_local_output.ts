@@ -143,7 +143,13 @@ function downText(event: LocalDownEvent): string[] {
           bold(one(event.name))
         }; this repo's commands run here again.`,
         ...(event.interrupted.length > 0
-          ? ["Interrupted:", ...runLines(event.interrupted)]
+          ? [
+            "Interrupted:",
+            ...runLines(event.interrupted),
+            dim(
+              "A terminal still waiting for one of these tries to reconnect for up to two minutes, then gives up.",
+            ),
+          ]
           : []),
         ...(event.serviceRemoved
           ? [

@@ -39,6 +39,7 @@ export function hostSignIns(options: {
   readonly childEnv: Readonly<Record<string, string>>;
   readonly cwd: string;
   readonly logger: Pick<Logger, "warn">;
+  readonly tokens?: RootSignInOptions["tokens"];
 }): HostSignIns {
   const { config: { stateDir, address }, logger } = options;
   const warn = (error: unknown) =>
@@ -60,6 +61,7 @@ export function hostSignIns(options: {
       childEnv: options.childEnv,
       cwd: options.cwd,
       logger,
+      tokens: options.tokens,
     });
   };
   return {

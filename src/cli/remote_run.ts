@@ -161,12 +161,7 @@ export function resetImplicitServeRouting(): void {
   remoteRunState().implicitServeRouting = true;
 }
 
-/**
- * precedence: flag > --profile > SWAMP_SERVE_URL > SWAMP_SERVER_URL >
- * SWAMP_PROFILE > .swamp.yaml serverAddress > the repo's local serve; a
- * command running locally with serve as its datastore upstream reads only the
- * first and the last
- */
+/** the first set of: flag, --profile, SWAMP_SERVE_URL, SWAMP_SERVER_URL, SWAMP_PROFILE, serverAddress, local serve */
 export function resolveServeUrl(
   flagValue: string | undefined,
   markerValue?: string,
