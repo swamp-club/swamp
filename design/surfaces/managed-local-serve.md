@@ -140,11 +140,10 @@ cuts off what is left.
 step of another started. It reads the run tracker after the stop, so a run that
 finished, failed or was cancelled during the drain is said to have done so.
 
-The host keeps running for other repos. The
-login service is removed only when `up` installed it and no other workspace is
-wanted active. With no host running, `down` suspends in the host's place, under
-the host's lock. `serve.yaml` stays, so a plain `swamp serve` asks for a sign-in
-from then on.
+The host keeps running for other repos. The login service is removed only when
+`up` installed it and no other workspace is wanted active. With no host running,
+`down` suspends in the host's place, under the host's lock. `serve.yaml` stays,
+so a plain `swamp serve` asks for a sign-in from then on.
 
 ## Interrupted runs
 
