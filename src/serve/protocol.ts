@@ -3120,6 +3120,8 @@ export type ServerMessage =
       gitSha: string;
       /** the repo's registered workspace name; absent when it is not registered */
       workspaceName?: string;
+      /** the datastore's namespace, "" with none; absent on older servers */
+      namespace?: string;
       capabilities?: string[];
     };
   }

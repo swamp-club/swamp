@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { resolveMarkerNamespace } from "./resolve_datastore.ts";
 import { isGuidedFlowEnabled } from "../domain/start/guided_flow_gate.ts";
 import { renderWelcome, shouldShowWelcome } from "./welcome.ts";
 import { isBehaviorGroupWord, MODEL_GROUP_WORD } from "./behavior_twin.ts";
@@ -99,6 +100,7 @@ import { registerCompletionTypes } from "./completion_types.ts";
 import { isTransientError } from "../infrastructure/persistence/io_errors.ts";
 import {
   profileRoutesPastUpstream,
+  setCheckoutNamespace,
   setImplicitServeRouting,
   setMarkerServerAddress,
   setRemoteIndicatorMode,
@@ -3009,6 +3011,12 @@ async function runInvocation(
     }
   }
   setMarkerServerAddress(marker?.serverAddress);
+  const markerDatastore = marker?.datastore;
+  setCheckoutNamespace(
+    markerDatastore?.namespace === undefined || startupRepoDir === undefined
+      ? undefined
+      : () => resolveMarkerNamespace(markerDatastore, startupRepoDir),
+  );
   // a v3 checkout written through serve runs its data-plane commands here with
   // serve as upstream: only an explicit --server sends them to serve
   setImplicitServeRouting(!runsLocallyWithServeUpstream(marker, commandInfo));

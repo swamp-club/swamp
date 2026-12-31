@@ -17,6 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  namespaceMismatchText,
+  namespaceNoteText,
+  type NamespacePair,
+  reportedNamespace,
+  serveNamespaceVerdict,
+} from "../domain/datastore/serve_namespace.ts";
+import { HOST_FOLDER_REQUESTS } from "../serve/follower_requests.ts";
 import { Utf8DecoderStream } from "../domain/utf8_stream_decoder.ts";
 import {
   ServerVersionReplySchema,
@@ -124,11 +132,21 @@ const remoteRunState = processRuntimeSlot<{
    */
   implicitServeRouting: boolean;
   remoteIndicatorSilent: boolean;
+  jsonOutput: boolean;
+  /** --server or --profile named the server for this command */
+  serverFlagGiven: boolean;
+  /** undefined for a checkout without a namespace, which is never checked */
+  checkoutNamespace: (() => Promise<string | undefined>) | undefined;
+  namespaceChecks: Map<string, Promise<void>>;
   reattachBudgetMsForTesting: number | undefined;
 }>(() => ({
   cachedMarkerServerAddress: undefined,
   implicitServeRouting: true,
   remoteIndicatorSilent: false,
+  jsonOutput: false,
+  serverFlagGiven: false,
+  checkoutNamespace: undefined,
+  namespaceChecks: new Map(),
   reattachBudgetMsForTesting: undefined,
 }));
 
@@ -245,11 +263,106 @@ export function setRemoteIndicatorMode(
   mode: OutputMode,
   explicitServer: boolean,
 ): void {
-  remoteRunState().remoteIndicatorSilent = mode === "json" && !explicitServer;
+  const state = remoteRunState();
+  state.remoteIndicatorSilent = mode === "json" && !explicitServer;
+  state.jsonOutput = mode === "json";
+  state.serverFlagGiven = explicitServer;
 }
 
 export function resetRemoteIndicatorMode(): void {
-  remoteRunState().remoteIndicatorSilent = false;
+  setRemoteIndicatorMode("log", false);
+}
+
+/** read only once a command is about to go to serve */
+export function setCheckoutNamespace(
+  read: (() => Promise<string | undefined>) | undefined,
+): void {
+  const state = remoteRunState();
+  state.checkoutNamespace = read;
+  state.namespaceChecks.clear();
+}
+
+function serverComesFromMarker(server: string): boolean {
+  const { serverFlagGiven, cachedMarkerServerAddress } = remoteRunState();
+  return !serverFlagGiven && routedServeAddress() === undefined &&
+    cachedMarkerServerAddress !== undefined &&
+    toHttpUrl(server) === toHttpUrl(cachedMarkerServerAddress);
+}
+
+// a host's folder has its own namespace, and server.version is the question
+function skipsNamespaceCheck(requestType: string): boolean {
+  return requestType === "server.version" ||
+    HOST_FOLDER_REQUESTS.has(requestType);
+}
+
+const NAMESPACE_NOTE_TIMEOUT_MS = 5_000;
+
+/** before a request is sent, since serve does not look at the checkout's own */
+async function checkServeNamespace(
+  options: RequestResponseOptions,
+  requestType: string,
+): Promise<void> {
+  const { checkoutNamespace, namespaceChecks } = remoteRunState();
+  if (checkoutNamespace === undefined || skipsNamespaceCheck(requestType)) {
+    return;
+  }
+  const key = toHttpUrl(options.server);
+  let check = namespaceChecks.get(key);
+  if (check === undefined) {
+    check = compareWithServe(options, checkoutNamespace);
+    namespaceChecks.set(key, check);
+  }
+  try {
+    await check;
+  } catch (error) {
+    // a failed check settles nothing, so the next request asks again
+    if (namespaceChecks.get(key) === check) namespaceChecks.delete(key);
+    throw error;
+  }
+}
+
+async function compareWithServe(
+  options: RequestResponseOptions,
+  checkoutNamespace: () => Promise<string | undefined>,
+): Promise<void> {
+  const fromMarker = serverComesFromMarker(options.server);
+  let pair: NamespacePair;
+  try {
+    const checkout = await checkoutNamespace() ?? "";
+    const reply = await requestServerResponse<{ namespace?: string }>(
+      {
+        ...options,
+        onPart: undefined,
+        remoteIndicator: false,
+        // only a line depends on it, so the command does its own waiting
+        ...(fromMarker ? {} : {
+          restartRetryBudgetMs: 0,
+          timeoutMs: NAMESPACE_NOTE_TIMEOUT_MS,
+          log: () => {},
+        }),
+      },
+      { type: "server.version" },
+      ServerVersionReplySchema,
+    );
+    pair = { checkout, serve: reportedNamespace(reply.namespace) };
+  } catch (error) {
+    // unchecked, the command could write to another namespace without a word
+    if (fromMarker) throw error;
+    logger.debug`Could not compare the namespaces: ${error}`;
+    return;
+  }
+  const shown = redactServerUrl(options.server) ?? "(invalid URL)";
+  switch (serveNamespaceVerdict(pair, fromMarker ? "checkout" : "user")) {
+    case "refuse":
+      throw new UserError(
+        `${namespaceMismatchText(shown, pair)} Nothing was changed.`,
+        "serve_namespace_mismatch",
+      );
+    case "note":
+      if (!remoteRunState().jsonOutput) {
+        console.error(namespaceNoteText(shown, pair));
+      }
+  }
 }
 
 export function writeRemoteIndicator(serverUrl: string): void {
@@ -1470,7 +1583,10 @@ async function receiveServerParts<T>(
   options: RequestResponseOptions,
   request: { type: string; id?: string; payload?: unknown },
 ): Promise<ServerReplyInParts<T>> {
-  if (options.remoteIndicator !== false) writeRemoteIndicator(options.server);
+  if (options.remoteIndicator !== false) {
+    writeRemoteIndicator(options.server);
+    await checkServeNamespace(options, request.type);
+  }
   const window = new RetryWindow(
     options.restartRetryBudgetMs ?? RESTART_RETRY_BUDGET_MS,
     options,
@@ -1912,6 +2028,7 @@ export async function* streamServerResponse<T extends { done?: boolean }>(
   request: { type: string; id?: string; payload?: unknown },
 ): AsyncGenerator<T> {
   writeRemoteIndicator(options.server);
+  await checkServeNamespace(options, request.type);
   const baseUrl = toWebSocketUrl(options.server);
   const extraHeaders = options.headers ?? extraHeadersFor(options.server);
   const headers: Record<string, string> = { ...extraHeaders };
@@ -3254,6 +3371,15 @@ async function* followServerRun(
   stop: RunStop,
 ): AsyncIterable<{ kind: string; [key: string]: unknown }> {
   writeRemoteIndicator(options.server);
+  await checkServeNamespace({
+    server: options.server,
+    token: options.token,
+    signal: options.signal,
+    headers: options.headers,
+    caCerts: options.caCerts,
+    createSocket: options.createSocket,
+    sleep: options.sleep,
+  }, request.type);
   const state: FollowState = {
     runId: undefined,
     lastSeq: 0,

@@ -25,6 +25,7 @@ import {
   RENAMED_DATASTORE_TYPES,
   resolveConfigTierPath,
   resolveDatastoreConfig,
+  resolveMarkerNamespace,
   resolveRepoId,
   resolveSetupConfigExpressions,
 } from "./resolve_datastore.ts";
@@ -1480,5 +1481,15 @@ Deno.test("checkUnmigratedNamespaceData: ignores run logs only in the checkout's
       );
     assertEquals(await check(own), []);
     assertEquals(await check(elsewhere), ["workflow-runs"]);
+  });
+});
+
+Deno.test("resolveMarkerNamespace: reads a plain name, an expression, and none", async () => {
+  await withMockedEnv({ SWAMP_TEST_MARKER_NS: "team-a" }, async () => {
+    const read = (namespace?: string) =>
+      resolveMarkerNamespace({ type: "filesystem", namespace }, "/tmp/test");
+    assertEquals(await read("team-b"), "team-b");
+    assertEquals(await read("${{ env.SWAMP_TEST_MARKER_NS }}"), "team-a");
+    assertEquals(await read(), undefined);
   });
 });

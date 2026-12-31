@@ -1198,6 +1198,7 @@ function makeCtx(
     authConfig,
     repoContext: stubRepoContext,
     repoDir,
+    datastoreConfig: { type: "filesystem", path: repoDir },
   };
   if (authConfig.mode !== "none") {
     (ctx as Record<string, unknown>).policySnapshotLoader =
@@ -5780,9 +5781,11 @@ Deno.test("handleMessage: server.version lists its capabilities", async () => {
 
 async function versionReply(
   workspaceName?: string,
+  namespace?: string,
 ): Promise<{ payload: Record<string, unknown> }> {
   using ctx = {
     ...makeCtx(modeTokenConfig, []),
+    datastoreConfig: { type: "filesystem", path: "/unused", namespace },
     ...(workspaceName !== undefined ? { workspaceName } : {}),
     auditEmitter: { emit: () => {} },
   } as unknown as ConnectionContext & Disposable;
@@ -5804,6 +5807,12 @@ Deno.test("handleMessage: server.version names the repo's registered workspace",
 
 Deno.test("handleMessage: server.version from an unregistered repo has no workspaceName", async () => {
   assert(!("workspaceName" in (await versionReply()).payload));
+});
+
+Deno.test("handleMessage: server.version names the datastore's namespace, and an empty one when it has none (swamp-club#6714)", async () => {
+  const named = await versionReply(undefined, "team-b");
+  assertEquals(named.payload.namespace, "team-b");
+  assertEquals((await versionReply()).payload.namespace, "");
 });
 
 function tracedCtx(lagMs?: number): ConnectionContext & Disposable {

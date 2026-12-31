@@ -576,6 +576,28 @@ same directory the solo namespace's records of that subdirectory would be
 written to. "v3 read model" below says how the read model keeps the two apart
 (swamp-club#3691).
 
+#### A checkout set to another namespace than its serve
+
+A serve uses one namespace. A checkout's own namespace is `datastore.namespace`
+in its `.swamp.yaml`; a checkout without one is never checked. When the two
+differ (swamp-club#6714):
+
+- **A v3 checkout that writes through serve** is refused by serve's datastore
+  API: a 404 whose message, "No such datastore namespace", never changes,
+  because released clients compare it. The body's `namespace` field names
+  serve's own, and the client words the error from it.
+- **A checkout whose `serverAddress` names the server** is refused by the CLI
+  before the request is sent, reads included. If serve cannot be asked, the
+  command fails.
+- **A server the user names** (`--server`, `--profile` or an environment
+  variable) runs the command in serve's namespace, and one line on stderr says
+  so. `--json` leaves the line out.
+
+The CLI learns serve's namespace from the `namespace` field of the
+`server.version` reply (`checkServeNamespace` in `src/cli/remote_run.ts`; the
+rule is `serveNamespaceVerdict` in `src/domain/datastore/serve_namespace.ts`).
+An older serve does not send it, and the command runs as before.
+
 #### Reserved namespace names
 
 Because a namespace is the outermost segment, one named after a layout directory

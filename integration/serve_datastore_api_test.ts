@@ -45,6 +45,7 @@ import {
   VouchBudget,
 } from "../src/serve/datastore_api.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
+import { NO_SUCH_NAMESPACE } from "../src/domain/datastore_v3/serve_upstream.ts";
 import { matchDatastoreRoute } from "../src/serve/datastore_routes.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import { partitionOf } from "../src/domain/datastore_v3/partition_key.ts";
@@ -3043,6 +3044,31 @@ Deno.test({
       );
       assertEquals(refused.status, 403);
       assertEquals(refused.json.reason, "version-out-of-range");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: another namespace is refused with the text released clients compare, and serve's own beside it (swamp-club#6714)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    assertEquals(NO_SUCH_NAMESPACE, "No such datastore namespace");
+    await withServer(writer(), async (server) => {
+      const url = partitionPath(server).replace(
+        /\/datastore\/[^/]+\//,
+        "/datastore/team-other/",
+      );
+      const response = await server.handle(
+        new Request(url, { headers: { authorization: "Bearer alice-token" } }),
+      );
+      assertEquals(response.status, 404);
+      assertEquals(await response.json(), {
+        code: "not_found",
+        message: "No such datastore namespace",
+        namespace: server.v3.namespace,
+      });
     });
   },
 });

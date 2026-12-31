@@ -1644,6 +1644,8 @@ export interface ServerVersionReply {
   gitSha: string;
   /** The repo's registered workspace name; absent when it is not registered. */
   workspaceName?: string;
+  /** The datastore's namespace, "" with none; absent on older servers. */
+  namespace?: string;
   /** Optional request features this server honours; absent on older servers. */
   capabilities?: string[];
 }

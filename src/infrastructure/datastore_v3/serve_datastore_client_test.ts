@@ -90,6 +90,7 @@ import {
   ServeAuthFailedError,
   ServeLeaseLapsedLatch,
   ServeLeaseLapsedRequestError,
+  ServeNamespaceError,
   ServePartitionUnreadableError,
   ServePreconditionFailedError,
   ServeRateLimitedError,
@@ -3273,4 +3274,32 @@ Deno.test("ServeDatastoreClient: serve has answered the command once any reply a
   } finally {
     clearServeUnreachableLatches();
   }
+});
+
+Deno.test("ServeDatastoreClient: a wrong namespace is worded for the user, with serve's own when it names it (swamp-club#6714)", async () => {
+  const errorOf = async (namespace: string | undefined, body: object) => {
+    const { client } = clientWith(
+      () =>
+        Response.json({
+          code: "not_found",
+          message: NO_SUCH_NAMESPACE,
+          ...body,
+        }, { status: 404 }),
+      { namespace },
+    );
+    return await assertRejects(
+      () => client.partitionCommits(modelPartition(), 0, signal()),
+      ServeNamespaceError,
+    );
+  };
+  assertStringIncludes(
+    (await errorOf("team-a", { namespace: "team-b" })).message,
+    "set to namespace team-a, but the serve at " + BASE +
+      " uses namespace team-b.",
+  );
+  assertStringIncludes(
+    (await errorOf(undefined, {})).message,
+    "set to no namespace, but the serve at " + BASE +
+      " uses another namespace.",
+  );
 });

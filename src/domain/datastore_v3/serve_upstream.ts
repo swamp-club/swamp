@@ -20,7 +20,10 @@
 import { UserError } from "../errors.ts";
 import { normalizeServerUrl } from "../auth/server_url.ts";
 
-/** serve's answer for a namespace it does not serve, under the code not_found */
+/**
+ * serve's answer for a namespace it does not serve, under the code not_found;
+ * never reworded, since released clients compare it
+ */
 export const NO_SUCH_NAMESPACE = "No such datastore namespace";
 
 /** whether serve checks a new run record's initiator, and against whom */
