@@ -147,6 +147,7 @@ Deno.test("initiatorLinked rules: the same files name it, only linkedInitiator m
   assert(start !== -1 && !/linked/i.test(checked));
 });
 
+// it reads text, so a clause folded into an `if` that is there already escapes it
 Deno.test("initiatorLinked rules: what checkedInitiator asks of a request, linkedInitiator asks too", async () => {
   const shared = await Deno.readTextFile(
     join(SRC_DIR, "serve/handlers/shared.ts"),
