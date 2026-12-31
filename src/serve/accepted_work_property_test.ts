@@ -58,8 +58,6 @@ import { RUN_ID_HEADER, WebhookService } from "./webhook.ts";
 const ROUTE = "/hooks/x";
 const SECRET = "s3cret";
 const KEY = "go";
-/** boot_reconciliation.ts's own: a run claimed through more gone serves is left alone */
-const MAX_CLAIM_HOPS = 4;
 
 const workflowNamed = (
   name: string,
@@ -123,34 +121,6 @@ class World {
     return [...this.bucket.keys()].filter((key) =>
       key.startsWith("pending-runs/")
     ).concat([...this.signals.signalStartPayloads.keys()]);
-  }
-
-  /** a stated limit, and logged: kept, but no serve claims it any more */
-  isStranded(id: string): boolean {
-    if (this.published.has(id) || this.begun.has(id)) return false;
-    const ownerIn = (key: string): string | undefined => {
-      const data = this.bucket.get(key);
-      return data &&
-        JSON.parse(new TextDecoder().decode(data)).owner?.instanceId;
-    };
-    const chain = new Set<string>();
-    let owner = ownerIn(`pending-runs/${id}`);
-    // a claimant met twice is a loop, which the limit does not excuse
-    while (
-      owner !== undefined && !this.alive.has(owner) && !chain.has(owner)
-    ) {
-      chain.add(owner);
-      if (chain.size > MAX_CLAIM_HOPS) return true;
-      owner = ownerIn(`claims/pending-runs/${id}/${owner}`);
-    }
-    return false;
-  }
-
-  /** kept entries and payloads a serve still has to settle */
-  unsettled(): string[] {
-    return this.kept().filter((key) =>
-      !this.isStranded(key.replace(/^pending-runs\//, ""))
-    );
   }
 
   /** recovery carries on a run a takeover finds recorded and not begun */
@@ -665,8 +635,8 @@ const arbDelays = fc.array(
 
 type Ops = typeof arbOps extends fc.Arbitrary<infer T> ? T : never;
 
-/** a stalled serve's late owner write puts the entry back behind more gone claims than the limit */
-const CLAIMED_THROUGH_TOO_MANY: [Ops, number[]] = [
+/** a stalled serve's late owner write puts the entry back behind five gone claimants */
+const CLAIMED_THROUGH_MANY: [Ops, number[]] = [
   [
     [{ kind: "deliver" }, undefined],
     [{ kind: "deliver" }, undefined],
@@ -758,7 +728,7 @@ function acceptedOnce<S extends Serve>(
           for (let i = 0; i < 200; i++) {
             const gate = serve.gates.shift();
             if (gate !== undefined) gate.go("go");
-            else if (world.unsettled().length === 0) break;
+            else if (world.kept().length === 0) break;
             else serve.replay(false).catch(() => {});
             await settle();
           }
@@ -769,19 +739,18 @@ function acceptedOnce<S extends Serve>(
               assertEquals(claims > MAX_CONSECUTIVE_AUTO_CONTINUATIONS, true);
               continue;
             }
-            const begins = world.isStranded(id) ? undefined : 1;
-            assertEquals(world.begun.get(id), begins, `accepted run ${id}`);
+            assertEquals(world.begun.get(id), 1, `accepted run ${id}`);
             assertEquals(world.deletedUnsaved.has(id), false, `deleted ${id}`);
           }
           for (const [id, times] of world.begun) {
             assertEquals(times, 1, `run ${id}`);
           }
-          assertEquals(world.unsettled(), []);
+          assertEquals(world.kept(), []);
           await serve.stop();
         }),
         {
           numRuns: 300,
-          examples: [SWEEP_DURING_BOOT_PASS, CLAIMED_THROUGH_TOO_MANY],
+          examples: [SWEEP_DURING_BOOT_PASS, CLAIMED_THROUGH_MANY],
         },
       );
     },

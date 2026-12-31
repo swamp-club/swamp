@@ -789,7 +789,6 @@ export async function replayPendingRuns(
 const PENDING_CLAIMS_PREFIX = "claims/pending-runs/";
 // instance ids are UUIDs, so this never names a real previous owner
 const UNOWNED_CLAIM = "unowned";
-const MAX_CLAIM_HOPS = 4;
 
 async function claimPendingRun(
   deps: ReplayPendingRunsDeps,
@@ -836,29 +835,56 @@ async function claimInControlPlane(
     owner: self,
     claimedAt: new Date().toISOString(),
   }));
-  let previous = entry.owner?.instanceId ?? UNOWNED_CLAIM;
-  const visited = new Set<string>();
-  for (let hop = 0; hop < MAX_CLAIM_HOPS; hop++) {
-    visited.add(previous);
-    const key = `${PENDING_CLAIMS_PREFIX}${entry.id}/${previous}`;
-    if (await store.putIfAbsent(key, record)) return true;
+  const nextClaim = claimWalk(
+    `${PENDING_CLAIMS_PREFIX}${entry.id}/`,
+    entry.owner?.instanceId ?? UNOWNED_CLAIM,
+  );
+  let key = nextClaim();
+  // ends without a limit, as each hop passes another record already written
+  while (!await store.putIfAbsent(key, record)) {
     const data = await store.get(key);
     const claimant = data ? parseClaimant(data) : undefined;
     if (!claimant) return false;
-    // an earlier claim of this process landed but was not seen to
-    if (claimant.instanceId === self.instanceId) return true;
-    if (visited.has(claimant.instanceId) || !deps.ownerAlive) return false;
+    key = nextClaim(claimant.instanceId);
+    if (claimant.instanceId === self.instanceId) {
+      // an earlier claim of this process landed but was not seen to; it stands
+      // until another serve claims from it
+      if (await store.get(key) === null) return true;
+      continue;
+    }
+    if (!deps.ownerAlive) return false;
     if (await deps.ownerAlive(claimant)) {
       deps.deferred?.add(entry.id);
       return false;
     }
-    previous = claimant.instanceId;
   }
-  logger.warn(
-    "Pending run {id} is not replayed: its claims pass through more than {hops} gone instances",
-    { id: entry.id, hops: MAX_CLAIM_HOPS },
-  );
-  return false;
+  return true;
+}
+
+/**
+ * the key to claim after each claimant met. A stalled serve that claims again
+ * closes a loop, which then counts as one owner with a key of its own: serves
+ * that begin at different owners must end at the same free key, or two win
+ */
+function claimWalk(
+  prefix: string,
+  owner: string,
+): (claimant?: string) => string {
+  const met: string[][] = [[owner]];
+  const rounds = new Map<string, number>();
+  return (claimant) => {
+    if (claimant === undefined) return `${prefix}${owner}`;
+    const at = met.findIndex((ids) => ids.includes(claimant));
+    if (at === -1) {
+      met.push([claimant]);
+      return `${prefix}${claimant}`;
+    }
+    const loop = met.splice(at).flat().sort();
+    met.push(loop);
+    const round = (rounds.get(loop[0]) ?? 1) + 1;
+    rounds.set(loop[0], round);
+    return `${prefix}${loop[0]}~${round}`;
+  };
 }
 
 function parseClaimant(data: Uint8Array): PendingRunOwner | undefined {
