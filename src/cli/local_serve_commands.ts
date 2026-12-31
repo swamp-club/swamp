@@ -50,7 +50,7 @@ export const LOCAL_SERVE_COMMANDS: Readonly<
   data: "serve",
   "datastore type": "here",
   "datastore status": "serve",
-  "datastore log": "serve",
+  "datastore log": "here",
   "datastore compact": "serve",
   "datastore lock status": "here",
   "datastore lock release": "refuse",
@@ -127,6 +127,8 @@ export const LOCAL_SERVE_COMMANDS: Readonly<
   "worker daemon": "here",
   "worker exec-dispatch": "here",
   workflow: "serve",
+  // it goes to a serve only by its own --server
+  "workflow recover": "refuse",
   workspace: "here",
 };
 

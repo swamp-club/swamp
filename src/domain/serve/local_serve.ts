@@ -163,6 +163,28 @@ export function localDatastoreRefusal(
   return `This repo's .swamp.yaml sets ${setting}, a datastore other checkouts can share, and a local serve does not support one yet: two computers could each serve it. Support for it is planned, with one computer serving at a time. Until then, run swamp serve here yourself.`;
 }
 
+/** what becomes of a run that was cut off */
+export type LocalRunNext =
+  /** a serve goes on with it by itself */
+  | "continues"
+  /** a workflow run serve leaves to a person */
+  | "recover"
+  /** its behavior's transition was cut off, so a person says which state it is in */
+  | "set-state"
+  /** a method that moves nothing */
+  | "run-again";
+
+export interface LocalInterruptedRun {
+  readonly id: string;
+  /** a workflow's name, or a behavior's and its method */
+  readonly what: string;
+  /** the workflow, or the behavior */
+  readonly name: string;
+  readonly next: LocalRunNext;
+  /** steps that were cut off and have no guard */
+  readonly unguarded: readonly string[];
+}
+
 export interface LocalServeFacts {
   /** null when the repo is not served by up */
   readonly name: string | null;
@@ -179,7 +201,7 @@ export interface LocalServeFacts {
     }
     | null;
   readonly unreachable: string | null;
-  /** types of this repo's behaviors whose lifecycle has triggers */
+  /** types whose lifecycle has triggers, with or without a behavior yet */
   readonly declaredTypes: readonly string[];
   /** a trigger the serve would fire and see refused */
   readonly triggerProblems: readonly string[];

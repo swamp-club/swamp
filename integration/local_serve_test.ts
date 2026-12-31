@@ -183,6 +183,7 @@ class World implements AsyncDisposable {
     return this.in(async () => {
       const real = createLocalUpDeps({
         repoDir,
+        problems: () => Promise.resolve([]),
         swampHome: this.dataDir,
         configDir: this.configDir,
         noService: true,
@@ -224,9 +225,12 @@ class World implements AsyncDisposable {
     return this.in(() =>
       Array.fromAsync(runLocalDown({
         ...createLocalDownDeps(repoDir),
+        running: () => Promise.resolve(false),
         runs: () => Promise.resolve([]),
+        outcomes: () => Promise.resolve(new Map()),
+        interrupted: () => Promise.resolve([]),
         suspend: (_address, name) => this.want(name, repoDir, false),
-      }, { wait: false }))
+      }, { force: false }))
     );
   }
 

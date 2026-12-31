@@ -22,6 +22,7 @@ import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import type {
   LocalDatastore,
+  LocalInterruptedRun,
   LocalServeFacts,
   LocalServeHealth,
 } from "../../domain/serve/local_serve.ts";
@@ -110,12 +111,67 @@ function logText(
             ),
           ]
           : []),
+        ...(event.problems.length > 0
+          ? [
+            yellow("It needs attention:"),
+            ...event.problems.map((problem) => `  - ${one(problem)}`),
+          ]
+          : []),
       ].join("\n");
   }
 }
 
 function runLines(runs: readonly LocalRun[]): string[] {
   return runs.map((run) => `  ${one(run.what)} ${dim(`(${one(run.id)})`)}`);
+}
+
+const INTERRUPTED_SHOWN = 10;
+
+function interruptedLines(
+  runs: readonly LocalInterruptedRun[],
+  /** null when this repo's commands run here */
+  address: string | null,
+  served = false,
+): string[] {
+  if (runs.length === 0) return [];
+  const more = runs.length - INTERRUPTED_SHOWN;
+  return [
+    yellow("Interrupted:"),
+    ...runs.slice(0, INTERRUPTED_SHOWN).map((run) =>
+      `  ${one(run.what)} ${dim(`(${one(run.id)})`)}: ${
+        nextOf(run, address, served)
+      }`
+    ),
+    ...(more > 0 ? [`  and ${more} more: --json lists them all`] : []),
+  ];
+}
+
+function nextOf(
+  run: LocalInterruptedRun,
+  address: string | null,
+  served: boolean,
+): string {
+  switch (run.next) {
+    case "continues":
+      return served
+        ? "its serve goes on with it"
+        : "the next swamp serve local up goes on with it";
+    case "recover": {
+      const steps = run.unguarded.map(one).join(", ");
+      const why = steps === "" ? "" : `, since ${steps} has no guard`;
+      return `not continued by itself${why}. Decide with swamp workflow recover ${
+        one(run.name)
+      } --run ${one(run.id)}${
+        address === null ? "" : ` --server ${one(address)}`
+      }`;
+    }
+    case "set-state":
+      return `its move was cut off. See what it did, then say where it is with swamp behavior lifecycle set ${
+        one(run.name)
+      } <state>`;
+    case "run-again":
+      return "not continued by itself. Run it again if you still need it";
+  }
 }
 
 export function renderLocalDownEvent(
@@ -137,32 +193,32 @@ function downText(event: LocalDownEvent): string[] {
         "This repo is not served by swamp serve local up; nothing to stop.",
       ];
     case "running":
-      if (event.runs === null) {
-        return [
-          yellow(
-            "The serve did not say what it is running, so work it interrupts cannot be named.",
-          ),
-        ];
-      }
       return [
         event.waiting ? "Waiting for running work to finish:" : yellow(
           "Stopping while work runs, which has a short while to finish:",
         ),
         ...runLines(event.runs),
+        ...(event.waiting
+          ? [
+            dim(
+              "Ctrl-C leaves the repo served. To cut the work off, use swamp serve local down --force.",
+            ),
+          ]
+          : []),
       ];
     case "down":
       return [
         `${green("✓")} Stopped serving ${
           bold(one(event.name))
         }; this repo's commands run here again.`,
-        ...(event.finished.length > 0
-          ? ["Finished first:", ...runLines(event.finished)]
-          : []),
+        ...event.ended.map((run) =>
+          `  ${one(run.what)} ${dim(`(${one(run.id)})`)} ${
+            run.outcome === "completed" ? "finished first" : run.outcome
+          }`
+        ),
+        ...interruptedLines(event.interrupted, null),
         ...(event.interrupted.length > 0
           ? [
-            yellow("Interrupted:"),
-            ...runLines(event.interrupted),
-            "An item whose stage was cut off stays in its state, and its stage is not run again until you say which state it is really in: swamp behavior lifecycle set <item> <state>",
             dim(
               "A terminal still waiting for one of these tries to reconnect for up to two minutes, then gives up.",
             ),
@@ -192,11 +248,12 @@ export function renderLocalServeStatus(
     readonly folder: string;
     readonly address: string | null;
     readonly datastore: LocalDatastore | null;
+    readonly interrupted: readonly LocalInterruptedRun[];
   },
   health: LocalServeHealth,
   mode: OutputMode,
 ): void {
-  const { facts, folder, address, datastore } = report;
+  const { facts, folder, address, datastore, interrupted } = report;
   const reasons = health.kind === "unhealthy"
     ? health.reasons
     : health.kind === "starting"
@@ -213,6 +270,7 @@ export function renderLocalServeStatus(
         datastore,
         reactsTo: facts.listening?.types ?? [],
         signIn: facts.signIn,
+        interrupted,
       },
       null,
       2,
@@ -220,9 +278,10 @@ export function renderLocalServeStatus(
     return;
   }
   if (health.kind === "stopped") {
-    writeOutput(
+    writeOutput([
       "Stopped: this repo is not served. Start it with swamp serve local up.",
-    );
+      ...interruptedLines(interrupted, null),
+    ].join("\n"));
     return;
   }
   const paint = health.kind === "healthy"
@@ -241,6 +300,7 @@ export function renderLocalServeStatus(
       ))
     }: ${bold(one(facts.name ?? ""))} at ${one(address ?? "no address yet")}`,
     ...reasons.map((reason) => `  - ${one(reason)}`),
+    ...interruptedLines(interrupted, address, facts.hostLive),
     ...(datastore === null ? [] : [
       dim(
         `Datastore: ${one(datastore.type)}${

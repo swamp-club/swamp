@@ -27,12 +27,7 @@ import {
   serveAuthVerdict,
 } from "../domain/serve/local_serve.ts";
 import { isCustomDatastoreConfig } from "../domain/datastore/datastore_config.ts";
-import {
-  isInvalidLifecycle,
-  resolveLifecycle,
-} from "../domain/models/lifecycle.ts";
-import { modelRegistry } from "../domain/models/model.ts";
-import { ModelType } from "../domain/models/model_type.ts";
+import { type ModelRegistry, modelRegistry } from "../domain/models/model.ts";
 import { RepoPath } from "../domain/repo/repo_path.ts";
 import {
   createHostServiceScheduler,
@@ -64,6 +59,7 @@ import { createWorkspaceDeps } from "../libswamp/workspace/deps.ts";
 import { workspaceImport } from "../libswamp/workspace/import.ts";
 import { findCurrentWorkspace } from "../libswamp/workspace/current_workspace.ts";
 import { realPathOrSelf } from "../libswamp/workspace/workspace_store.ts";
+import { loadedTriggerTypes } from "../serve/lifecycle_trigger_wiring.ts";
 import { hostChildEnv } from "../serve/host/child_env.ts";
 import { startDetachedHost } from "../serve/host/detached_host_launcher.ts";
 import { findHost } from "../serve/host/host_finder.ts";
@@ -111,11 +107,7 @@ import {
   requestServerResponse,
   resolveServerTokenFromOptions,
 } from "./remote_run.ts";
-import {
-  requireInitializedRepoReadOnly,
-  resolveDatastoreForRepo,
-  v3LocationOf,
-} from "./repo_context.ts";
+import { resolveDatastoreForRepo, v3LocationOf } from "./repo_context.ts";
 import {
   namedWorkspaceRequest,
   sendWorkspaceRequest,
@@ -138,6 +130,8 @@ export const QUIET_REQUESTS: WorkspaceRequestDeps = {
 };
 
 export interface LocalServeOptions {
+  /** what status would name once the serve is up */
+  readonly problems: () => Promise<readonly string[]>;
   readonly repoDir: string;
   readonly swampHome: string;
   readonly configDir: string;
@@ -228,7 +222,7 @@ export async function readLocalRepo(repoDir: string): Promise<LocalRepoFacts> {
   return {
     ...facts,
     datastore,
-    lifecycles: (await lifecyclesOf(folder)).names,
+    lifecycles: await typesWithLifecycle(),
   };
 }
 
@@ -248,39 +242,31 @@ export async function localDatastoreOf(
   };
 }
 
-interface RepoLifecycles {
-  /** behaviors with a lifecycle */
-  readonly names: readonly string[];
-  /** types of the behaviors whose lifecycle has triggers */
-  readonly reacting: readonly string[];
+/** types with a lifecycle of their own or an attached one: a new factory has no item yet */
+export async function typesWithLifecycle(
+  registry: ModelRegistry = modelRegistry,
+): Promise<string[]> {
+  await registry.ensureLoaded();
+  const { bearing, unverified } = registry.lifecycleBearingTypes();
+  // loads them all, and logs one that fails instead of refusing the rest
+  await loadedTriggerTypes(registry);
+  const found: string[] = [];
+  for (const type of [...bearing, ...unverified]) {
+    const definition = registry.get(type);
+    if (definition === undefined) continue;
+    const { applied } = registry.lifecycleAttachmentsOf(type);
+    if (
+      definition.lifecycle !== undefined ||
+      [...applied.values()].some((attached) => attached.lifecycle !== undefined)
+    ) found.push(type);
+  }
+  return found.sort();
 }
 
-export async function lifecyclesOf(folder: string): Promise<RepoLifecycles> {
-  const { repoContext } = await requireInitializedRepoReadOnly({
-    repoDir: folder,
-    outputMode: "json",
-  });
-  const names: string[] = [];
-  const reacting = new Set<string>();
-  for (
-    const { definition, type } of await repoContext.definitionRepo
-      .findAllGlobal()
-  ) {
-    const source = await modelRegistry.getOrLoad(
-      ModelType.create(type.normalized),
-    );
-    if (source === undefined) continue;
-    const lifecycle = resolveLifecycle(source, {
-      name: definition.name,
-      tags: definition.tags,
-    });
-    if (lifecycle === undefined || isInvalidLifecycle(lifecycle)) continue;
-    names.push(definition.name);
-    if ((lifecycle.lifecycle.triggers ?? []).length > 0) {
-      reacting.add(type.normalized);
-    }
-  }
-  return { names, reacting: [...reacting].sort() };
+/** the types a serve of this repo watches, found as it finds them */
+export async function typesWithTriggers(): Promise<string[]> {
+  await modelRegistry.ensureLoaded();
+  return (await loadedTriggerTypes(modelRegistry)).sort();
 }
 
 /** the serve that holds the repo's datastore for its whole life, if one does */
@@ -441,6 +427,7 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
       return lock === null;
     },
     servedElsewhere: servedNow,
+    problems: options.problems,
     hostRecord: finder.readHostRecord,
     hasSignIn: async (address) => await credentials.get(address) !== null,
 

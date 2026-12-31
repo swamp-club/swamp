@@ -31,14 +31,18 @@ await initializeLogging({});
 interface Leaf {
   readonly path: string[];
   readonly takesServer: boolean;
+  readonly onlyByFlag: boolean;
 }
 
 function leavesOf(command: AnyCommand, above: readonly string[] = []): Leaf[] {
   const children = command.getCommands(true);
   if (children.length === 0) {
+    const server = command.getOptions(true).find((o) => o.name === "server");
     return [{
       path: [...above],
-      takesServer: command.getOptions(true).some((o) => o.name === "server"),
+      takesServer: server !== undefined,
+      // such a command ignores the address of the local serve
+      onlyByFlag: /\. Only this flag sends/.test(server?.description ?? ""),
     }];
   }
   return children.flatMap((child) =>
@@ -57,11 +61,11 @@ Deno.test("local serve: every command says what it does in a repo served locally
   );
 });
 
-Deno.test("local serve: a command that takes no --server is never sent to the serve", () => {
+Deno.test("local serve: a command that takes no --server, or no address but that flag's, is never sent to the serve", () => {
   // it would write beside the serve while its row says it goes there
   assertEquals(
-    leaves.filter(({ path, takesServer }) =>
-      !takesServer && localServeCommandRule(path) === "serve"
+    leaves.filter(({ path, takesServer, onlyByFlag }) =>
+      (!takesServer || onlyByFlag) && localServeCommandRule(path) === "serve"
     ).map(({ path }) => path.join(" ")),
     [],
     "answer refuse if it writes the repo's datastore, else here",

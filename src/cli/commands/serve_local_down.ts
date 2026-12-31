@@ -33,15 +33,18 @@ type AnyOptions = any;
 export const serveLocalDownCommand = new Command()
   .name("down")
   .description(
-    "Stop serving this repo, so its commands run here again. Work in progress is interrupted and named. The serve host keeps running for other repos.",
+    "Stop serving this repo, so its commands run here again. Waits for running work to finish first. The serve host keeps running for other repos.",
   )
   .example("Stop serving this repo", "swamp serve local down")
-  .example("Let running work finish first", "swamp serve local down --wait")
+  .example("Cut off running work", "swamp serve local down --force")
   .option(
     "--repo-dir <dir:string>",
     "Repository directory (env: SWAMP_REPO_DIR)",
   )
-  .option("--wait", "Wait for running work to finish before stopping")
+  .option(
+    "--force",
+    "Stop now and cut off work that does not end within a short while. A stage that is cut off can do its paid work again",
+  )
   .action(async function (options: AnyOptions) {
     const ctx = createContext(options as GlobalOptions, [
       "serve",
@@ -52,7 +55,7 @@ export const serveLocalDownCommand = new Command()
       resolveRepoDir(options.repoDir as string | undefined),
     );
     for await (
-      const event of runLocalDown(deps, { wait: options.wait === true })
+      const event of runLocalDown(deps, { force: options.force === true })
     ) {
       renderLocalDownEvent(event, ctx.outputMode);
     }

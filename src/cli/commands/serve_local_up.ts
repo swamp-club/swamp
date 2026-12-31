@@ -32,6 +32,7 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { createLocalUpDeps } from "../local_serve_deps.ts";
+import { localServeProblems } from "../local_serve_state.ts";
 import { isTelemetryDisabled } from "../telemetry_integration.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -62,8 +63,10 @@ export const serveLocalUpCommand = new Command()
     const onSignal = () => abort.abort();
     Deno.addSignalListener("SIGINT", onSignal);
     try {
+      const repoDir = resolveRepoDir(options.repoDir as string | undefined);
       const deps = createLocalUpDeps({
-        repoDir: resolveRepoDir(options.repoDir as string | undefined),
+        repoDir,
+        problems: () => localServeProblems(repoDir),
         swampHome: resolve(getSwampDataDir()),
         configDir: resolve(getSwampConfigDir()),
         noService: options.service === false,

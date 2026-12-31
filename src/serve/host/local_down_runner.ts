@@ -20,7 +20,10 @@
 import { UserError } from "../../domain/errors.ts";
 import type { HostRecordView } from "../../domain/serve/attached_start.ts";
 import type { HostedWorkspace } from "../../domain/serve/hosted_workspace.ts";
-import type { LocalServeMark } from "../../domain/serve/local_serve.ts";
+import type {
+  LocalInterruptedRun,
+  LocalServeMark,
+} from "../../domain/serve/local_serve.ts";
 import type { HostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 
 export const LOCAL_DOWN_COMMAND = "swamp serve local down";
@@ -34,17 +37,22 @@ export interface LocalRun {
   readonly what: string;
 }
 
+/** how a run ended that was not cut off */
+export type LocalRunOutcome = "completed" | "failed" | "cancelled";
+
 export interface LocalDownDeps {
-  /** the ids of those that completed, read once their serve has stopped */
-  readonly completed: (
-    ids: readonly string[],
-  ) => Promise<ReadonlySet<string>>;
   readonly name: () => Promise<string | null>;
   readonly mark: (name: string) => Promise<LocalServeMark | null>;
   readonly wanted: (name: string) => Promise<HostedWorkspace | null>;
   readonly hostRecord: () => Promise<HostRecordView>;
-  /** null when the serve does not answer */
-  readonly runs: (name: string) => Promise<readonly LocalRun[] | null>;
+  readonly running: () => Promise<boolean>;
+  readonly runs: () => Promise<readonly LocalRun[]>;
+  /** those that ended, by id */
+  readonly outcomes: (
+    ids: readonly string[],
+  ) => Promise<ReadonlyMap<string, LocalRunOutcome>>;
+  /** every run that was cut off, also before this down */
+  readonly interrupted: () => Promise<readonly LocalInterruptedRun[]>;
   /** through the running root */
   readonly suspend: (address: string, name: string) => Promise<void>;
   /** no host runs, so the wanted file is changed under the host's lock */
@@ -63,16 +71,17 @@ export type LocalDownEvent =
   | {
     readonly kind: "running";
     readonly name: string;
-    /** null when the serve could not be asked */
-    readonly runs: readonly LocalRun[] | null;
+    readonly runs: readonly LocalRun[];
     readonly waiting: boolean;
   }
   | {
     readonly kind: "down";
     readonly name: string;
-    readonly interrupted: readonly LocalRun[];
-    /** ran when the stop began and still completed */
-    readonly finished: readonly LocalRun[];
+    readonly interrupted: readonly LocalInterruptedRun[];
+    /** ran when the stop began and ended by themselves */
+    readonly ended: readonly (LocalRun & {
+      readonly outcome: LocalRunOutcome;
+    })[];
     readonly serviceRemoved: boolean;
     readonly hostRuns: boolean;
   };
@@ -80,7 +89,7 @@ export type LocalDownEvent =
 /** the mark goes last, so until the serve has stopped this repo's commands never write beside it */
 export async function* runLocalDown(
   deps: LocalDownDeps,
-  options: { readonly wait: boolean },
+  options: { readonly force: boolean },
 ): AsyncGenerator<LocalDownEvent> {
   const name = await deps.name();
   const mark = name === null ? null : await deps.mark(name);
@@ -93,26 +102,35 @@ export async function* runLocalDown(
     ? record.record.address
     : null;
   const active = (await deps.wanted(name))?.wanted === "active";
-  let interrupted: readonly LocalRun[] = [];
-  let finished: readonly LocalRun[] = [];
+  let interrupted: readonly LocalInterruptedRun[] = [];
+  const ended: (LocalRun & { outcome: LocalRunOutcome })[] = [];
   if (active && address === null) {
     await deps.suspendOffline(name);
+    // what the host's end cut off, which nobody has been told of
+    interrupted = (await deps.interrupted()).filter((run) =>
+      run.next !== "run-again"
+    );
   } else if (active && address !== null) {
-    let runs = await deps.runs(name);
-    if (runs === null || runs.length > 0) {
-      yield { kind: "running", name, runs, waiting: options.wait };
+    if (await deps.running()) {
+      const runs = await deps.runs();
+      if (runs.length > 0) {
+        yield { kind: "running", name, runs, waiting: !options.force };
+      }
     }
-    while (options.wait && runs !== null && runs.length > 0) {
-      await deps.sleep(POLL_MS);
-      runs = await deps.runs(name);
-    }
+    while (!options.force && await deps.running()) await deps.sleep(POLL_MS);
+    const earlier = new Set((await deps.interrupted()).map((run) => run.id));
+    const runs = await deps.runs();
     await deps.suspend(address, name);
     await waitStopped(name, deps);
-    if (runs !== null && runs.length > 0) {
-      const completed = await deps.completed(runs.map((run) => run.id));
-      finished = runs.filter((run) => completed.has(run.id));
-      interrupted = runs.filter((run) => !completed.has(run.id));
+    const outcomes = await deps.outcomes(runs.map((run) => run.id));
+    for (const run of runs) {
+      const outcome = outcomes.get(run.id);
+      if (outcome !== undefined) ended.push({ ...run, outcome });
     }
+    // read afterwards, so a run that began just before the stop is named too
+    interrupted = (await deps.interrupted()).filter((run) =>
+      !earlier.has(run.id)
+    );
   }
   let serviceRemoved = false;
   if (mark.installedService && !await deps.keepService(name)) {
@@ -124,7 +142,7 @@ export async function* runLocalDown(
     kind: "down",
     name,
     interrupted,
-    finished,
+    ended,
     serviceRemoved,
     hostRuns: address !== null && !serviceRemoved,
   };

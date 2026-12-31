@@ -39,14 +39,32 @@ function captured(fn: () => void): string {
   return stripAnsiCode(lines.join("\n"));
 }
 
-const DOWN: LocalDownEvent = {
+const DOWN = {
   kind: "down",
   name: "shop",
-  interrupted: [{ id: "r1", what: "order ship" }],
-  finished: [],
+  interrupted: [{
+    id: "r1",
+    what: "order-1 ship",
+    name: "order-1",
+    next: "set-state",
+    unguarded: [],
+  }, {
+    id: "r2",
+    what: "order-pack",
+    name: "order-pack",
+    next: "continues",
+    unguarded: [],
+  }, {
+    id: "r3",
+    what: "order-bill",
+    name: "order-bill",
+    next: "recover",
+    unguarded: ["charge"],
+  }],
+  ended: [{ id: "r4", what: "order-send", outcome: "failed" }],
   serviceRemoved: false,
   hostRuns: true,
-};
+} as const satisfies LocalDownEvent;
 const FACTS: LocalServeFacts = {
   name: "shop",
   wantedActive: true,
@@ -64,6 +82,7 @@ const REPORT = {
   folder: "/repos/shop",
   address: "http://127.0.0.1:8080/w/shop",
   datastore: { type: "filesystem", path: "/repos/shop/.swamp", shared: false },
+  interrupted: DOWN.interrupted,
 };
 
 Deno.test("renderLocalUpEvent: says whether the host comes back after a restart", () => {
@@ -77,16 +96,27 @@ Deno.test("renderLocalUpEvent: says whether the host comes back after a restart"
         alreadyRunning: false,
         installedService,
         signInExpiresAt: null,
+        problems: ["no grant"],
       }, "log")
     );
     assertStringIncludes(text, REPORT.address);
+    assertStringIncludes(text, "- no grant");
     assertEquals(text.includes("login service"), installedService);
   }
 });
 
-Deno.test("renderLocalDownEvent: names interrupted work and what its terminal does", () => {
+Deno.test("renderLocalDownEvent: says of each run how it ended or what goes on with it", () => {
   const text = captured(() => renderLocalDownEvent(DOWN, "log"));
-  assertStringIncludes(text, "order ship (r1)");
+  for (
+    const line of [
+      "order-1 ship (r1): its move was cut off",
+      "swamp behavior lifecycle set order-1 <state>",
+      "order-pack (r2): the next swamp serve local up goes on with it",
+      "order-bill (r3): not continued by itself, since charge has no guard",
+      "swamp workflow recover order-bill --run r3",
+      "order-send (r4) failed",
+    ]
+  ) assertStringIncludes(text, line);
   assertStringIncludes(text, "up to two minutes, then gives up");
   assertEquals(
     captured(() => renderLocalDownEvent({ ...DOWN, interrupted: [] }, "log"))
@@ -99,6 +129,8 @@ Deno.test("renderLocalServeStatus: gives the reasons and the datastore, and one 
   const health = { kind: "unhealthy", reasons: ["no grant\x1b[31m"] } as const;
   const text = captured(() => renderLocalServeStatus(REPORT, health, "log"));
   assertStringIncludes(text, "- no grant");
+  assertStringIncludes(text, "order-pack (r2): its serve goes on with it");
+  assertStringIncludes(text, `--run r3 --server ${REPORT.address}`);
   assertEquals(text.includes("\x1b"), false);
   assertStringIncludes(text, "Datastore: filesystem at /repos/shop/.swamp");
   const json = JSON.parse(

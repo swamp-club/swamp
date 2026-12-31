@@ -166,6 +166,7 @@ class World {
         return Promise.resolve();
       },
       status: () => Promise.resolve(this.status),
+      problems: () => Promise.resolve(["no grant"]),
       checkHealth: () =>
         this.healthy
           ? Promise.resolve()
@@ -197,6 +198,7 @@ const UP = {
   address: `${ADDRESS}/w/shop`,
   installedService: false,
   signInExpiresAt: EXPIRES,
+  problems: ["no grant"],
 } as const;
 
 Deno.test("runLocalUp: sets up a new repo, and a second run only renews", async () => {
@@ -238,7 +240,7 @@ Deno.test("runLocalUp: refuses what it must not touch, before any change", async
         datastore: { type: "@swamp/s3-datastore", path: null, shared: true },
       };
     }],
-    ["declares a lifecycle", (w) => {
+    ["has a lifecycle", (w) => {
       w.repo = { ...w.repo, lifecycles: [] };
     }],
     ["swamp auth login", (w) => {

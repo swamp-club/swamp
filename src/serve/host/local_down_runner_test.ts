@@ -20,13 +20,25 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import type { HostRecordView } from "../../domain/serve/attached_start.ts";
 import { HostedWorkspace } from "../../domain/serve/hosted_workspace.ts";
-import type { LocalServeMark } from "../../domain/serve/local_serve.ts";
+import type {
+  LocalInterruptedRun,
+  LocalServeMark,
+} from "../../domain/serve/local_serve.ts";
 import {
   type LocalDownDeps,
   type LocalDownEvent,
   type LocalRun,
+  type LocalRunOutcome,
   runLocalDown,
 } from "./local_down_runner.ts";
+
+const cut = (id: string): LocalInterruptedRun => ({
+  id,
+  what: `order-${id} ship`,
+  name: `order-${id}`,
+  next: "set-state",
+  unguarded: [],
+});
 
 class World {
   mark: LocalServeMark | null = {
@@ -36,10 +48,13 @@ class World {
   };
   workspace = HostedWorkspace.active("shop").withFolder("/repos/shop");
   live = true;
-  runs: LocalRun[] | null = [];
+  runs: LocalRun[] = [];
   /** how many looks a suspended serve is still draining */
   drains = 2;
-  completed: string[] = [];
+  outcomes = new Map<string, LocalRunOutcome>();
+  interrupted: LocalInterruptedRun[] = [cut("old")];
+  /** cut off by the stop, whatever ran when it was asked */
+  cutByStop: LocalInterruptedRun[] = [];
   otherRepoServed = false;
   clock = 0;
   did: string[] = [];
@@ -48,6 +63,7 @@ class World {
     const suspend = (how: string) => {
       this.did.push(how);
       this.workspace = this.workspace.suspend(new Date(0));
+      this.interrupted.push(...this.cutByStop);
       return Promise.resolve();
     };
     return {
@@ -61,10 +77,9 @@ class World {
           record: { address: "http://127.0.0.1:8080" },
         } as unknown as HostRecordView),
       runs: () => Promise.resolve(this.runs),
-      completed: (ids) =>
-        Promise.resolve(
-          new Set(ids.filter((id) => this.completed.includes(id))),
-        ),
+      running: () => Promise.resolve(this.runs.length > 0),
+      outcomes: () => Promise.resolve(this.outcomes),
+      interrupted: () => Promise.resolve([...this.interrupted]),
       suspend: () => suspend("suspend"),
       suspendOffline: () => suspend("suspend-offline"),
       status: () =>
@@ -87,26 +102,27 @@ class World {
       },
       sleep: (ms) => {
         this.clock += ms;
-        if (this.clock >= 2_000 && this.runs !== null) this.runs = [];
+        if (this.clock >= 2_000) this.runs = [];
         return Promise.resolve();
       },
       now: () => this.clock,
     };
   }
 
-  async down(wait = false): Promise<LocalDownEvent> {
+  async down(force = false): Promise<LocalDownEvent> {
     let last: LocalDownEvent | undefined;
-    for await (const event of runLocalDown(this.deps(), { wait })) last = event;
+    for await (const event of runLocalDown(this.deps(), { force })) {
+      last = event;
+    }
     return last!;
   }
 }
 
-const RUN = { id: "r1", what: "order ship" };
 const DOWN = {
   kind: "down",
   name: "shop",
   interrupted: [],
-  finished: [],
+  ended: [],
   serviceRemoved: false,
   hostRuns: true,
 } as const;
@@ -118,25 +134,37 @@ Deno.test("runLocalDown: unmarks only once the serve has stopped, and again does
   assertEquals(await world.down(), { kind: "not-up", name: "shop" });
 });
 
-Deno.test("runLocalDown: names what it interrupts, and with wait interrupts nothing", async () => {
-  const cut = new World();
-  const other = { id: "r2", what: "order pack" };
-  cut.runs = [RUN, other];
-  cut.completed = ["r2"];
-  assertEquals(await cut.down(), {
-    ...DOWN,
-    interrupted: [RUN],
-    finished: [other],
-  });
+Deno.test("runLocalDown: waits for running work, and with force says how each run ended", async () => {
   const waited = new World();
-  waited.runs = [RUN];
-  assertEquals(await waited.down(true), DOWN);
+  waited.runs = [{ id: "r1", what: "order ship" }];
+  assertEquals(await waited.down(), DOWN);
+  assertEquals(waited.clock >= 2_000, true);
+
+  const forced = new World();
+  const [done, failed] = [{ id: "r2", what: "pack" }, { id: "r3", what: "x" }];
+  forced.runs = [{ id: "r1", what: "order ship" }, done, failed];
+  forced.outcomes = new Map([["r2", "completed"], ["r3", "failed"]]);
+  // late began after the runs were listed
+  forced.cutByStop = [cut("r1"), cut("late")];
+  assertEquals(await forced.down(true), {
+    ...DOWN,
+    interrupted: [cut("r1"), cut("late")],
+    ended: [{ ...done, outcome: "completed" }, {
+      ...failed,
+      outcome: "failed",
+    }],
+  });
 });
 
 Deno.test("runLocalDown: with no host running it suspends in the host's place", async () => {
   const world = new World();
   world.live = false;
-  assertEquals(await world.down(), { ...DOWN, hostRuns: false });
+  // what the host's end cut off is told now
+  assertEquals(await world.down(), {
+    ...DOWN,
+    interrupted: [cut("old")],
+    hostRuns: false,
+  });
   assertEquals(world.did[0], "suspend-offline");
 });
 

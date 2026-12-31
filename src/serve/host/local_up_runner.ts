@@ -45,7 +45,7 @@ export interface LocalRepoFacts {
   readonly serverAddress: string | null;
   /** null when .swamp.yaml names a server, which then has the datastore */
   readonly datastore: LocalDatastore | null;
-  /** behaviors whose type declares a lifecycle */
+  /** types that have a lifecycle, with or without a behavior yet */
   readonly lifecycles: readonly string[];
 }
 
@@ -93,6 +93,8 @@ export interface LocalUpDeps {
   readonly resume: (address: string, name: string) => Promise<void>;
   readonly status: (name: string) => Promise<HostedWorkspaceStatus | null>;
   readonly checkHealth: (address: string) => Promise<void>;
+  /** what is wrong with a serve that runs, such as a missing grant */
+  readonly problems: () => Promise<readonly string[]>;
   readonly sleep: (ms: number) => Promise<void>;
   readonly now: () => number;
 }
@@ -119,6 +121,7 @@ export type LocalUpEvent =
     readonly installedService: boolean;
     /** null for a sign-in up does not renew */
     readonly signInExpiresAt: string | null;
+    readonly problems: readonly string[];
   };
 
 /** every check comes before any change, and a run cut short is finished by the next */
@@ -209,6 +212,7 @@ export async function* runLocalUp(
     alreadyRunning: running,
     installedService: mark.installedService,
     signInExpiresAt: signIn.kind === "not-ours" ? null : signIn.expiresAt,
+    problems: await deps.problems(),
   };
 }
 
@@ -230,7 +234,7 @@ function refuseRepo(repo: LocalRepoFacts): void {
   }
   if (repo.lifecycles.length === 0) {
     throw new UserError(
-      `No behavior in this repo declares a lifecycle, so there is nothing for a local serve to react to. To run a serve here anyway, use swamp serve.`,
+      `No behavior type in this repo has a lifecycle, so there is nothing for a local serve to react to. To run a serve here anyway, use swamp serve.`,
     );
   }
 }

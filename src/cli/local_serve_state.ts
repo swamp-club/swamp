@@ -22,7 +22,9 @@ import { UserError } from "../domain/errors.ts";
 import type { HostedWorkspace } from "../domain/serve/hosted_workspace.ts";
 import {
   type LocalDatastore,
+  type LocalInterruptedRun,
   type LocalServeFacts,
+  localServeHealth,
   workspaceAddress,
 } from "../domain/serve/local_serve.ts";
 import { createHostServiceScheduler } from "../infrastructure/daemon/service_scheduler_factory.ts";
@@ -38,24 +40,13 @@ import { LocalServeMarkFileRepository } from "../infrastructure/persistence/loca
 import {
   getSwampConfigDir,
   getSwampDataDir,
-  swampPath,
 } from "../infrastructure/persistence/paths.ts";
-import { RunTrackerStore } from "../infrastructure/persistence/run_tracker_store.ts";
 import { WorkspaceRegistryFileRepository } from "../infrastructure/persistence/workspace_registry_file_repository.ts";
 import { findCurrentWorkspace } from "../libswamp/workspace/current_workspace.ts";
 import { realPathOrSelf } from "../libswamp/workspace/workspace_store.ts";
 import { hostLayout } from "../serve/host/host_layout.ts";
 import { readHostStatusRecord } from "../serve/host/host_status.ts";
-import { processExists } from "../serve/serve_pid_file.ts";
-import type { ActiveRun } from "../domain/models/active_run.ts";
-import { isDirectRun } from "../domain/models/model_output.ts";
-import { createDefinitionId } from "../domain/definitions/definition.ts";
-import { ModelType } from "../domain/models/model_type.ts";
-import { requireInitializedRepoReadOnly } from "./repo_context.ts";
-import type {
-  LocalDownDeps,
-  LocalRun,
-} from "../serve/host/local_down_runner.ts";
+import type { LocalDownDeps } from "../serve/host/local_down_runner.ts";
 import { ROOT_WORKSPACE_NAME } from "../serve/host/root_workspace.ts";
 import type {
   DoctorExtensionsResponse,
@@ -66,11 +57,17 @@ import {
   WorkspaceChangeReplySchema,
 } from "../serve/reply_schemas.ts";
 import {
-  lifecyclesOf,
   localDatastoreOf,
   QUIET_REQUESTS,
   readHealth,
+  typesWithTriggers,
 } from "./local_serve_deps.ts";
+import {
+  hasRunningWork,
+  interruptedRuns,
+  outcomesOf,
+  runningWork,
+} from "./local_serve_runs.ts";
 import {
   requestServerResponse,
   resolveServerTokenFromOptions,
@@ -118,60 +115,15 @@ export function localServeState(repoDir: string) {
   };
 }
 
-async function namedRuns(
-  folder: string,
-  runs: readonly ActiveRun[],
-): Promise<LocalRun[]> {
-  const { repoContext } = await requireInitializedRepoReadOnly({
-    repoDir: folder,
-    outputMode: "json",
-  });
-  return await Promise.all(runs.map(async (run) => {
-    const { id, modelType, definitionId, methodName, workflowName } = run;
-    if (modelType === null || definitionId === null) {
-      return { id, what: workflowName ?? methodName ?? "a run" };
-    }
-    const definition = await repoContext.definitionRepo.findById(
-      ModelType.create(modelType),
-      createDefinitionId(definitionId),
-    );
-    return { id, what: `${definition?.name ?? modelType} ${methodName}` };
-  }));
-}
-
 export function createLocalDownDeps(repoDir: string): LocalDownDeps {
   const state = localServeState(repoDir);
   const { stateDir, marks, wantedFiles } = state;
-  const readTracker = async <T>(read: (tracker: RunTrackerStore) => T) => {
-    const tracker = RunTrackerStore.fromSwampDir(
-      swampPath(await state.folder()),
-    );
-    try {
-      return read(tracker);
-    } finally {
-      tracker.close();
-    }
-  };
   return {
     ...state,
-    completed: (ids) =>
-      readTracker((tracker) =>
-        new Set(
-          ids.filter((id) => tracker.findById(id)?.status === "completed"),
-        )
-      ),
-    // from the tracker, since the serve's own report has another id for a run a trigger started
-    runs: async () => {
-      const rows = await readTracker((tracker) =>
-        tracker.findAllRunning().filter((run) =>
-          processExists(run.pid) &&
-          (run.runKind !== "model_method" || isDirectRun(run.triggeredBy))
-        )
-      );
-      return rows.length === 0
-        ? []
-        : await namedRuns(await state.folder(), rows);
-    },
+    running: async () => hasRunningWork(await state.folder()),
+    runs: async () => await runningWork(await state.folder()),
+    outcomes: async (ids) => outcomesOf(await state.folder(), ids),
+    interrupted: async () => await interruptedRuns(await state.folder()),
     suspend: async (address, name) => {
       await sendWorkspaceRequest<WorkspaceChangeResponse>(
         { server: address },
@@ -228,6 +180,17 @@ export interface LocalServeReport {
   readonly folder: string;
   readonly address: string | null;
   readonly datastore: LocalDatastore | null;
+  /** none for a repo up would refuse: its runs are on a datastore others share */
+  readonly interrupted: readonly LocalInterruptedRun[];
+}
+
+/** what status would name about a serve that has just come up */
+export async function localServeProblems(
+  repoDir: string,
+): Promise<readonly string[]> {
+  const { facts } = await readLocalServe(repoDir);
+  const health = localServeHealth(facts, new Date());
+  return health.kind === "unhealthy" ? health.reasons : [];
 }
 
 export async function readLocalServe(
@@ -252,10 +215,17 @@ export async function readLocalServe(
     ? await askServe(address)
     : { listening: null, unreachable: null, triggerProblems: [] };
   const root = await state.mark(ROOT_WORKSPACE_NAME);
+  const datastore = name === null ? null : await localDatastoreOf(folder);
   return {
     folder,
     address,
-    datastore: served === null ? null : await localDatastoreOf(folder),
+    datastore: served === null ? null : datastore,
+    interrupted: datastore === null || datastore.shared
+      ? []
+      // a method that moves nothing leaves nothing to settle
+      : (await interruptedRuns(folder)).filter((run) =>
+        run.next !== "run-again"
+      ),
     facts: {
       name: served,
       wantedActive,
@@ -263,7 +233,7 @@ export async function readLocalServe(
       state: status?.state ?? null,
       stateReason: status?.reason ?? null,
       ...asked,
-      declaredTypes: wantedActive ? (await lifecyclesOf(folder)).reacting : [],
+      declaredTypes: wantedActive ? await typesWithTriggers() : [],
       signIn: root?.signIn ?? null,
     },
   };
