@@ -57,8 +57,10 @@ on every machine that runs serve or pulls extensions.
      often one may return before a person looks, when it is over, and where a
      waiting person is told.
 
-   Summarise the answers as the factory's states and gates, and confirm them
-   before writing anything.
+   Summarise the answers as the factory's states and gates. Say in the same plan
+   that the factory comes with a swamp app that shows its items, the process and
+   what decided each step, so the user isn't surprised by it in step 8. Confirm
+   the plan before writing anything.
 2. **Choose the parts** from the table below, and pull them. Read only the
    sections of [references/catalog.md](references/catalog.md) for the parts
    chosen.
@@ -88,13 +90,13 @@ on every machine that runs serve or pulls extensions.
    and needs serve; then one through serve or `drive`; then kill it mid-stage
    and watch the item go on.
 8. **Give the team a view of the factory.** A factory is many workflows and
-   behaviors, which the dashboard lists flat, so always build a swamp app for it
-   with [../app/guide.md](../app/guide.md). Offer it; don't wait to be asked.
-   Build it now, while you know the design: a generic app knows only the kit,
-   not what each state is for, what your own behaviors do, or which decisions
-   belong to people. Put that design into the app, and check it against the live
-   lifecycle and pinned settings. Read-only (`data:read`, `catalog:read`,
-   `runs:read`). It shows:
+   behaviors, which the dashboard lists flat, so always build a swamp app for
+   it, the one the plan named, with [../app/guide.md](../app/guide.md). Build it
+   now, while you know the design: a generic app knows only the kit, not what
+   each state is for, what your own behaviors do, or which decisions belong to
+   people. Put that design into the app, and check it against the live lifecycle
+   and pinned settings. Read-only (`data:read`, `catalog:read`, `runs:read`). It
+   shows:
    - every item across factories, finished ones included, filtered by factory,
      state and outcome;
    - the process: states, gates with their messages, timers, and the stage each
@@ -110,6 +112,21 @@ on every machine that runs serve or pulls extensions.
    where swamp doesn't expose something (who moved an item, step guards), never
    a guess. Poll no faster than once a minute, page every list, and never show
    secret values.
+
+   When it's built, tell the user plainly:
+   - that the factory's app is built, its name, and its folder
+     (`extensions/apps/<folder>`);
+   - how to open it: approve it once with `swamp app approve <name>`, which they
+     run themselves, then run `swamp dashboard` and choose "Open apps". Until
+     it's approved it isn't listed there. Under serve, viewers also need a
+     grant;
+   - that it's theirs to change, by asking you, or by editing `src/design.ts`
+     and `src/views/` and running `swamp app build` in its folder
+     ([../app/guide.md](../app/guide.md)).
+
+   End with one open question: what would they like changed in it, such as its
+   views, terms, layout or what it shows first? It's an offer. If they want
+   nothing changed, the factory is done.
 
 When something is stuck or refused, go straight to the troubleshooting table in
 [references/operations.md](references/operations.md).
