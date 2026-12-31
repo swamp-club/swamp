@@ -44,7 +44,8 @@ import { type SilentRelay, startSilentRelay } from "./silent_relay.ts";
 
 await initializeLogging({});
 
-const LIVENESS = { pingAfterMs: 50, answerWithinMs: 500 };
+// long enough that a busy runner does not look silent before the run is named
+const LIVENESS = { pingAfterMs: 50, answerWithinMs: 2_000 };
 
 interface Harness {
   readonly relay: SilentRelay;
@@ -139,28 +140,35 @@ async function withHeldRun(fn: (h: Harness) => Promise<void>): Promise<void> {
   }
 }
 
+/** namedBy: an event the client yields only once it knows the run's id */
 const RUNS = {
-  "workflow run": (options: ServerRunOptions) =>
-    runWorkflowOverServer({
-      ...options,
-      payload: { workflowIdOrName: "held-flow" },
-    }),
-  "method run": (options: ServerRunOptions) =>
-    runModelMethodOverServer({
-      ...options,
-      payload: { modelIdOrName: "held", methodName: "hold" },
-    }),
+  "workflow run": {
+    namedBy: "started",
+    open: (options: ServerRunOptions) =>
+      runWorkflowOverServer({
+        ...options,
+        payload: { workflowIdOrName: "held-flow" },
+      }),
+  },
+  "method run": {
+    namedBy: "executing",
+    open: (options: ServerRunOptions) =>
+      runModelMethodOverServer({
+        ...options,
+        payload: { modelIdOrName: "held", methodName: "hold" },
+      }),
+  },
 };
 
 async function kindsOf(
   run: AsyncIterable<{ kind: string }>,
+  kinds: string[] = [],
 ): Promise<string[]> {
-  const kinds: string[] = [];
   for await (const event of run) kinds.push(event.kind);
   return kinds;
 }
 
-for (const [name, open] of Object.entries(RUNS)) {
+for (const [name, { namedBy, open }] of Object.entries(RUNS)) {
   Deno.test({
     name:
       `silent connection: a client whose path dies mid-run reattaches and gets the ${name}'s result once`,
@@ -169,13 +177,19 @@ for (const [name, open] of Object.entries(RUNS)) {
     fn: () =>
       withHeldRun(async (h) => {
         const notices: string[] = [];
-        const following = kindsOf(open({
-          server: h.server,
-          headers: {},
-          liveness: LIVENESS,
-          log: (message) => notices.push(message),
-        }));
+        const seen: string[] = [];
+        const following = kindsOf(
+          open({
+            server: h.server,
+            headers: {},
+            liveness: LIVENESS,
+            log: (message) => notices.push(message),
+          }),
+          seen,
+        );
         await h.started;
+        // the method can begin before the client is told which run it is
+        await waitFor(() => seen.includes(namedBy), "the run to be named");
         h.relay.goSilent();
         await waitFor(() => h.relay.accepted() >= 2, "the client to reattach");
         h.finish();
@@ -193,17 +207,22 @@ for (const [name, open] of Object.entries(RUNS)) {
     sanitizeResources: false,
     fn: () =>
       withHeldRun(async (h) => {
-        const following = kindsOf(open({
-          server: h.server,
-          headers: {},
-          liveness: LIVENESS,
-          log: () => {},
-          sleep: async () => {
-            h.finish();
-            await waitFor(() => h.registry.size === 0, "the run to end");
-          },
-        }));
+        const seen: string[] = [];
+        const following = kindsOf(
+          open({
+            server: h.server,
+            headers: {},
+            liveness: LIVENESS,
+            log: () => {},
+            sleep: async () => {
+              h.finish();
+              await waitFor(() => h.registry.size === 0, "the run to end");
+            },
+          }),
+          seen,
+        );
         await h.started;
+        await waitFor(() => seen.includes(namedBy), "the run to be named");
         h.relay.goSilent();
         const kinds = await following;
         assertEquals(kinds.filter((kind) => kind === "completed").length, 1);
