@@ -43,7 +43,7 @@ export const serveLocalDownCommand = new Command()
   )
   .option(
     "--force",
-    "Stop now and cut off work that does not end within a short while. A stage that is cut off can do its paid work again",
+    "Stop now and cut off work that does not end within a short while. A stage that is cut off can do its paid work again (not an alias for --yes)",
   )
   .action(async function (options: AnyOptions) {
     const ctx = createContext(options as GlobalOptions, [
