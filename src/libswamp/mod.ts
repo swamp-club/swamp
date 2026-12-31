@@ -2590,6 +2590,7 @@ export {
 export {
   createCurrentWorkspaceLookup,
   createRegisteredWorkspaceNamesLookup,
+  findCurrentWorkspace,
 } from "./workspace/current_workspace.ts";
 export {
   createCrossWorkspaceSearchDeps,

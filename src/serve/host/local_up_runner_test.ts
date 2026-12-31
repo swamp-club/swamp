@@ -42,7 +42,11 @@ class World {
     folder: REPO,
     registeredName: null,
     serverAddress: null,
-    sharedDatastore: false,
+    datastore: {
+      type: "filesystem",
+      path: "/repos/shop/.swamp",
+      shared: false,
+    },
     lifecycles: ["shop/order"],
   };
   username: string | null = "ann";
@@ -57,6 +61,7 @@ class World {
   mark: LocalServeMark | null = null;
   owned = false;
   servedElsewhere = false;
+  serviceManager = false;
   healthy = true;
   /** how many looks a started host's root is still not answering */
   rootSlowFor = 2;
@@ -89,6 +94,7 @@ class World {
   }
 
   deps(): LocalUpDeps {
+    const serviceManager = this.serviceManager;
     const startHost = () => {
       if (this.hostRuns) return false;
       this.#change("host");
@@ -97,7 +103,11 @@ class World {
     const signIn = (how: string) => {
       this.#change(how);
       this.signedIn = true;
-      return Promise.resolve({ kind: "renewed" as const, expiresAt: EXPIRES });
+      return Promise.resolve({
+        kind: "renewed" as const,
+        createdAt: "",
+        expiresAt: EXPIRES,
+      });
     };
     return {
       repo: () => Promise.resolve(this.repo),
@@ -136,11 +146,11 @@ class World {
         assert(this.hostRuns && this.rootSlowFor <= 0);
         return signIn("renew");
       },
-      findHost: async function* () {
+      findHost: async function* (claimService) {
+        if (serviceManager) await claimService();
         if (startHost()) yield { kind: "host-started" };
         return ADDRESS;
       },
-      installedService: () => false,
       rootAnswers: () => Promise.resolve(this.rootSlowFor-- <= 0),
       mark: () => Promise.resolve(this.mark),
       saveMark: (mark) => {
@@ -222,8 +232,11 @@ Deno.test("runLocalUp: refuses what it must not touch, before any change", async
     ["serverAddress", (w) => {
       w.repo = { ...w.repo, serverAddress: "https://team" };
     }],
-    ["shared with other checkouts", (w) => {
-      w.repo = { ...w.repo, sharedDatastore: true };
+    ["type: @swamp/s3-datastore", (w) => {
+      w.repo = {
+        ...w.repo,
+        datastore: { type: "@swamp/s3-datastore", path: null, shared: true },
+      };
     }],
     ["declares a lifecycle", (w) => {
       w.repo = { ...w.repo, lifecycles: [] };
@@ -339,4 +352,19 @@ Deno.test("runLocalUp: a root that never answers is named, not asked", async () 
   const world = new World();
   world.rootSlowFor = Infinity;
   await assertRejects(() => world.up(), Error, "did not answer after 120 s");
+});
+
+Deno.test("runLocalUp: a crash while the login service is installed still leaves it claimed", async () => {
+  const world = new World();
+  world.serviceManager = true;
+  world.crashAt = 5;
+  await assertRejects(() => world.up(), Error, "crash");
+  assertEquals(world.mark?.installedService, true);
+  world.crashAt = 0;
+  world.serviceManager = false;
+  assertEquals(await world.up(), {
+    ...UP,
+    alreadyRunning: false,
+    installedService: true,
+  });
 });

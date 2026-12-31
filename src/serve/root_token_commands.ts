@@ -18,8 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { z } from "zod";
-import { swampInvocation } from "../swamp_invocation.ts";
-import type { RootTokens } from "./local_sign_in.ts";
+import { swampInvocation } from "./swamp_invocation.ts";
+import type { RootTokens } from "./host/local_sign_in.ts";
 
 const TOKEN_COMMAND_TIMEOUT_MS = 60_000;
 
@@ -93,7 +93,10 @@ export function rootTokenCommands(
 
 function errorOf(stderr: string): string {
   try {
-    const { error } = JSON.parse(stderr) as { error?: unknown };
+    // the address line a command sent to a server prints first is no JSON
+    const { error } = JSON.parse(stderr.slice(stderr.indexOf("{"))) as {
+      error?: unknown;
+    };
     if (typeof error === "string") return error;
   } catch {
     // not the child's JSON error

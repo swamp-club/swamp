@@ -150,6 +150,24 @@ export const SERVE_LOCAL_ROUTES: readonly CommandRoute[] = [
     needsFullTree: false,
     load: async () => (await import("./serve_local_up.ts")).serveLocalUpCommand,
   },
+  {
+    name: "status",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_local_status.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_local_status.ts")).serveLocalStatusCommand,
+  },
+  {
+    name: "down",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_local_down.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_local_down.ts")).serveLocalDownCommand,
+  },
 ];
 
 export const SERVE_WORKSPACE_ROUTES: readonly CommandRoute[] = [

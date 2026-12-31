@@ -309,6 +309,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/local/workspace_hub.ts: spawnDashboardChild": CLI_REINVOCATION,
     "src/serve/workspace_provision_process.ts: childHostedWorkspaceProvisioner":
       CLI_REINVOCATION,
+    "src/serve/root_token_commands.ts: rootTokenCommands":
+      "Re-runs swamp access token with a generated token name, a user id and " +
+      "an address or folder on argv; no expression reaches it. A revealed " +
+      "token comes back on stdout and is stored only as the user's sign-in.",
     "src/serve/root_workspace_process.ts: childRootWorkspaceCreator":
       CLI_REINVOCATION,
     "src/serve/detached_host_process.ts: launchDetachedHost":
@@ -574,6 +578,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       CONFIG_WRITE,
     "src/infrastructure/persistence/hosted_workspace_file_repository.ts: HostedWorkspaceFileRepository":
       CONFIG_WRITE,
+    "src/infrastructure/persistence/local_serve_mark_file.ts: LocalServeMarkFileRepository":
+      "Writes a workspace's name and folder, whether its login service was " +
+      "installed, and the username and dates of a sign-in, never its token; " +
+      "no expression reaches it.",
     "src/serve/host/root_workspace.ts: writeRecord":
       "Writes the host's root workspace record: a fixed workspace name, the " +
       "folder swamp workspace create made and that repo's repoId; no " +

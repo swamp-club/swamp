@@ -17,9 +17,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, cyan, dim, green, yellow } from "@std/fmt/colors";
+import { bold, cyan, dim, green, red, yellow } from "@std/fmt/colors";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
+import type {
+  LocalDatastore,
+  LocalServeFacts,
+  LocalServeHealth,
+} from "../../domain/serve/local_serve.ts";
+import type {
+  LocalDownEvent,
+  LocalRun,
+} from "../../serve/host/local_down_runner.ts";
 import type { LocalUpEvent } from "../../serve/host/local_up_runner.ts";
 import type { OutputMode } from "./output.ts";
 import { renderAttachedStartEvent } from "./serve_attach_output.ts";
@@ -84,10 +93,153 @@ function logText(
             dim(
               `Your sign-in is good until ${
                 one(event.signInExpiresAt)
-              } and is renewed before then.`,
+              } and the serve host renews it while it runs.`,
             ),
           ]
           : []),
       ].join("\n");
   }
+}
+
+function runLines(runs: readonly LocalRun[]): string[] {
+  return runs.map((run) => `  ${one(run.what)} ${dim(`(${one(run.id)})`)}`);
+}
+
+export function renderLocalDownEvent(
+  event: LocalDownEvent,
+  mode: OutputMode,
+): void {
+  if (mode === "json") {
+    const { kind, ...rest } = event;
+    console.log(JSON.stringify({ status: kind, ...rest }));
+    return;
+  }
+  writeOutput(downText(event).join("\n"));
+}
+
+function downText(event: LocalDownEvent): string[] {
+  switch (event.kind) {
+    case "not-up":
+      return [
+        "This repo is not served by swamp serve local up; nothing to stop.",
+      ];
+    case "running":
+      if (event.runs === null) {
+        return [
+          yellow(
+            "The serve did not say what it is running, so work it interrupts cannot be named.",
+          ),
+        ];
+      }
+      return [
+        event.waiting
+          ? "Waiting for running work to finish:"
+          : yellow("Interrupting running work:"),
+        ...runLines(event.runs),
+      ];
+    case "down":
+      return [
+        `${green("✓")} Stopped serving ${
+          bold(one(event.name))
+        }; this repo's commands run here again.`,
+        ...(event.interrupted.length > 0
+          ? ["Interrupted:", ...runLines(event.interrupted)]
+          : []),
+        ...(event.serviceRemoved
+          ? [
+            dim(
+              "The serve host's login service was removed, since no other repo uses it.",
+            ),
+          ]
+          : []),
+        ...(event.hostRuns
+          ? [
+            dim(
+              "The serve host keeps running; stop it with swamp serve host stop.",
+            ),
+          ]
+          : []),
+      ];
+  }
+}
+
+export function renderLocalServeStatus(
+  report: {
+    readonly facts: LocalServeFacts;
+    readonly folder: string;
+    readonly address: string | null;
+    readonly datastore: LocalDatastore | null;
+  },
+  health: LocalServeHealth,
+  mode: OutputMode,
+): void {
+  const { facts, folder, address, datastore } = report;
+  const reasons = health.kind === "unhealthy"
+    ? health.reasons
+    : health.kind === "starting"
+    ? [health.reason]
+    : [];
+  if (mode === "json") {
+    console.log(JSON.stringify(
+      {
+        status: health.kind,
+        reasons,
+        name: facts.name,
+        folder,
+        address,
+        datastore,
+        reactsTo: facts.listening?.types ?? [],
+        signIn: facts.signIn,
+      },
+      null,
+      2,
+    ));
+    return;
+  }
+  if (health.kind === "stopped") {
+    writeOutput(
+      "Stopped: this repo is not served. Start it with swamp serve local up.",
+    );
+    return;
+  }
+  const paint = health.kind === "healthy"
+    ? green
+    : health.kind === "starting"
+    ? yellow
+    : red;
+  writeOutput([
+    `${
+      bold(paint(
+        health.kind === "unhealthy"
+          ? "Not healthy"
+          : health.kind === "healthy"
+          ? "Healthy"
+          : "Starting",
+      ))
+    }: ${bold(one(facts.name ?? ""))} at ${one(address ?? "no address yet")}`,
+    ...reasons.map((reason) => `  - ${one(reason)}`),
+    ...(datastore === null ? [] : [
+      dim(
+        `Datastore: ${one(datastore.type)}${
+          datastore.path === null ? "" : ` at ${one(datastore.path)}`
+        }`,
+      ),
+    ]),
+    ...(facts.declaredTypes.length > 0
+      ? [
+        dim(
+          `Lifecycles with triggers: ${
+            facts.declaredTypes.map(one).join(", ")
+          }`,
+        ),
+      ]
+      : []),
+    dim(
+      facts.signIn === null
+        ? "Sign-in: your own, which is not renewed for you; swamp auth server-login makes a new one when it ends."
+        : `Sign-in: good until ${one(facts.signIn.expiresAt)}, last renewed ${
+          one(facts.signIn.createdAt)
+        }, renewed while the host runs`,
+    ),
+  ].join("\n"));
 }

@@ -17,11 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * what a command does in a repo that swamp serve local up serves:
- * `serve` sends it to that serve, `refuse` would write the data that serve
- * holds and cannot be sent to it, `here` runs it as in any other repo
- */
+/** in a repo served locally: sent to its serve, refused as a write beside it, or run here as anywhere */
 export type LocalServeCommandRule = "serve" | "refuse" | "here";
 
 /** the longest matching path answers; the rules test requires every command matched */

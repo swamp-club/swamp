@@ -21,6 +21,9 @@ import { assertEquals, assertThrows } from "@std/assert";
 import type { HostRecordView } from "./attached_start.ts";
 import { HostedWorkspace } from "./hosted_workspace.ts";
 import {
+  localDatastoreRefusal,
+  type LocalServeFacts,
+  localServeHealth,
   localServeLookup,
   type LocalServeLookupInput,
   localServeMark,
@@ -153,4 +156,87 @@ Deno.test("tokenNeedsRenewal: once less than a third of the lifetime is left", (
     tokenNeedsRenewal({ ...token, expiresAt: "soon" }, new Date(0)),
     true,
   );
+});
+
+const HEALTHY: LocalServeFacts = {
+  name: "shop",
+  wantedActive: true,
+  hostLive: true,
+  state: "ready",
+  stateReason: null,
+  listening: { enabled: true, looked: true, types: ["@shop/order"] },
+  unreachable: null,
+  declaredTypes: ["@shop/order"],
+  triggerProblems: [],
+  signIn: {
+    createdAt: "2026-01-01T00:00:00.000Z",
+    expiresAt: "2026-01-31T00:00:00.000Z",
+  },
+};
+const LISTENING = HEALTHY.listening!;
+
+for (
+  const [what, over, kind] of [
+    ["everything in order", {}, "healthy"],
+    ["no lifecycle with triggers", {
+      declaredTypes: [],
+      listening: { ...LISTENING, types: [] },
+    }, "healthy"],
+    ["a sign-in of the user's own", { signIn: null }, "healthy"],
+    ["not served", { name: null }, "stopped"],
+    ["suspended", { wantedActive: false }, "stopped"],
+    ["a dead host whose files say ready", { hostLive: false }, "unhealthy"],
+    ["no status yet", { state: null }, "starting"],
+    ["a serve in backoff", { state: "backoff" }, "unhealthy"],
+    ["a serve that does not answer", { listening: null }, "unhealthy"],
+    ["triggers turned off", {
+      listening: { ...LISTENING, enabled: false },
+    }, "unhealthy"],
+    ["no look yet", {
+      listening: { enabled: true, looked: false, types: [] },
+    }, "starting"],
+    ["a type the serve does not know", {
+      declaredTypes: ["@shop/order", "@shop/refund"],
+    }, "unhealthy"],
+    ["a trigger that would be refused", {
+      triggerProblems: ["no grant"],
+    }, "unhealthy"],
+    ["a problem found before the first look", {
+      listening: { enabled: true, looked: false, types: [] },
+      triggerProblems: ["no grant"],
+    }, "unhealthy"],
+  ] as [string, Partial<LocalServeFacts>, string][]
+) {
+  Deno.test(`localServeHealth: ${what} is ${kind}`, () => {
+    assertEquals(
+      localServeHealth({ ...HEALTHY, ...over }, new Date("2026-01-10")).kind,
+      kind,
+    );
+  });
+}
+
+Deno.test("localServeHealth: an ended sign-in is not healthy", () => {
+  assertEquals(
+    localServeHealth(HEALTHY, new Date("2026-02-01")).kind,
+    "unhealthy",
+  );
+});
+
+Deno.test("localDatastoreRefusal: names the setting of a shared datastore, and only its type when it is no folder", () => {
+  const own = { type: "filesystem", path: "/repos/shop/.swamp", shared: false };
+  assertEquals(localDatastoreRefusal(own), null);
+  for (
+    const [datastore, setting] of [
+      [
+        { type: "filesystem", path: "/mnt/team", shared: true },
+        "path: /mnt/team",
+      ],
+      [
+        { type: "@swamp/s3-datastore", path: null, shared: true },
+        "type: @swamp/s3-datastore",
+      ],
+    ] as const
+  ) {
+    assertEquals(localDatastoreRefusal(datastore)?.includes(setting), true);
+  }
 });

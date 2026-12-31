@@ -35,9 +35,19 @@ import {
 const MARK_FILE_SUFFIX = ".local.yaml";
 const MAX_MARK_FILE_BYTES = 8 * 1024;
 
+const isoTime = z.union([z.string().min(1), z.date()]).transform((value) =>
+  value instanceof Date ? value.toISOString() : value
+);
+
 const MarkSchema = z.object({
   folder: z.string().min(1),
   installedService: z.boolean(),
+  signIn: z.object({
+    username: z.string().min(1),
+    createdAt: isoTime,
+    expiresAt: isoTime,
+  }).strict()
+    .optional(),
 }).strict();
 
 export type LocalServeMarkRead =
@@ -94,10 +104,10 @@ export class LocalServeMarkFileRepository {
   }
 
   async save(mark: LocalServeMark): Promise<void> {
-    const { name, folder, installedService } = localServeMark(mark);
+    const { name, ...content } = localServeMark(mark);
     await atomicWriteTextFile(
       localServeMarkPath(this.stateDir, name),
-      stringifyYaml({ folder, installedService }),
+      stringifyYaml(content),
       { mode: 0o600 },
     );
   }

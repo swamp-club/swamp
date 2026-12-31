@@ -17,10 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join, resolve } from "@std/path";
+import { dirname, join, resolve } from "@std/path";
+import { stringify as stringifyYaml } from "@std/yaml";
 import type { Logger } from "@logtape/logtape";
-import { UserError } from "../domain/errors.ts";
-import type { ServeAuthFound } from "../domain/serve/local_serve.ts";
+import { markErrorPaths, UserError, userErrorCode } from "../domain/errors.ts";
+import {
+  type LocalDatastore,
+  type ServeAuthFound,
+  serveAuthVerdict,
+} from "../domain/serve/local_serve.ts";
 import { isCustomDatastoreConfig } from "../domain/datastore/datastore_config.ts";
 import {
   isInvalidLifecycle,
@@ -55,12 +60,10 @@ import { hostChildEnv } from "../serve/host/child_env.ts";
 import { startDetachedHost } from "../serve/host/detached_host_launcher.ts";
 import { findHost } from "../serve/host/host_finder.ts";
 import { HostConfig, isWithin } from "../serve/host/host_config.ts";
-import { locateHostYaml } from "../serve/host/host_layout.ts";
+import { DEFAULT_HOST_YAML } from "../serve/host/default_host_yaml.ts";
+import type { HealthSnapshot } from "../serve/health_collector.ts";
+import { hostLayout, readHostYamlFile } from "../serve/host/host_layout.ts";
 import { checkHostConfig } from "../serve/host/serve_host.ts";
-import {
-  ensureLocalSignIn,
-  type LocalSignInDeps,
-} from "../serve/host/local_sign_in.ts";
 import {
   LOCAL_UP_COMMAND,
   type LocalRepoFacts,
@@ -71,11 +74,13 @@ import {
   resolveRootWorkspace,
   ROOT_WORKSPACE_NAME,
   rootWorkspaceLocation,
+  SERVE_CONFIG_PATH,
 } from "../serve/host/root_workspace.ts";
 import {
-  rootTokenCommands,
-  type RootTokenTarget,
-} from "../serve/host/root_token_commands.ts";
+  ensureRootSignIn,
+  ownRootMark,
+  renewThroughRoot,
+} from "./local_root_sign_in.ts";
 import {
   hostConfiguredParent,
   hostWorkspaceStore,
@@ -83,10 +88,7 @@ import {
 import type { WorkspaceChangeResponse } from "../serve/protocol.ts";
 import { WorkspaceChangeReplySchema } from "../serve/reply_schemas.ts";
 import { childRootWorkspaceCreator } from "../serve/root_workspace_process.ts";
-import {
-  loadServeConfig,
-  writeServeConfigFile,
-} from "../serve/serve_config.ts";
+import { loadServeConfig } from "../serve/serve_config.ts";
 import { createHostFinderDeps } from "./host_finder_deps.ts";
 import { enableHostDaemon } from "./commands/serve_host_daemon.ts";
 import { workspaceServeConfig } from "./hosted_workspace_provision.ts";
@@ -107,10 +109,12 @@ import {
   type WorkspaceRequestDeps,
 } from "./serve_workspace_request.ts";
 
+const HEALTH_TIMEOUT_MS = 15_000;
 const ROOT_PROBE_TIMEOUT_MS = 5_000;
+const ROOT_LOCK_WAIT_MS = 60_000;
 
-/** up names the address itself, once */
-const QUIET_REQUESTS: WorkspaceRequestDeps = {
+/** the local commands name the address themselves, once */
+export const QUIET_REQUESTS: WorkspaceRequestDeps = {
   resolveToken: resolveServerTokenFromOptions,
   request: (options, request, schema) =>
     requestServerResponse(
@@ -154,9 +158,8 @@ export async function writeTokenServeConfig(
   folder: string,
   username: string,
 ): Promise<void> {
-  await writeServeConfigFile(
-    folder,
-    workspaceServeConfig({
+  const text = stringifyYaml({
+    ...workspaceServeConfig({
       access: {
         mode: "token",
         oauthProvider: null,
@@ -167,7 +170,44 @@ export async function writeTokenServeConfig(
       admin: `user:${username}`,
       adminSubject: null,
     }),
-  );
+  });
+  const path = join(folder, SERVE_CONFIG_PATH);
+  await Deno.mkdir(dirname(path), { recursive: true });
+  // never over a file that appeared since the check; one cut short has no mode, which is refused
+  try {
+    await Deno.writeTextFile(path, text, { createNew: true });
+  } catch (error) {
+    if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+    // two ups at once write the same; what anyone else wrote is judged as any existing file
+    if (serveAuthVerdict(serveAuthFound(folder), false).kind === "refuse") {
+      throw markErrorPaths(
+        new UserError(
+          `${path} appeared while ${LOCAL_UP_COMMAND} ran. Run it again.`,
+        ),
+        [path],
+      );
+    }
+  }
+}
+
+/** the sign-in is this user's alone, and only a listener on this computer keeps the serve so */
+function refuseHostConfig(config: HostConfig): void {
+  if (config.root !== null) {
+    throw markErrorPaths(
+      new UserError(
+        `${config.source} sets root: ${config.root}, and a host with a root of its own takes no repo from ${LOCAL_UP_COMMAND}. Remove root: from it and restart the host, or use that host's own swamp serve workspace commands.`,
+      ),
+      [config.root],
+    );
+  }
+  if (
+    config.offLoopback || config.trustProxy ||
+    config.allowUnauthenticatedBehindProxy || config.noAuthRefusal() !== null
+  ) {
+    throw new UserError(
+      `${config.source} makes the serve host reachable from outside this computer (its listen.host, address or trust-proxy), and ${LOCAL_UP_COMMAND} is for this computer alone. Use that host's swamp serve workspace commands instead.`,
+    );
+  }
 }
 
 export async function readLocalRepo(repoDir: string): Promise<LocalRepoFacts> {
@@ -186,23 +226,49 @@ export async function readLocalRepo(repoDir: string): Promise<LocalRepoFacts> {
   };
   // the rest reads the datastore, which such a repo has at its server
   if (facts.serverAddress !== null) {
-    return { ...facts, sharedDatastore: false, lifecycles: [] };
+    return { ...facts, datastore: null, lifecycles: [] };
   }
-  const { datastoreConfig } = await resolveDatastoreForRepo(folder);
-  const sharedDatastore = isCustomDatastoreConfig(datastoreConfig) ||
-    !isWithin(folder, await realPathOrSelf(resolve(datastoreConfig.path)));
-  if (sharedDatastore) {
-    return { ...facts, sharedDatastore, lifecycles: [] };
+  const datastore = await localDatastoreOf(folder);
+  if (datastore.shared) {
+    return { ...facts, datastore, lifecycles: [] };
   }
-  return { ...facts, sharedDatastore, lifecycles: await lifecyclesOf(folder) };
+  return {
+    ...facts,
+    datastore,
+    lifecycles: (await lifecyclesOf(folder)).names,
+  };
 }
 
-async function lifecyclesOf(folder: string): Promise<string[]> {
+/** a repo with no datastore setting has the filesystem one inside it */
+export async function localDatastoreOf(
+  folder: string,
+): Promise<LocalDatastore> {
+  const { datastoreConfig } = await resolveDatastoreForRepo(folder);
+  if (isCustomDatastoreConfig(datastoreConfig)) {
+    return { type: datastoreConfig.type, path: null, shared: true };
+  }
+  const path = await realPathOrSelf(resolve(datastoreConfig.path));
+  return {
+    type: datastoreConfig.type,
+    path,
+    shared: !isWithin(folder, path),
+  };
+}
+
+interface RepoLifecycles {
+  /** behaviors with a lifecycle */
+  readonly names: readonly string[];
+  /** types of the behaviors whose lifecycle has triggers */
+  readonly reacting: readonly string[];
+}
+
+export async function lifecyclesOf(folder: string): Promise<RepoLifecycles> {
   const { repoContext } = await requireInitializedRepoReadOnly({
     repoDir: folder,
     outputMode: "json",
   });
-  const found: string[] = [];
+  const names: string[] = [];
+  const reacting = new Set<string>();
   for (
     const { definition, type } of await repoContext.definitionRepo
       .findAllGlobal()
@@ -215,11 +281,13 @@ async function lifecyclesOf(folder: string): Promise<string[]> {
       name: definition.name,
       tags: definition.tags,
     });
-    if (lifecycle !== undefined && !isInvalidLifecycle(lifecycle)) {
-      found.push(definition.name);
+    if (lifecycle === undefined || isInvalidLifecycle(lifecycle)) continue;
+    names.push(definition.name);
+    if ((lifecycle.lifecycle.triggers ?? []).length > 0) {
+      reacting.add(type.normalized);
     }
   }
-  return found;
+  return { names, reacting: [...reacting].sort() };
 }
 
 /** the serve that holds the repo's datastore for its whole life, if one does */
@@ -230,6 +298,24 @@ async function servedNow(folder: string): Promise<boolean> {
     (await v3LocationOf(resolution)).path,
   );
   return holder?.state === "held" && holder.record?.role === "serve";
+}
+
+/** the workspace's own health report, as its admin */
+export async function readHealth(address: string): Promise<HealthSnapshot> {
+  const token = await resolveServerTokenFromOptions(address, {
+    server: address,
+  });
+  using client = createTlsHttpClient({ caCerts: caCertsFor(address) });
+  const response = await fetch(`${address}/api/v1/health`, {
+    client,
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+    signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`it answered ${response.status} to a health request`);
+  }
+  return await response.json() as HealthSnapshot;
 }
 
 async function rootAnswers(address: string): Promise<boolean> {
@@ -260,7 +346,8 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
   const shellEnv = Deno.env.toObject();
   const cwd = Deno.cwd();
   const childEnv = hostChildEnv(shellEnv, { swampHome, configDir, cwd });
-  const stateDir = join(swampHome, "host");
+  const layout = hostLayout(dirs);
+  const { stateDir } = layout;
   const finder = createHostFinderDeps({
     command: LOCAL_UP_COMMAND,
     stateDir,
@@ -274,11 +361,12 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
   const marks = new LocalServeMarkFileRepository(stateDir);
   const wanted = new HostedWorkspaceFileRepository(stateDir);
   const credentials = new FileServerCredentialRepository({ fileOnly: true });
-  let installedService = false;
 
+  // read only: the host's own start writes a missing host.yaml, after every check has passed
   const hostConfig = async () => {
-    const { layout, text } = await locateHostYaml(dirs);
+    const text = await readHostYamlFile(layout.configFile) ?? DEFAULT_HOST_YAML;
     const config = HostConfig.parse(text, layout);
+    refuseHostConfig(config);
     await checkHostConfig(config);
     return config;
   };
@@ -291,21 +379,29 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
       configuredParent: hostConfiguredParent(configDir),
     }),
   });
-  const signInDeps = (
-    address: string,
-    target: RootTokenTarget,
-  ): LocalSignInDeps => ({
-    tokens: rootTokenCommands(target, { env: childEnv, cwd: swampHome }),
-    stored: () => credentials.get(address),
-    store: (credential) => credentials.save(credential),
-    now: () => new Date(),
-    newId: () => crypto.randomUUID().slice(0, 8),
-    warnNotRevoked: (name, error) =>
-      logger.warn(
-        "The earlier sign-in {name} was not revoked, so it stays valid until it expires: {error}",
-        { name, error },
-      ),
+  const signInOptions = (rootFolder: string, address: string) => ({
+    stateDir,
+    rootFolder,
+    address,
+    childEnv,
+    cwd: swampHome,
+    logger,
   });
+  // another up holds the lock while it prepares the root, and then a host does
+  const lockHostOrFindIt = async () => {
+    const until = Date.now() + ROOT_LOCK_WAIT_MS;
+    while (true) {
+      const record = await finder.readHostRecord();
+      if (record.kind === "found" && record.liveness === "live") return null;
+      try {
+        return await acquireHostStateLock(stateDir);
+      } catch (error) {
+        if (
+          userErrorCode(error) !== "host_state_locked" || Date.now() >= until
+        ) throw error;
+      }
+    }
+  };
   const markOf = async (name: string) => {
     const read = await marks.find(name);
     if (read.kind === "unreadable") throw new UserError(read.reason);
@@ -316,7 +412,7 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
     repo: async () => {
       if (shellEnv.SWAMP_DATASTORE) {
         throw new UserError(
-          `SWAMP_DATASTORE is set, and a serve host gives it to no workspace, so the local serve would use another datastore than this shell. Unset it, then run ${LOCAL_UP_COMMAND} again.`,
+          `SWAMP_DATASTORE is set, and a serve host passes it to no workspace, so the local serve would use another datastore than this shell. Unset it, then run ${LOCAL_UP_COMMAND} again.`,
         );
       }
       return await readLocalRepo(options.repoDir);
@@ -324,12 +420,10 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
     username: async () => (await new AuthRepository().load())?.username || null,
     hostAddress: async () => (await hostConfig()).address,
     root: async () => {
-      const config = await hostConfig();
-      if (config.root !== null) return { folder: config.root, ours: false };
-      const plan = await planRootWorkspace(rootDeps(config));
+      const plan = await planRootWorkspace(rootDeps(await hostConfig()));
       if (plan.kind === "create") return { folder: null, ours: true };
-      const mark = await markOf(ROOT_WORKSPACE_NAME);
-      return { folder: plan.folder, ours: mark?.folder === plan.folder };
+      const mark = await ownRootMark(stateDir, plan.folder);
+      return { folder: plan.folder, ours: mark !== null };
     },
     auth: serveAuthFound,
     wanted: (name) => wanted.findByName(name),
@@ -361,7 +455,8 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
       const config = await hostConfig();
       const deps = rootDeps(config);
       // no host starts, and none makes the root, while this holds the host's lock
-      const lock = await acquireHostStateLock(config.stateDir);
+      const lock = await lockHostOrFindIt();
+      if (lock === null) return null;
       try {
         const plan = await planRootWorkspace(deps);
         if (plan.kind === "create") {
@@ -376,30 +471,30 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
           ...deps,
           creator: childRootWorkspaceCreator({ env: childEnv, cwd: swampHome }),
         });
-        await marks.save({
-          name: ROOT_WORKSPACE_NAME,
-          folder: root.folder,
-          installedService: false,
-        });
         if (serveAuthFound(root.folder).kind === "no-file") {
           await writeTokenServeConfig(root.folder, username);
         }
-        return await ensureLocalSignIn(
-          address,
-          username,
-          signInDeps(address, { kind: "folder", folder: root.folder }),
-        );
+        return await ensureRootSignIn(username, {
+          ...signInOptions(root.folder, address),
+          target: { kind: "folder", folder: root.folder },
+        });
       } finally {
         lock.release();
       }
     },
-    renewSignIn: (address, username) =>
-      ensureLocalSignIn(
-        address,
+    renewSignIn: async (address, username) => {
+      const plan = await planRootWorkspace(rootDeps(await hostConfig()));
+      if (plan.kind === "create") {
+        throw new UserError(
+          `The serve host runs, but its root workspace is gone. Run swamp serve host stop, then ${LOCAL_UP_COMMAND} again.`,
+        );
+      }
+      return await renewThroughRoot(
         username,
-        signInDeps(address, { kind: "server", address }),
-      ),
-    findHost: () =>
+        signInOptions(plan.folder, address),
+      );
+    },
+    findHost: (claimService) =>
       findHost({
         ...finder,
         startDetachedHost: async () => {
@@ -407,18 +502,20 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
             return await finder.startDetachedHost();
           }
           const mode = "agent";
+          const scheduler = await createHostServiceScheduler({ mode });
+          // one the user installed is theirs to remove
+          if (!(await scheduler.status()).enabled) await claimService();
           const enabled = await enableHostDaemon({
             mode,
             os: Deno.build.os,
             binaryPath: Deno.execPath(),
             shellPath: shellEnv.PATH,
             clubApiKeyFile: undefined,
-            scheduler: await createHostServiceScheduler({ mode }),
+            scheduler,
           });
           for (const warning of enabled.warnings) {
             logger.warn("{warning}", { warning });
           }
-          installedService = true;
           return await startDetachedHost({
             version: finder.version,
             readHostRecord: finder.readHostRecord,
@@ -432,7 +529,6 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
           });
         },
       }),
-    installedService: () => installedService,
     rootAnswers,
     mark: markOf,
     saveMark: (mark) => marks.save(mark),
@@ -449,11 +545,7 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
       return read.kind === "found" ? read.status : null;
     },
     checkHealth: async (server) => {
-      const token = await resolveServerTokenFromOptions(server, { server });
-      await requestServerResponse<unknown>(
-        { server, ...(token ? { token } : {}), remoteIndicator: false },
-        { type: "server.version", payload: {} },
-      );
+      await readHealth(server);
     },
     sleep: (ms) => finder.sleep(ms, signal),
     now: () => Date.now(),

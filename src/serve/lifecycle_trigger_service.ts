@@ -289,6 +289,11 @@ export class LifecycleTriggerService {
     await this.tick();
   }
 
+  /** whether it knows the behaviors it watches; false until the first look after taking the lead */
+  get looked(): boolean {
+    return this.#built;
+  }
+
   /** a transition this serve recorded: the behavior is observed on the next tick */
   noteTransition({ type, modelId }: RecordedTransition): void {
     if (this.#marked.has(modelId)) return;

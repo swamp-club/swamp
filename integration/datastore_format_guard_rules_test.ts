@@ -146,6 +146,8 @@ const GUARDED_PINNED = [
   "src/serve/handlers/admin_handlers.ts:handleDoctorDatastores (x2)",
   // reads the names; doctor opens the datastore past the guard first
   "src/infrastructure/datastore_v3/definition_name_inspection.ts:inspectBehaviorNames",
+  // reads the lease holder of a config from resolveDatastoreForRepo; it takes no lock
+  "src/cli/local_serve_deps.ts:servedNow",
   "src/cli/commands/datastore_lock.ts:datastoreLockReleaseCommand (x2)",
   "src/cli/commands/datastore_lock.ts:datastoreLockStatusCommand (x4)",
   "src/cli/commands/datastore_namespace.ts:buildMigrateDeps",

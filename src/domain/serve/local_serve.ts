@@ -19,6 +19,7 @@
 
 import type { HostRecordView } from "./attached_start.ts";
 import type { HostedWorkspace } from "./hosted_workspace.ts";
+import type { ObservedServeState } from "./managed_serve.ts";
 import { parseWorkspaceName } from "../workspace/workspace_name.ts";
 
 /** what a repo's serve.yaml says of sign-in; a missing file and a missing mode both run as none */
@@ -66,6 +67,13 @@ export interface LocalServeMark {
   readonly folder: string;
   /** up installed the login service, so down may remove it */
   readonly installedService: boolean;
+  /** on the host's root only: the sign-in up made and the host renews */
+  readonly signIn?: LocalSignInDates & { readonly username: string };
+}
+
+export interface LocalSignInDates {
+  readonly createdAt: string;
+  readonly expiresAt: string;
 }
 
 export function localServeMark(mark: LocalServeMark): LocalServeMark {
@@ -73,6 +81,7 @@ export function localServeMark(mark: LocalServeMark): LocalServeMark {
     name: parseWorkspaceName(mark.name),
     folder: mark.folder,
     installedService: mark.installedService,
+    ...(mark.signIn !== undefined ? { signIn: mark.signIn } : {}),
   };
 }
 
@@ -124,7 +133,7 @@ export function workspaceAddress(hostAddress: string, name: string): string {
 
 /** early enough that a host off for a third of the lifetime still renews in time */
 export function tokenNeedsRenewal(
-  token: { readonly createdAt: string; readonly expiresAt: string },
+  token: LocalSignInDates,
   now: Date,
 ): boolean {
   const created = Date.parse(token.createdAt);
@@ -132,4 +141,113 @@ export function tokenNeedsRenewal(
   // a time that cannot be read gives no proof that the token is still good
   if (Number.isNaN(created) || Number.isNaN(expires)) return true;
   return expires - now.getTime() < (expires - created) / 3;
+}
+
+/** the datastore the repo is configured with, which its serve uses as it is */
+export interface LocalDatastore {
+  readonly type: string;
+  /** null for a type that is not a folder: its settings may hold a secret */
+  readonly path: string | null;
+  /** other checkouts can reach it, so another serve may too */
+  readonly shared: boolean;
+}
+
+/** why up does not serve a repo on this datastore, or null when it does */
+export function localDatastoreRefusal(
+  datastore: LocalDatastore,
+): string | null {
+  if (!datastore.shared) return null;
+  const setting = datastore.path === null
+    ? `datastore: type: ${datastore.type}`
+    : `datastore: path: ${datastore.path}`;
+  return `This repo's .swamp.yaml sets ${setting}, a datastore other checkouts can share, and a local serve does not support one yet: two computers could each serve it. Support for it is planned, with one computer serving at a time. Until then, run swamp serve here yourself.`;
+}
+
+export interface LocalServeFacts {
+  /** null when the repo is not served by up */
+  readonly name: string | null;
+  readonly wantedActive: boolean;
+  readonly hostLive: boolean;
+  readonly state: ObservedServeState | null;
+  readonly stateReason: string | null;
+  /** null when the serve could not be asked, with the reason beside it */
+  readonly listening:
+    | {
+      readonly enabled: boolean;
+      readonly looked: boolean;
+      readonly types: readonly string[];
+    }
+    | null;
+  readonly unreachable: string | null;
+  /** types of this repo's behaviors whose lifecycle has triggers */
+  readonly declaredTypes: readonly string[];
+  /** a trigger the serve would fire and see refused */
+  readonly triggerProblems: readonly string[];
+  /** null for a sign-in up did not make */
+  readonly signIn: LocalSignInDates | null;
+}
+
+export type LocalServeHealth =
+  | { readonly kind: "stopped" }
+  | { readonly kind: "starting"; readonly reason: string }
+  | { readonly kind: "unhealthy"; readonly reasons: readonly string[] }
+  | { readonly kind: "healthy" };
+
+/** the host is judged first: a killed one leaves files that still say ready */
+export function localServeHealth(
+  facts: LocalServeFacts,
+  now: Date,
+): LocalServeHealth {
+  if (facts.name === null || !facts.wantedActive) return { kind: "stopped" };
+  if (!facts.hostLive) {
+    return { kind: "unhealthy", reasons: ["the serve host is not running"] };
+  }
+  if (facts.state === null || facts.state === "starting") {
+    return { kind: "starting", reason: "its serve has not finished starting" };
+  }
+  if (facts.state !== "ready") {
+    return {
+      kind: "unhealthy",
+      reasons: [
+        `its serve is ${facts.state}${
+          facts.stateReason === null ? "" : `: ${facts.stateReason}`
+        }`,
+      ],
+    };
+  }
+  const reasons: string[] = [];
+  let looking = false;
+  if (
+    facts.signIn !== null && Date.parse(facts.signIn.expiresAt) <= now.getTime()
+  ) {
+    reasons.push(
+      `your sign-in ended on ${facts.signIn.expiresAt}; swamp serve local up makes a new one`,
+    );
+  }
+  if (facts.listening === null) {
+    reasons.push(
+      `its serve did not answer: ${facts.unreachable ?? "no reason given"}`,
+    );
+  } else if (!facts.listening.enabled) {
+    reasons.push("lifecycle triggers are turned off in its serve.yaml");
+  } else if (!facts.listening.looked) {
+    looking = true;
+  } else {
+    const types = new Set(facts.listening.types);
+    const missing = facts.declaredTypes.filter((type) => !types.has(type));
+    if (missing.length > 0) {
+      reasons.push(
+        `its serve does not react to the lifecycle of ${missing.join(", ")}`,
+      );
+    }
+  }
+  for (const problem of facts.triggerProblems) reasons.push(problem);
+  if (reasons.length > 0) return { kind: "unhealthy", reasons };
+  return looking
+    ? {
+      kind: "starting",
+      reason:
+        "its serve has not looked at the lifecycles yet, which it does within 30 seconds; nothing that happens before then is missed",
+    }
+    : { kind: "healthy" };
 }

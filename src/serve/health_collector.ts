@@ -195,6 +195,16 @@ export interface HealthSnapshot {
   readonly memory?: HealthSnapshotMemory;
   /** present when serve.yaml has event sources */
   readonly eventSources?: readonly HealthSnapshotEventSource[];
+  /** admins only */
+  readonly lifecycleTriggers?: HealthSnapshotLifecycleTriggers;
+}
+
+export interface HealthSnapshotLifecycleTriggers {
+  readonly enabled: boolean;
+  /** false until its first look; a transition made before that still fires */
+  readonly looked: boolean;
+  /** the loaded types whose lifecycle triggers this serve fires */
+  readonly types: readonly string[];
 }
 
 /** the heap limit is what replaced extension versions can fill: admins only */
@@ -322,6 +332,7 @@ export interface HealthCollectorDeps {
     | null;
   readonly heapProvider?: () => HeapPressureReading;
   readonly eventSourcesProvider?: () => readonly HealthSnapshotEventSource[];
+  readonly lifecycleTriggersProvider?: () => HealthSnapshotLifecycleTriggers;
   /**
    * How long, in milliseconds, one collected snapshot is served to every
    * caller before the next call collects again. Defaults to 0: every call
@@ -507,6 +518,9 @@ export class HealthCollector {
         : {}),
       ...(heap === undefined ? {} : { memory: memoryOf(heap) }),
       ...(eventSources.length === 0 ? {} : { eventSources }),
+      ...(this.#deps.lifecycleTriggersProvider
+        ? { lifecycleTriggers: this.#deps.lifecycleTriggersProvider() }
+        : {}),
     };
   }
 }

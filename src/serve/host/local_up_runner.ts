@@ -17,10 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { UserError } from "../../domain/errors.ts";
+import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import type { HostRecordView } from "../../domain/serve/attached_start.ts";
 import type { HostedWorkspaceRead } from "../../domain/serve/hosted_workspace.ts";
 import {
+  type LocalDatastore,
+  localDatastoreRefusal,
   type LocalServeMark,
   type ServeAuthFound,
   serveAuthVerdict,
@@ -41,7 +43,8 @@ export interface LocalRepoFacts {
   /** null when the repo is not a registered workspace */
   readonly registeredName: string | null;
   readonly serverAddress: string | null;
-  readonly sharedDatastore: boolean;
+  /** null when .swamp.yaml names a server, which then has the datastore */
+  readonly datastore: LocalDatastore | null;
   /** behaviors whose type declares a lifecycle */
   readonly lifecycles: readonly string[];
 }
@@ -69,19 +72,20 @@ export interface LocalUpDeps {
 
   readonly register: (folder: string) => Promise<string>;
   readonly writeTokenAuth: (folder: string, username: string) => Promise<void>;
-  /** no host runs: makes the root if it is missing and signs this user in before a serve holds its data */
+  /** makes the root if it is missing and signs this user in before a serve holds its data; null once a host runs */
   readonly prepareRoot: (
     address: string,
     username: string,
-  ) => Promise<LocalSignInOutcome>;
+  ) => Promise<LocalSignInOutcome | null>;
   /** through the running root */
   readonly renewSignIn: (
     address: string,
     username: string,
   ) => Promise<LocalSignInOutcome>;
-  readonly findHost: () => AsyncGenerator<HostFinderEvent, string>;
-  /** whether the last findHost installed the login service */
-  readonly installedService: () => boolean;
+  readonly findHost: (
+    /** called before a login service is installed, so a crash never leaves one unclaimed */
+    claimService: () => Promise<void>,
+  ) => AsyncGenerator<HostFinderEvent, string>;
   /** whether the root answers; a host listens before its root is ready */
   readonly rootAnswers: (address: string) => Promise<boolean>;
   readonly mark: (name: string) => Promise<LocalServeMark | null>;
@@ -149,10 +153,13 @@ export async function* runLocalUp(
     );
   }
   if (!root.ours && !await deps.hasSignIn(hostAddress)) {
-    throw new UserError(
-      `The serve host's root at ${root.folder} has its own sign-in, and none is stored for you. Run swamp auth server-login --server ${hostAddress}${
-        hostRuns ? "" : " once the host runs (swamp serve host)"
-      }, then ${LOCAL_UP_COMMAND} again.`,
+    throw markErrorPaths(
+      new UserError(
+        `The serve host's root at ${root.folder} has its own sign-in, and none is stored for you. Run swamp auth server-login --server ${hostAddress}${
+          hostRuns ? "" : " once the host runs (swamp serve host)"
+        }, then ${LOCAL_UP_COMMAND} again.`,
+      ),
+      [root.folder ?? undefined],
     );
   }
 
@@ -165,21 +172,28 @@ export async function* runLocalUp(
     yield { kind: "auth-written", folder: repo.folder, username: username! };
   }
 
-  let signIn: LocalSignInOutcome = { kind: "not-ours" };
+  // null where the running root is to be asked, as when another up started the host meanwhile
+  let signIn: LocalSignInOutcome | null = root.ours
+    ? null
+    : { kind: "not-ours" };
   if (root.ours && !hostRuns) {
     signIn = await deps.prepareRoot(hostAddress, username!);
   }
-  const address = yield* deps.findHost();
-  await waitForRoot(address, deps);
-  if (root.ours && hostRuns) {
-    signIn = await deps.renewSignIn(address, username!);
-  }
-
   const earlier = await deps.mark(name);
-  const installedService = deps.installedService() ||
-    (earlier?.installedService ?? false);
+  let mark: LocalServeMark = {
+    name,
+    folder: repo.folder,
+    installedService: earlier?.installedService ?? false,
+  };
+  const address = yield* deps.findHost(async () => {
+    mark = { ...mark, installedService: true };
+    await deps.saveMark(mark);
+  });
+  await waitForRoot(address, deps);
+  signIn ??= await deps.renewSignIn(address, username!);
+
   // before the resume: an unmarked served workspace would refuse this repo's own commands
-  await deps.saveMark({ name, folder: repo.folder, installedService });
+  await deps.saveMark(mark);
   if (!running) {
     yield { kind: "resuming", name };
     await deps.resume(address, name);
@@ -193,7 +207,7 @@ export async function* runLocalUp(
     folder: repo.folder,
     address: served,
     alreadyRunning: running,
-    installedService,
+    installedService: mark.installedService,
     signInExpiresAt: signIn.kind === "not-ours" ? null : signIn.expiresAt,
   };
 }
@@ -208,10 +222,11 @@ function refuseRepo(repo: LocalRepoFacts): void {
       `This repo's .swamp.yaml sends its commands to a server (serverAddress), so a local serve would not be used. Remove serverAddress to run one here.`,
     );
   }
-  if (repo.sharedDatastore) {
-    throw new UserError(
-      `This repo's datastore is shared with other checkouts, and ${LOCAL_UP_COMMAND} runs only for a repo with a datastore of its own.`,
-    );
+  const refusal = repo.datastore && localDatastoreRefusal(repo.datastore);
+  if (refusal) {
+    throw markErrorPaths(new UserError(refusal), [
+      repo.datastore?.path ?? undefined,
+    ]);
   }
   if (repo.lifecycles.length === 0) {
     throw new UserError(
@@ -266,10 +281,13 @@ function authRefusal(
   whose = "this repo",
 ): UserError {
   const file = `${folder}/${SERVE_CONFIG_PATH}`;
-  return new UserError(
-    refusal.why === "unreadable"
-      ? `${file} cannot be read: ${refusal.detail}`
-      : `The sign-in of ${whose} is off (auth.mode none), so anyone on this computer could run code through it. Set auth.mode to token or oauth in ${file}, with yourself under auth.admins; ${LOCAL_UP_COMMAND} never changes that file.`,
+  return markErrorPaths(
+    new UserError(
+      refusal.why === "unreadable"
+        ? `${file} cannot be read: ${refusal.detail}`
+        : `The sign-in of ${whose} is off (auth.mode none), so anyone on this computer could run code through it. Set auth.mode to token or oauth in ${file}, with yourself under auth.admins; ${LOCAL_UP_COMMAND} never changes that file.`,
+    ),
+    [file],
   );
 }
 

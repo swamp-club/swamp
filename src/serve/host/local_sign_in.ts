@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ServerCredential } from "../../domain/auth/server_credential.ts";
-import { tokenNeedsRenewal } from "../../domain/serve/local_serve.ts";
+import {
+  type LocalSignInDates,
+  tokenNeedsRenewal,
+} from "../../domain/serve/local_serve.ts";
 
 const TOKEN_NAME_PREFIX = "local-";
 
@@ -41,6 +44,8 @@ export interface RootTokens {
 
 export interface LocalSignInDeps {
   readonly tokens: RootTokens;
+  /** the root answered with the stored token, so its secret is known to be right */
+  readonly listProvesStored: boolean;
   /** only the entry of the host's own address is read or written */
   readonly stored: () => Promise<ServerCredential | null>;
   readonly store: (credential: ServerCredential) => Promise<void>;
@@ -51,8 +56,7 @@ export interface LocalSignInDeps {
 }
 
 export type LocalSignInOutcome =
-  | { readonly kind: "current"; readonly expiresAt: string }
-  | { readonly kind: "renewed"; readonly expiresAt: string }
+  | ({ readonly kind: "current" | "renewed" } & LocalSignInDates)
   /** the stored sign-in is not one this made, so it is the user's to renew */
   | { readonly kind: "not-ours" };
 
@@ -79,9 +83,13 @@ export async function ensureLocalSignIn(
     token.state === "active"
   );
   const current = active.find((token) => token.name === stored?.tokenName);
-  if (current !== undefined && !tokenNeedsRenewal(current, deps.now())) {
+  if (
+    current !== undefined && !tokenNeedsRenewal(current, deps.now()) &&
+    (deps.listProvesStored ||
+      await deps.tokens.reveal(current.name) === stored?.token)
+  ) {
     await revokeOthers(active, current.name, deps);
-    return { kind: "current", expiresAt: current.expiresAt };
+    return { kind: "current", ...datesOf(current) };
   }
 
   const name = `${TOKEN_NAME_PREFIX}${deps.newId()}`;
@@ -99,7 +107,11 @@ export async function ensureLocalSignIn(
     obtainedAt: deps.now().toISOString(),
   });
   await revokeOthers(active, name, deps);
-  return { kind: "renewed", expiresAt: minted.expiresAt };
+  return { kind: "renewed", ...datesOf(minted) };
+}
+
+function datesOf({ createdAt, expiresAt }: RootToken): LocalSignInDates {
+  return { createdAt, expiresAt };
 }
 
 /** also ends what a crash between store and revoke, or between mint and store, left */

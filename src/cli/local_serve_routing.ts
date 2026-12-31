@@ -90,10 +90,7 @@ export function createLocalServeRoutingDeps(
   };
 }
 
-/**
- * the address this repo's command goes to, or undefined to run it here; throws
- * rather than let a command write beside a serve that is down or restarting
- */
+/** undefined runs the command here; throws rather than let it write beside a serve that is down */
 export async function localServeAddress(
   repoDir: string,
   rule: LocalServeCommandRule,

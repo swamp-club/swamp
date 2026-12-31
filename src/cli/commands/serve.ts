@@ -7351,6 +7351,13 @@ export const serveCommand = new Command()
       webhookSkippedRoutesProvider: () => webhookRouteApplier.status().skipped,
       heapProvider: () => heapPressure.reading(),
       eventSourcesProvider: () => eventSourceHealth(eventSources.status()),
+      lifecycleTriggersProvider: () => ({
+        enabled: merged.lifecycleTriggers,
+        looked: lifecycleTriggers?.looked ?? false,
+        types: merged.lifecycleTriggers
+          ? [...lifecycleTriggerDeclarations(modelRegistry).types].sort()
+          : [],
+      }),
       remoteOnly: merged.remoteOnly,
       // a follower relays each worker to its leader's pool
       workerRequirement: () =>

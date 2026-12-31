@@ -35,9 +35,14 @@ class World {
   stored: ServerCredential | null = null;
   notRevoked: string[] = [];
   /** throws once this step starts */
+  /** through the running root, which answers only a token it still accepts */
+  throughServer = true;
   crashAt: "mint" | "reveal" | "store" | "revoke" | null = null;
 
-  #step(step: NonNullable<World["crashAt"]>): void {
+  #step(step: NonNullable<World["crashAt"]> | "list"): void {
+    if (this.throughServer && !this.signedIn()) {
+      throw new Error("unauthorized");
+    }
     if (this.crashAt === step) throw new Error(`crash at ${step}`);
   }
 
@@ -55,8 +60,12 @@ class World {
 
   deps(): LocalSignInDeps {
     return {
+      listProvesStored: this.throughServer,
       tokens: {
-        list: () => Promise.resolve([...this.tokens.values()]),
+        list: () => {
+          this.#step("list");
+          return Promise.resolve([...this.tokens.values()]);
+        },
         mint: (name, principalId) => {
           this.#step("mint");
           this.tokens.set(name, {
@@ -83,7 +92,7 @@ class World {
       },
       stored: () => Promise.resolve(this.stored),
       store: (credential) => {
-        this.#step("store");
+        if (this.crashAt === "store") throw new Error("crash at store");
         this.stored = credential;
         return Promise.resolve();
       },
@@ -93,14 +102,15 @@ class World {
     };
   }
 
-  ensure() {
+  ensure(how: "server" | "folder" = "server") {
+    this.throughServer = how === "server";
     return ensureLocalSignIn(ADDRESS, "ann", this.deps());
   }
 }
 
 Deno.test("ensureLocalSignIn: makes the first sign-in under the by-hand name and keeps it while it is fresh", async () => {
   const world = new World();
-  assertEquals((await world.ensure()).kind, "renewed");
+  assertEquals((await world.ensure("folder")).kind, "renewed");
   assertEquals(world.stored?.principalId, "user:ann");
   assertEquals(world.stored?.token, "local-1.secret");
   world.now = 19 * DAY;
@@ -108,12 +118,18 @@ Deno.test("ensureLocalSignIn: makes the first sign-in under the by-hand name and
   assertEquals(world.active(), ["local-1"]);
 });
 
-Deno.test("ensureLocalSignIn: renews before the end, and after it", async () => {
-  for (const later of [21 * DAY, 90 * DAY]) {
+Deno.test("ensureLocalSignIn: renews through the root before the end, and in its folder after it", async () => {
+  for (
+    const [later, how] of [
+      [21 * DAY, "server"],
+      [21 * DAY, "folder"],
+      [90 * DAY, "folder"],
+    ] as const
+  ) {
     const world = new World();
-    await world.ensure();
+    await world.ensure("folder");
     world.now = later;
-    assertEquals((await world.ensure()).kind, "renewed");
+    assertEquals((await world.ensure(how)).kind, "renewed");
     assert(world.signedIn());
     assertEquals(world.active(), ["local-2"]);
   }
@@ -122,7 +138,7 @@ Deno.test("ensureLocalSignIn: renews before the end, and after it", async () => 
 for (const step of ["mint", "reveal", "store", "revoke"] as const) {
   Deno.test(`ensureLocalSignIn: a crash at ${step} never signs the user out, and the next run cleans up`, async () => {
     const world = new World();
-    await world.ensure();
+    await world.ensure("folder");
     world.now = 21 * DAY;
     world.crashAt = step;
     if (step === "revoke") await world.ensure();
@@ -160,6 +176,26 @@ Deno.test("ensureLocalSignIn: leaves a sign-in the user stored, and tokens of ot
       expiresAt: new Date(DAY).toISOString(),
     });
   }
-  await world.ensure();
+  await world.ensure("folder");
   assertEquals(world.active(), ["ci", "local-x", "local-1"]);
+});
+
+Deno.test("ensureLocalSignIn: a running root refuses an ended sign-in, and nothing is stored over it", async () => {
+  const world = new World();
+  await world.ensure("folder");
+  const stored = world.stored;
+  world.now = 31 * DAY;
+  await assertRejects(() => world.ensure("server"), Error, "unauthorized");
+  assertEquals(world.stored, stored);
+  assertEquals((await world.ensure("folder")).kind, "renewed");
+  assert(world.signedIn());
+});
+
+Deno.test("ensureLocalSignIn: in the root's folder a stored token with a wrong secret is replaced", async () => {
+  const world = new World();
+  await world.ensure("folder");
+  world.stored = { ...world.stored!, token: "local-1.damaged" };
+  assertEquals((await world.ensure("folder")).kind, "renewed");
+  assertEquals(world.stored?.token, "local-2.secret");
+  assertEquals(world.active(), ["local-2"]);
 });

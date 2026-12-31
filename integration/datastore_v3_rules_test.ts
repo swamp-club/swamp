@@ -217,6 +217,8 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // `datastore gc`, `datastore status` and `datastore lock`.
   "src/cli/commands/datastore_gc.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
+  // serve local up reads who holds the writer lease, so it never starts a second serve
+  "src/cli/local_serve_deps.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   // status names the config serve does not show the member,
   // and adoption leaves an unreachable serve to the hold's offline rule.
