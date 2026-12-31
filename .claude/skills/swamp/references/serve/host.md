@@ -95,6 +95,9 @@ swamp serve local down     # stop; --wait lets running work finish first
   repo) is refused for now, as is a set `SWAMP_DATASTORE`: unset it.
 - It needs a behavior with a lifecycle, and a `host.yaml` that stays on this
   computer: loopback, no proxy, no `root:`.
+- `down` names the work it interrupts. An item whose stage was cut off, also by
+  a crash, stays where it was: look at what the stage did, then set its real
+  state with `swamp behavior lifecycle set <item> <state>`.
 - Never delete the state folder or edit its files to fix it. `status` gives the
   reason; `up` again repairs what it can. If it says the sign-in was refused,
   run `swamp serve host stop`, then `up`, which also stops the host's other

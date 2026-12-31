@@ -21,7 +21,9 @@ built only for a workspace that waits on an approval (step 31). It describes how
 one address hosts several serves, which [promoting a local
 workspace](./workspace-promotion.md) to a server assumes. [Serve via a
 host](./serve-via-host.md) covers `swamp serve --via-host`, which runs a repo as a workspace
-of one persistent host per user, whose root is always `host-root`.
+of one persistent host per user, whose root is always `host-root`. [Managed local
+serve](./managed-local-serve.md) covers `swamp serve local up`, which keeps a repo
+served by that host and sends its commands there.
 
 ## Outcome
 

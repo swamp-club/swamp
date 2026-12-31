@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-31 @ 47ba4c06b
+last-verified: 2026-12-31 @ 54af34777
 ---
 
 # Managed local serve
@@ -118,8 +118,12 @@ renewed.
 ## Down
 
 `down` names the work that runs, suspends the workspace, waits until its serve
-has stopped, and only then removes the mark. The serve drains for up to 30 s and
-interrupts what is left. `--wait` first waits until nothing runs; the serve
+has stopped, and only then removes the mark. The serve drains for 30 s, or longer for a stage a trigger started, and
+interrupts what is left; `down` then reads the run tracker to tell what finished
+from what was interrupted. An item whose stage was cut off,
+also by a crash, stays in its state. Its trigger does not fire again and swamp
+refuses to run the stage, until someone says which state the item is really in
+with `swamp behavior lifecycle set`. `--wait` first waits until nothing runs; the serve
 still takes new work while it waits. The host keeps running for other repos. The
 login service is removed only when `up` installed it and no other workspace is
 wanted active. With no host running, `down` suspends in the host's place, under
