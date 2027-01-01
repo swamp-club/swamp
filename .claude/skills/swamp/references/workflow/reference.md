@@ -17,6 +17,14 @@ swamp workflow create my-deploy-workflow --json
 The `id` is auto-assigned and **must not be changed**. Edit the YAML file at the
 returned `path` to add jobs and steps.
 
+Some behaviors have a method that drafts a workflow. Review the draft first, and
+save it only after the user agrees, with the digest that the review gave:
+
+```bash
+swamp workflow create low-disk --from my-agent.draft --json
+swamp workflow create low-disk --from my-agent.draft --digest <digest> --json
+```
+
 **Example workflow file:**
 
 ```yaml

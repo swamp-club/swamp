@@ -2856,8 +2856,8 @@ garbageCollection: 14d  # this workflow's finished runs, run logs, snapshots and
   retention in force than before needs `admin` on the workflow, as a `run gc`
   with a caller's own cutoff does. Removing an override longer than what then
   applies counts; "in force" is the value `run gc` applies, its 30-day default
-  included. `workflow.create` takes only a name, so every retention a member
-  sets reaches serve through an edit. Definitions that reach serve as repository
+  included. `workflow.create` takes only a name, and
+  `workflow.create_from_draft` makes the same check. Definitions that reach serve as repository
   files (a git pull, a shared datastore) are trusted as repository content, as
   every other field is.
 - **Seen in**: the dashboard's workflow page, through serve's `workflow.get`
@@ -3001,6 +3001,64 @@ workflow named with another workflow's id wins over the workflow with that id.
 Only a file that declares an id is returned for that id, even though a
 workflow named with the UUID is stored at the same `workflow-{uuid}.yaml`
 path.
+
+### Creating a Workflow
+
+`workflow create <name>` saves an example to edit. It never replaces a file: it
+fails when another workflow has the name, or when anything exists at
+`workflow-{name}.yaml`, broken files included. How one of two creates at the
+same moment is refused depends on where workflows are stored
+(`WorkflowRepository.create`):
+
+- **Repository or shared folder**, also on the machine that runs serve: the
+  file is written whole beside its place, then hard-linked into it, which fails
+  when something is there. Where the file system has no hard links, the file is
+  created exclusively.
+- **Managed config on a format 3 datastore**: the commit also expects that the
+  datastore has no such file, so a second checkout's create is refused. Serve
+  checks the same for a checkout in team mode.
+- **Managed config on a format 2 datastore in a bucket**: only within one
+  machine. Two machines that create the same name before they sync end with the
+  last writer, as for every config write on that format.
+
+#### From a Draft
+
+`workflow create <name> --from <behavior>.<method>` creates the workflow that a
+method drafted, such as one an extension works out from what it knows. The
+method's run must give exactly one resource:
+
+| Field      | Meaning                                                               |
+| ---------- | --------------------------------------------------------------------- |
+| `workflow` | The workflow, as in its file. `name` and `id` are replaced if present |
+| `warnings` | Optional list of texts for the person who reviews it. Not checked     |
+
+Only a method whose type declares its kind as `read` or `list` is run. The kind
+is the author's word, which swamp does not enforce, and the run leaves a record
+and data like any other. The command takes the run's result, sets the name and
+a new id, and loads it as a workflow (`src/domain/workflows/workflow_draft.ts`).
+That one form is shown, digested, sent to serve and saved. A key that loading
+would drop makes the draft invalid, and a draft may be at most 256 KiB.
+
+The review shows what runs, the whole workflow, the method's warnings and, right
+above the question, what swamp itself found
+(`src/domain/workflows/workflow_draft_review.ts`): a schedule or signal that
+starts it, vault and environment reads, a target decided only at run time,
+guidance for agents, and expressions it can't read. Characters that print
+nothing or change the order of text are shown escaped.
+
+| Called with                   | What happens                                                     |
+| ----------------------------- | ---------------------------------------------------------------- |
+| A terminal                    | Asks, and saves after a yes                                      |
+| `--json`                      | Prints the draft, notices and digest. Saves nothing              |
+| `--digest <digest>`           | Runs the method again, and saves if the draft has that digest    |
+| No terminal and none of these | Prints the draft and the command that saves it, and exits with 1 |
+
+The digest covers the name, the workflow and the warnings. **A draft must be
+stable**: a method that gives a different draft for the same inputs, such as one
+that puts the time in it, can never be saved with `--digest`.
+
+A field that the method's type marks as sensitive is stored in a vault, so the
+draft holds a vault read in its place, and the review says so.
 
 ### Workflow Inputs
 
