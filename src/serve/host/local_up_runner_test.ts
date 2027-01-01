@@ -161,8 +161,10 @@ class World {
             ? this.otherServes.shift()!
             : this.otherServes[0],
         ),
-      undo: ({ installedService }) => {
-        this.#change(installedService ? "undo with the service" : "undo");
+      undo: () => {
+        this.#change(
+          this.mark?.installedService ? "undo with the service" : "undo",
+        );
         this.mark = null;
         return Promise.resolve();
       },
@@ -472,18 +474,21 @@ Deno.test("runLocalUp: a serve the host gave up on is not left retrying when its
   assertEquals(world.changes, ["renew", "mark", "resume", "undo"]);
 });
 
-Deno.test("runLocalUp: an undo takes the login service only when this up installed it", async () => {
+Deno.test("runLocalUp: an undo finds this repo's claim on the login service, from this up or an earlier one", async () => {
   for (
-    const [installs, undo] of [
-      [true, "undo with the service"],
-      [false, "undo"],
+    const [earlier, installs, undo] of [
+      [false, false, "undo"],
+      [false, true, "undo with the service"],
+      // no later up claims a service that is there already
+      [true, false, "undo with the service"],
     ] as const
   ) {
     const world = new World().shared();
     world.startsAs = "backoff";
     world.serviceManager = installs;
-    // an earlier up's mark says it installed one
-    world.mark = { name: "shop", folder: REPO, installedService: true };
+    if (earlier) {
+      world.mark = { name: "shop", folder: REPO, installedService: true };
+    }
     await assertRejects(() => world.up(), Error, "AccessDenied");
     assertEquals(world.changes.at(-1), undo);
   }

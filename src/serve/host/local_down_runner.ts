@@ -128,11 +128,7 @@ async function* waitForWork(
 /** the mark goes last, so until the serve has stopped this repo's commands never write beside it */
 export async function* runLocalDown(
   deps: LocalDownDeps,
-  options: {
-    readonly force: boolean;
-    /** leaves the login service, which another up or the user installed */
-    readonly leaveService?: boolean;
-  },
+  options: { readonly force: boolean },
 ): AsyncGenerator<LocalDownEvent> {
   const name = await deps.name();
   const mark = name === null ? null : await deps.mark(name);
@@ -175,10 +171,7 @@ export async function* runLocalDown(
     );
   }
   let serviceRemoved = false;
-  if (
-    mark.installedService && !await deps.keepService(name) &&
-    options.leaveService !== true
-  ) {
+  if (mark.installedService && !await deps.keepService(name)) {
     await deps.removeService();
     serviceRemoved = true;
   }
