@@ -754,6 +754,13 @@ Deno.test("WriterLease queue: a serve seen renewing ends the wait, and one that 
   const gone = waitingOn({ role: "serve" }, () => {});
   assertEquals((await gone.lease.acquire(options)).fence, 5);
 
+  // seen renewing first, and already free at the read that could refuse
+  const stopping = waitingOn({ role: "serve" }, (store, elapsed) => {
+    if (elapsed < GRACE) renewEvery(500)(store, elapsed);
+    else store.seed(releasedKey(4), { fence: 4 });
+  });
+  assertEquals((await stopping.lease.acquire(options)).fence, 5);
+
   // a command that renews its lease ends, so its waiters keep their place
   const command = waitingOn({}, renewEvery(5_000));
   const waited = await assertRejects(

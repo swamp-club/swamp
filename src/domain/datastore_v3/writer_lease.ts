@@ -600,6 +600,7 @@ export class WriterLease {
           // a serve that stays grants nobody, so no place in line helps
           if (
             renewals.sawRenewal(records) && records.record?.role === "serve" &&
+            this.#judge(records).kind === "held" &&
             options.serveGraceMs !== undefined &&
             o.now() - started >= options.serveGraceMs
           ) {

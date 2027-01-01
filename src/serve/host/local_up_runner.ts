@@ -450,7 +450,7 @@ async function waitReady(
       }
     }
     if (sharedFolder !== undefined && deps.now() >= askOtherAt) {
-      // one that publishes an address is followed, and then never gets ready here
+      // while a serve on another computer leads, this one never gets ready
       const other = await deps.otherServe(sharedFolder).catch(() => null);
       if (other !== null && !other.onThisComputer) {
         throw new ServeStartError("Another serve took the datastore.");
