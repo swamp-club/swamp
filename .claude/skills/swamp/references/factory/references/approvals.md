@@ -252,8 +252,8 @@ jobs:
 An output posts the question. Use output-http's settings "Slack, to ask for an
 approval" from
 [its README](https://github.com/swamp-club/swamp-extensions/blob/main/factory/slots/output-http/README.md#slack-to-ask-for-an-approval),
-for the output and for the outputs ledger, with its workflow `outputs`. It needs
-`outputs` 2026.12.31.1 or later.
+for the output and for the outputs ledger, with its workflows `outputs` and
+`outputs-again`. It needs the `outputs` ledger 2026.12.31.1 or later.
 
 - **Run `outputs` between `ask` and `move`,** as `tell` does above. A new
   question is a new version of the message, and the item takes none while it
@@ -289,6 +289,9 @@ for the output and for the outputs ledger, with its workflow `outputs`. It needs
   `prepare` saves nothing, `open` with the same settings changes nothing,
   `render` works out the same content, and `deliver` asks the ledger whether
   there is anything to send.
+- **Install `outputs-again`, the one on a schedule.** After a post was cut off,
+  `deliver` sends nothing while it may still land, and the item goes on to wait.
+  Only this workflow then posts a question that never arrived.
 - A chat that is down holds nothing up. With `whenUnsure: resend`, serve ending
   in the middle of a post can leave two messages. Both ask about the same
   version, so that does no harm.
