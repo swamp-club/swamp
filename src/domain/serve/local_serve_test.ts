@@ -17,10 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import type { HostRecordView } from "./attached_start.ts";
 import { HostedWorkspace } from "./hosted_workspace.ts";
 import {
+  datastoreServedRefusal,
+  datastoreSignInHint,
   localDatastoreRefusal,
   localHostLasts,
   type LocalServeFacts,
@@ -173,6 +175,15 @@ const HEALTHY: LocalServeFacts = {
     createdAt: "2026-01-01T00:00:00.000Z",
     expiresAt: "2026-01-31T00:00:00.000Z",
   },
+  datastoreServe: null,
+  datastoreUnreadable: null,
+  signInHint: null,
+};
+const ANN = {
+  holder: "ann@laptop-1",
+  pid: 4121,
+  onThisComputer: false,
+  address: null,
 };
 const LISTENING = HEALTHY.listening!;
 
@@ -189,6 +200,19 @@ for (
     ["a dead host whose files say ready", { hostLive: false }, "unhealthy"],
     ["no status yet", { state: null }, "starting"],
     ["a serve in backoff", { state: "backoff" }, "unhealthy"],
+    ["a serve that leads its own datastore", {
+      datastoreServe: { ...ANN, onThisComputer: true },
+    }, "healthy"],
+    ["a serve whose datastore another computer took", {
+      datastoreServe: ANN,
+    }, "unhealthy"],
+    ["a start that another computer's serve keeps waiting", {
+      state: "starting",
+      datastoreServe: ANN,
+    }, "unhealthy"],
+    ["a serve whose datastore this shell cannot read", {
+      datastoreUnreadable: "no access",
+    }, "unhealthy"],
     ["a serve that does not answer", { listening: null }, "unhealthy"],
     ["triggers turned off", {
       listening: { ...LISTENING, enabled: false },
@@ -223,9 +247,11 @@ Deno.test("localServeHealth: an ended sign-in is not healthy", () => {
   );
 });
 
-Deno.test("localDatastoreRefusal: names the setting of a shared datastore, and only its type when it is no folder", () => {
+Deno.test("localDatastoreRefusal: refuses only a shared datastore in format 2, and names its setting", () => {
   const own = { type: "filesystem", path: "/repos/shop/.swamp", shared: false };
-  assertEquals(localDatastoreRefusal(own), null);
+  for (const format of [2, 3] as const) {
+    assertEquals(localDatastoreRefusal({ ...own, format }), null);
+  }
   for (
     const [datastore, setting] of [
       [
@@ -238,7 +264,10 @@ Deno.test("localDatastoreRefusal: names the setting of a shared datastore, and o
       ],
     ] as const
   ) {
-    assertEquals(localDatastoreRefusal(datastore)?.includes(setting), true);
+    const refusal = localDatastoreRefusal({ ...datastore, format: 2 })!;
+    assertStringIncludes(refusal, setting);
+    assertStringIncludes(refusal, "swamp datastore migrate-v3");
+    assertEquals(localDatastoreRefusal({ ...datastore, format: 3 }), null);
   }
 });
 
@@ -277,4 +306,51 @@ Deno.test("localHostLasts: speaks only of a host whose starter is certain", () =
       null,
     );
   }
+});
+
+Deno.test("localServeHealth: a serve that is down names who leads the datastore, or how to give it a sign-in", () => {
+  const reasons = (over: Partial<LocalServeFacts>) => {
+    const health = localServeHealth({
+      ...HEALTHY,
+      state: "backoff",
+      stateReason: "no credentials",
+      signInHint: "see serve.env",
+      ...over,
+    }, new Date("2026-01-10"));
+    return health.kind === "unhealthy" ? health.reasons.join("\n") : "";
+  };
+  assertStringIncludes(reasons({}), "no credentials\nsee serve.env");
+  for (const onThisComputer of [true, false]) {
+    const waiting = reasons({ datastoreServe: { ...ANN, onThisComputer } });
+    assertStringIncludes(waiting, "waiting: ann@laptop-1 (pid 4121)");
+    assertEquals(waiting.includes("serve.env"), false);
+  }
+});
+
+Deno.test("datastoreServedRefusal: names the holder, and an address only when it is known", () => {
+  const remote = datastoreServedRefusal(ANN, "swamp serve local up");
+  assertStringIncludes(remote, "ann@laptop-1, pid 4121");
+  assertStringIncludes(remote, "--server <address>");
+  assertStringIncludes(remote, "half a minute");
+  // anyone who can write the datastore can name themselves
+  const odd = datastoreServedRefusal(
+    { ...ANN, holder: "ann\u001b[2J\nPASS" },
+    "swamp serve local up",
+  );
+  assertEquals(odd.includes("\u001b"), false);
+  assertEquals(odd.split("\n").length, remote.split("\n").length);
+  const own = datastoreServedRefusal({
+    ...ANN,
+    onThisComputer: true,
+    address: "http://127.0.0.1:8080/w/shop",
+  }, "swamp serve local up");
+  assertStringIncludes(own, "--server http://127.0.0.1:8080/w/shop");
+  assertEquals(own.includes("half a minute"), false);
+});
+
+Deno.test("datastoreSignInHint: names the repo's own file, and nothing for a folder", () => {
+  const hint = datastoreSignInHint({ path: null }, "/repos/shop")!;
+  assertStringIncludes(hint, "/repos/shop/.swamp/serve.env");
+  assertStringIncludes(hint, "AWS_PROFILE");
+  assertEquals(datastoreSignInHint({ path: "/mnt/team" }, "/repos/shop"), null);
 });

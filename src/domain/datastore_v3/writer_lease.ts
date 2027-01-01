@@ -355,7 +355,7 @@ export interface AcquireWriterLeaseOptions {
    */
   readonly queue?: WriterLeaseQueue;
   /**
-   * past this long, an unqueued wait gives up on a serve it has seen renew: one
+   * past this long, a wait gives up on a serve it has seen renew: one
    * that crashed or stopped never renews, and is waited for until it lapses
    */
   readonly serveGraceMs?: number;
@@ -506,6 +506,7 @@ export class WriterLease {
     const o = this.#options;
     const store = o.store;
     const cadence = queue.cadence;
+    const renewals = new RenewalWatch();
     const started = o.now();
     // tickets are written only once the first read, and so `before`, is done;
     // the queue is listed beside that read, so a free lease costs no extra trip
@@ -596,6 +597,18 @@ export class WriterLease {
         if (head || o.now() - leaseReadAt >= cadence.leaseReadMs) {
           records = await this.#read();
           leaseReadAt = o.now();
+          // a serve that stays grants nobody, so no place in line helps
+          if (
+            renewals.sawRenewal(records) && records.record?.role === "serve" &&
+            this.#judge(records).kind === "held" &&
+            options.serveGraceMs !== undefined &&
+            o.now() - started >= options.serveGraceMs
+          ) {
+            throw new WriterLeaseBusyError(
+              inspectionOf(records, "held"),
+              o.now() - started,
+            );
+          }
           // a holder retaking its own lease raises the fence but grants nobody
           const holder = holderOf(records);
           if (holder !== undefined && holder !== seenHolder) {

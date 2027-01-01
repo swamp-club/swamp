@@ -186,13 +186,18 @@ export async function* runLocalDown(
   };
 }
 
-async function waitStopped(name: string, deps: LocalDownDeps): Promise<void> {
+export async function waitStopped(
+  name: string,
+  deps: Pick<LocalDownDeps, "status" | "hostRecord" | "sleep" | "now">,
+): Promise<void> {
   const until = deps.now() + STOP_WAIT_MS;
   while (true) {
     const status = await deps.status(name);
     if (
       status === null ||
-      (status.wanted !== "active" && status.state === "stopped")
+      // one the host gave up on has no process, and a suspend leaves it failed
+      (status.wanted !== "active" &&
+        (status.state === "stopped" || status.state === "failed"))
     ) return;
     const record = await deps.hostRecord();
     // a host that is gone took its serves with it

@@ -21,8 +21,8 @@ second registry, supervisor or serve.
 missing. A run cut short at any point is finished by the next one.
 
 1. **Refuse** when no behavior type has a lifecycle, `.swamp.yaml` names a
-   server, `SWAMP_DATASTORE` is set, the datastore is shared, another serve runs
-   on the repo, a `--via-host` terminal owns the workspace, or a `serve.yaml` of
+   server, `SWAMP_DATASTORE` is set, the datastore is shared and in format 2,
+   another serve leads the datastore, a `--via-host` terminal owns the workspace, or a `serve.yaml` of
    the repo or of an existing root has auth mode `none` or no mode.
 2. **Refuse the host** when `host.yaml` listens off loopback, has an address
    that is not loopback, trusts a proxy or sets `root:`
@@ -61,9 +61,34 @@ the two still lets `down` remove it. One the user installed is never claimed.
 filesystem one in the repo. It never writes a datastore setting and has no flag
 for one: `swamp datastore` changes it. `status` names it.
 
-A shared datastore (any type that is not a folder, or a folder outside the repo)
-is refused by `localDatastoreRefusal`, because two computers could each serve
-it.
+A shared datastore is any type that is not a folder, or a folder outside the
+repo. `up` serves one in format 3 and refuses one in format 2
+(`localDatastoreRefusal`), since nothing there keeps a second serve out.
+
+**One serve leads a datastore**, for all its namespaces. `up` reads the writer
+lease before any change. When a serve holds it, `up` changes nothing, names the
+holder and gives the two ways on: send commands to that serve, or use a
+datastore of one's own. A command that holds the lease is waited for. The
+serve's address is given only when it is a workspace of this user's own host. An
+address read from a shared datastore could be written by anyone who can write
+it, and the user would send a sign-in there.
+
+**A start that fails is undone.** The host would retry for good, so on a shared
+datastore `up` stops at the first failure, does what `down --force` does, and
+shows the serve's own reason. The login service goes with it only when this
+repo's mark claims it and no other repo needs it. `up` on a repo whose serve
+keeps failing stops it and starts it afresh, since only a stopped serve starts
+with `serve.env` as it is now. One that waits for another serve keeps its place,
+and `up` only names the other.
+
+**The datastore's sign-in.** The host passes none of a shell's variables to a
+serve, so one shell's credentials never reach another workspace. `up` may read a
+bucket that its serve then cannot. `up` and `status` then name
+`.swamp/serve.env`, where the user puts what the serve needs. `up` copies
+nothing and prints no value.
+
+**A lease lost later**, as by a computer that slept, leaves the serve waiting.
+It leads again when the other serve stops. `status` names that serve.
 
 A format 3 datastore has a writer lease, so a second serve or a direct write is
 kept out by the datastore itself. A format 2 one has not. There `up` knows a
@@ -188,8 +213,8 @@ fires.
   datastore with the key beside it, because the root compares it at sign-in.
   Anyone who can read the user's files can read it, there and in `servers.json`.
 - **The workspace's token**, which the root's sign-in is exchanged for, has its
-  record in the workspace's datastore. A shared datastore has to decide that
-  again.
+  record in the workspace's datastore, also when that is shared, as for every
+  serve. `down` does not end it; it runs out by itself.
 - **No secret of the shell** reaches the serve.
 
 ## Limits
@@ -201,3 +226,14 @@ fires.
   their collective let in writes oauth into `serve.yaml` and carries those
   costs.
 - `status` does not say when a sign-in it did not make ends.
+- A local serve listens on its own computer only, so a team on several computers
+  needs a serve of its own.
+- A factory stage that is cut off on one computer and goes on from another can
+  end at `needs_attention`. Its lease cannot tell from there whether the first
+  computer still works on it, and would rather ask a person than pay twice. The
+  stage starts again once the claim's `minutes` are over, or after a person
+  releases it.
+- A serve that leads a shared datastore next starts stages for moves of the last
+  15 minutes only.
+- A secret in a `local_encryption` vault stays on the computer that wrote it, so
+  a stage that needs it fails on another.

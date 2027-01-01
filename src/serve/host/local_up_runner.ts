@@ -21,6 +21,9 @@ import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import type { HostRecordView } from "../../domain/serve/attached_start.ts";
 import type { HostedWorkspaceRead } from "../../domain/serve/hosted_workspace.ts";
 import {
+  type DatastoreServe,
+  datastoreServedRefusal,
+  datastoreSignInHint,
   type LocalDatastore,
   localDatastoreRefusal,
   type LocalHostLasts,
@@ -32,12 +35,15 @@ import {
 } from "../../domain/serve/local_serve.ts";
 import type { HostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import type { HostFinderEvent } from "./host_finder.ts";
+import { LOCAL_DOWN_COMMAND, waitStopped } from "./local_down_runner.ts";
 import type { LocalSignInOutcome } from "./local_sign_in.ts";
 import { ROOT_WORKSPACE_NAME, SERVE_CONFIG_PATH } from "./root_workspace.ts";
 
 export const LOCAL_UP_COMMAND = "swamp serve local up";
 export const LOCAL_READY_WAIT_MS = 120_000;
 const READY_POLL_MS = 250;
+/** a bucket is asked over the network */
+const OTHER_SERVE_POLL_MS = 5_000;
 
 export interface LocalRepoFacts {
   /** by its real path */
@@ -68,7 +74,8 @@ export interface LocalUpDeps {
   readonly auth: (folder: string) => ServeAuthFound;
   readonly wanted: (name: string) => Promise<HostedWorkspaceRead>;
   readonly terminalOwns: (name: string) => Promise<boolean>;
-  readonly servedElsewhere: (folder: string) => Promise<boolean>;
+  /** throws where a shared datastore's lease cannot be read */
+  readonly otherServe: (folder: string) => Promise<DatastoreServe | null>;
   readonly hostRecord: () => Promise<HostRecordView>;
   readonly hasSignIn: (address: string) => Promise<boolean>;
 
@@ -93,6 +100,9 @@ export interface LocalUpDeps {
   readonly mark: (name: string) => Promise<LocalServeMark | null>;
   readonly saveMark: (mark: LocalServeMark) => Promise<void>;
   readonly resume: (address: string, name: string) => Promise<void>;
+  readonly suspend: (address: string, name: string) => Promise<void>;
+  /** as swamp serve local down --force, so a login service goes only by this repo's mark */
+  readonly undo: () => Promise<void>;
   readonly status: (name: string) => Promise<HostedWorkspaceStatus | null>;
   readonly checkHealth: (address: string) => Promise<void>;
   /** whether the user's services run while they are signed out; null off Linux or with no answer */
@@ -145,7 +155,12 @@ export async function* runLocalUp(
     );
   }
 
-  const running = await checkWorkspace(repo, hostRuns, deps);
+  // read before a host is started, which may bring the serve up by itself: the resume then changes nothing
+  const before = repo.registeredName === null
+    ? null
+    : await deps.status(repo.registeredName);
+  const shared = repo.datastore?.shared === true;
+  const running = await checkWorkspace(repo, hostRuns, before, deps);
   const repoAuth = serveAuthVerdict(deps.auth(repo.folder), !running);
   if (repoAuth.kind === "refuse") throw authRefusal(repo.folder, repoAuth);
   const rootAuth = root.folder === null
@@ -202,11 +217,35 @@ export async function* runLocalUp(
 
   // before the resume: an unmarked served workspace would refuse this repo's own commands
   await deps.saveMark(mark);
-  if (!running) {
+  // the host gives up on a serve that failed too often, until it is resumed
+  const retrying = running && shared && before?.state === "backoff" &&
+    // its last try may have worked meanwhile
+    (await deps.status(name))?.state !== "ready";
+  const resumes = !running || retrying || before?.state === "failed";
+  if (resumes) {
     yield { kind: "resuming", name };
+    if (retrying) {
+      // only a stopped serve starts with serve.env as it is now
+      try {
+        await deps.suspend(address, name);
+        await waitStopped(name, deps);
+      } catch (error) {
+        // a marked repo that is suspended would refuse its own commands
+        await deps.resume(address, name).catch(() => {});
+        throw error;
+      }
+    }
     await deps.resume(address, name);
   }
-  await waitReady(name, deps);
+  try {
+    await waitReady(name, deps, {
+      staleStatusAt: resumes ? before?.updatedAt : undefined,
+      sharedFolder: shared ? repo.folder : undefined,
+    });
+  } catch (error) {
+    if (!shared || !(error instanceof ServeStartError)) throw error;
+    throw await sharedStartError(error, repo, deps, resumes);
+  }
   const served = workspaceAddress(address, name);
   await deps.checkHealth(served);
   yield {
@@ -253,6 +292,7 @@ function refuseRepo(repo: LocalRepoFacts): void {
 async function checkWorkspace(
   repo: LocalRepoFacts,
   hostRuns: boolean,
+  status: HostedWorkspaceStatus | null,
   deps: LocalUpDeps,
 ): Promise<boolean> {
   const name = repo.registeredName;
@@ -275,15 +315,42 @@ async function checkWorkspace(
       if (
         hostRuns && read.workspace.wanted === "active" &&
         read.workspace.start !== "attached"
-      ) return true;
+      ) {
+        await refuseWhileOtherLeads(repo, status, deps);
+        return true;
+      }
     }
   }
-  if (await deps.servedElsewhere(repo.folder)) {
+  const other = await deps.otherServe(repo.folder);
+  if (other !== null) {
     throw new UserError(
-      `Another swamp serve already runs on this repo. Stop it, then run ${LOCAL_UP_COMMAND} again.`,
+      repo.datastore?.shared === true
+        ? `${
+          datastoreServedRefusal(other, LOCAL_UP_COMMAND)
+        }\nNothing was changed.`
+        : `Another swamp serve already runs on this repo. Stop it, then run ${LOCAL_UP_COMMAND} again.`,
     );
   }
   return false;
+}
+
+/** a serve that waits for another keeps its place, which a new start would lose */
+async function refuseWhileOtherLeads(
+  repo: LocalRepoFacts,
+  status: HostedWorkspaceStatus | null,
+  deps: LocalUpDeps,
+): Promise<void> {
+  const down = status?.state === "backoff" || status?.state === "failed";
+  if (!down || repo.datastore?.shared !== true) return;
+  const other = await deps.otherServe(repo.folder);
+  if (other === null) return;
+  throw new UserError(
+    `${datastoreServedRefusal(other, LOCAL_UP_COMMAND)}\nNothing was changed.${
+      status.state === "backoff"
+        ? " The repo was up before, so its serve goes on once that one has stopped."
+        : ` Once that serve has stopped, run ${LOCAL_UP_COMMAND} again: this repo's serve failed too often to go on by itself.`
+    }`,
+  );
 }
 
 function authRefusal(
@@ -319,21 +386,76 @@ async function waitForRoot(address: string, deps: LocalUpDeps): Promise<void> {
   }
 }
 
-async function waitReady(name: string, deps: LocalUpDeps): Promise<void> {
+/** the serve said why it did not start */
+class ServeStartError extends UserError {}
+
+/** a host would retry for good, so a start that up asked for is undone */
+async function sharedStartError(
+  failure: ServeStartError,
+  repo: LocalRepoFacts,
+  deps: LocalUpDeps,
+  undoes: boolean,
+): Promise<UserError> {
+  // the failed serve no longer runs, so a lease still held is taken for another's
+  const other = await deps.otherServe(repo.folder).catch(() => null);
+  const cause = other !== null
+    ? datastoreServedRefusal(other, LOCAL_UP_COMMAND)
+    : [failure.message, datastoreSignInHint(repo.datastore, repo.folder)]
+      .filter((line) => line !== null).join("\n");
+  if (!undoes) {
+    return new UserError(
+      `${cause}\nThe repo was up before, so the serve host keeps trying. To stop it, run ${LOCAL_DOWN_COMMAND}.`,
+    );
+  }
+  try {
+    await deps.undo();
+    return new UserError(`${cause}\nThe repo is not served.`);
+  } catch (error) {
+    return new UserError(
+      `${cause}\nThe serve host may keep trying, since stopping it failed: ${
+        error instanceof Error ? error.message : String(error)
+      }. Run ${LOCAL_DOWN_COMMAND}.`,
+    );
+  }
+}
+
+async function waitReady(
+  name: string,
+  deps: LocalUpDeps,
+  options: {
+    /** a status from before this up says nothing of the new start */
+    readonly staleStatusAt: string | undefined;
+    /** the repo's, where its datastore is shared */
+    readonly sharedFolder: string | undefined;
+  },
+): Promise<void> {
+  const { staleStatusAt, sharedFolder } = options;
   const until = deps.now() + LOCAL_READY_WAIT_MS;
+  let askOtherAt = deps.now() + OTHER_SERVE_POLL_MS;
   while (true) {
     // a status file outlives a killed host, so the host is asked first
     const live = isLive(await deps.hostRecord());
     const status = live ? await deps.status(name) : null;
-    if (status?.wanted === "active") {
+    if (status?.wanted === "active" && status.updatedAt !== staleStatusAt) {
       if (status.state === "ready") return;
-      if (status.state === "failed") {
-        throw new UserError(
+      if (
+        status.state === "failed" ||
+        (sharedFolder !== undefined && status.state === "backoff")
+      ) {
+        throw new ServeStartError(
           `The serve of ${name} did not start: ${
             status.reason ?? "it gave no reason"
           }`,
         );
       }
+    }
+    if (sharedFolder !== undefined && deps.now() >= askOtherAt) {
+      // while a serve on another computer leads, this one never gets ready
+      const other = await deps.otherServe(sharedFolder).catch(() => null);
+      if (other !== null && !other.onThisComputer) {
+        throw new ServeStartError("Another serve took the datastore.");
+      }
+      askOtherAt = deps.now() + OTHER_SERVE_POLL_MS;
     }
     if (deps.now() >= until) {
       throw new UserError(

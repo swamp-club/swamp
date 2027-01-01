@@ -76,12 +76,20 @@ const FACTS: LocalServeFacts = {
   declaredTypes: ["@shop/order"],
   triggerProblems: [],
   signIn: null,
+  datastoreServe: null,
+  datastoreUnreadable: null,
+  signInHint: null,
 };
 const REPORT = {
   facts: FACTS,
   folder: "/repos/shop",
   address: "http://127.0.0.1:8080/w/shop",
-  datastore: { type: "filesystem", path: "/repos/shop/.swamp", shared: false },
+  datastore: {
+    type: "filesystem",
+    path: "/repos/shop/.swamp",
+    shared: false,
+    format: 3 as const,
+  },
   interrupted: DOWN.interrupted,
 };
 
