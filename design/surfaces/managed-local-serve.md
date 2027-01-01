@@ -76,9 +76,10 @@ it, and the user would send a sign-in there.
 **A start that fails is undone.** The host would retry for good, so on a shared
 datastore `up` stops at the first failure, does what `down --force` does, and
 shows the serve's own reason. The login service goes with it only when this
-repo's mark claims it and no other repo needs it. A serve that was up before is
-left as it is, unless the host had given up on it and `up` asked for a new
-start.
+repo's mark claims it and no other repo needs it. `up` on a repo whose serve
+keeps failing stops it and starts it afresh, since only a stopped serve starts
+with `serve.env` as it is now. One that waits for another serve keeps its place,
+and `up` only names the other.
 
 **The datastore's sign-in.** The host passes none of a shell's variables to a
 serve, so one shell's credentials never reach another workspace. `up` may read a

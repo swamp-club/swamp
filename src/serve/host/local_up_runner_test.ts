@@ -213,6 +213,15 @@ class World {
         );
         return Promise.resolve();
       },
+      suspend: () => {
+        this.#change("suspend");
+        this.status = {
+          ...this.status!,
+          state: "stopped",
+          wanted: "suspended",
+        };
+        return Promise.resolve();
+      },
       status: () => Promise.resolve(this.status),
       problems: () => Promise.resolve(["no grant"]),
       lingering: () => Promise.resolve(this.lingering),
@@ -452,16 +461,65 @@ Deno.test("runLocalUp: its own serve's lease is not taken for another's while it
   assertEquals(world.changes.includes("undo"), false);
 });
 
-Deno.test("runLocalUp: a serve that already ran is left as it is when it cannot get ready", async () => {
+Deno.test("runLocalUp: a serve that fails again and again on a shared datastore is started afresh, as its hint says to", async () => {
   const world = new World().shared();
   await world.up();
-  world.changes = [];
   world.report("backoff", "AccessDenied");
+  world.changes = [];
+  assertEquals((await world.up()).kind, "up");
+  const retried = ["renew", "mark", "suspend", "resume"];
+  assertEquals(world.changes, retried);
+
+  world.report("backoff", "AccessDenied");
+  world.startsAs = "backoff";
+  world.changes = [];
   const error = await assertRejects(() => world.up(), Error, "serve.env");
-  assertEquals(world.changes, ["renew", "mark"]);
-  assertStringIncludes(error.message, "the serve host keeps trying");
-  // the sign-in was renewed
+  assertEquals(world.changes, [...retried, "undo"]);
   assertEquals(error.message.includes("Nothing was changed"), false);
+});
+
+Deno.test("runLocalUp: a serve that waits for another one keeps its place", async () => {
+  const world = new World().shared();
+  await world.up();
+  world.otherServes = [ANN];
+  for (const state of ["backoff", "failed"] as const) {
+    world.report(state, "busy");
+    world.changes = [];
+    const error = await assertRejects(
+      () => world.up(),
+      Error,
+      "ann@laptop-1, pid 4121",
+    );
+    assertEquals(world.changes, []);
+    assertEquals(
+      error.message.includes("goes on once that one has stopped"),
+      state === "backoff",
+    );
+  }
+});
+
+Deno.test("runLocalUp: a serve that ran before this up and fails while up waits is left to its host", async () => {
+  const world = new World().shared();
+  await world.up();
+  world.report("starting");
+  world.changes = [];
+  const deps = world.deps();
+  const error = await assertRejects(
+    async () => {
+      const events = runLocalUp({
+        ...deps,
+        sleep: (ms) => {
+          world.report("backoff", "AccessDenied");
+          return deps.sleep(ms);
+        },
+      });
+      for await (const _ of events);
+    },
+    Error,
+    "the serve host keeps trying",
+  );
+  assertStringIncludes(error.message, "AccessDenied");
+  assertEquals(world.changes, ["renew", "mark"]);
 });
 
 Deno.test("runLocalUp: a serve the host gave up on is not left retrying when its new start fails", async () => {

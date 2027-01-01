@@ -186,7 +186,10 @@ export async function* runLocalDown(
   };
 }
 
-async function waitStopped(name: string, deps: LocalDownDeps): Promise<void> {
+export async function waitStopped(
+  name: string,
+  deps: Pick<LocalDownDeps, "status" | "hostRecord" | "sleep" | "now">,
+): Promise<void> {
   const until = deps.now() + STOP_WAIT_MS;
   while (true) {
     const status = await deps.status(name);

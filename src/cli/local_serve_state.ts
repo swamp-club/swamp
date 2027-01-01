@@ -51,19 +51,13 @@ import { hostLayout } from "../serve/host/host_layout.ts";
 import { readHostStatusRecord } from "../serve/host/host_status.ts";
 import type { LocalDownDeps } from "../serve/host/local_down_runner.ts";
 import { ROOT_WORKSPACE_NAME } from "../serve/host/root_workspace.ts";
-import type {
-  DoctorExtensionsResponse,
-  WorkspaceChangeResponse,
-} from "../serve/protocol.ts";
-import {
-  DoctorExtensionsReplySchema,
-  WorkspaceChangeReplySchema,
-} from "../serve/reply_schemas.ts";
+import type { DoctorExtensionsResponse } from "../serve/protocol.ts";
+import { DoctorExtensionsReplySchema } from "../serve/reply_schemas.ts";
 import {
   datastoreServe,
   localDatastoreOf,
-  QUIET_REQUESTS,
   readHealth,
+  suspendWorkspace,
   typesWithTriggers,
 } from "./local_serve_deps.ts";
 import {
@@ -76,10 +70,6 @@ import {
   requestServerResponse,
   resolveServerTokenFromOptions,
 } from "./remote_run.ts";
-import {
-  namedWorkspaceRequest,
-  sendWorkspaceRequest,
-} from "./serve_workspace_request.ts";
 
 const logger = getSwampLogger(["serve", "local"]);
 
@@ -141,14 +131,7 @@ export function createLocalDownDeps(repoDir: string): LocalDownDeps {
         return [];
       }
     },
-    suspend: async (address, name) => {
-      await sendWorkspaceRequest<WorkspaceChangeResponse>(
-        { server: address },
-        namedWorkspaceRequest("workspace.suspend", name),
-        QUIET_REQUESTS,
-        WorkspaceChangeReplySchema,
-      );
-    },
+    suspend: suspendWorkspace,
     suspendOffline: async (name) => {
       // a host that starts meanwhile finds the lock held, so it never runs on what is changed here
       const host = await acquireHostStateLock(stateDir);

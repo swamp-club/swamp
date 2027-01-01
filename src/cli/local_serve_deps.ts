@@ -283,6 +283,18 @@ export async function typesWithTriggers(): Promise<string[]> {
   return (await loadedTriggerTypes(modelRegistry)).sort();
 }
 
+export async function suspendWorkspace(
+  address: string,
+  name: string,
+): Promise<void> {
+  await sendWorkspaceRequest<WorkspaceChangeResponse>(
+    { server: address },
+    namedWorkspaceRequest("workspace.suspend", name),
+    QUIET_REQUESTS,
+    WorkspaceChangeReplySchema,
+  );
+}
+
 /** undefined for a format 2 datastore, which has no lease */
 async function datastoreLease(
   folder: string,
@@ -498,6 +510,7 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
         async () => (await hostConfig()).address,
       ),
     undo: options.undo,
+    suspend: suspendWorkspace,
     problems: options.problems,
     lingering: () => readUserLingering(),
     hostRecord: finder.readHostRecord,
