@@ -368,6 +368,29 @@ const direct: Record<
     write: (factory) => review(factory, "conformance", bad),
     shut: no("link_pr", url),
   },
+  "a review of another commit than the last one recorded by the process": {
+    before: [
+      ...reviewed,
+      ok("verification_failed", {
+        workflowRunId: "r",
+        ...at("c1"),
+        failureReason: "f",
+      }),
+      ok("verify", at("c2")),
+      ok("verification_passed", checks("c2")),
+    ],
+    write: async (factory) => {
+      const plan = (await factory.data("subject-plan"))?.digest;
+      await factory.direct("", "advance", {
+        kind: "conformance",
+        digest: `c2:${plan}`,
+      });
+      await review(factory, "conformance", []);
+      // The gate itself is open now, so only the commit can refuse the next one.
+      await walk(factory, [ok("post_attestation", attestation("c2"))]);
+    },
+    shut: no("post_attestation", attestation("c1")),
+  },
   "another plan after the conformance review": {
     before: reviewed,
     write: (factory) => factory.direct("plan", "write", other),
@@ -525,6 +548,16 @@ const removals: Removal[] = [
     file: PROCESS,
     edit: [" && (${rules.codeReviewed})`", "`"],
     noticedBy: "the pull request gate",
+  },
+  {
+    rule: "the attestation is for the commit the ledger's review is about",
+    file: METHODS,
+    edit: [
+      "if (checked.data.subject.commit !== commit) {",
+      "if (false) {",
+    ],
+    noticedBy:
+      "a review of another commit than the last one recorded by the process",
   },
   {
     rule: "the merge waits for CI",

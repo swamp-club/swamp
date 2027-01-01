@@ -637,10 +637,12 @@ export const methods = {
           }`,
         );
       }
-      const reviewed = (await read(context, "swampConformanceReview"))?.commit;
-      if (checked.data.subject.commit !== reviewed) {
+      // The gate ties the ledger's review to this commit. The item's own review
+      // record can be of an older one when the ledger was written directly.
+      const commit = await verifiedCommit(context);
+      if (checked.data.subject.commit !== commit) {
         throw new Error(
-          `The attestation is for ${checked.data.subject.commit}, but the code conformance review covers ${reviewed}.`,
+          `The attestation is for ${checked.data.subject.commit}, but the code conformance review covers ${commit}.`,
         );
       }
       return [];

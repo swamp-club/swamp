@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { z } from "zod";
 import { assertProcessConformance } from "./_lib/factory_kit/testing/process_conformance.ts";
 import { Phase, TRANSITIONS } from "./_lib/schemas.ts";
@@ -26,6 +26,10 @@ import { extension, steps } from "./issue_factory_process.ts";
 import { model } from "./issue_lifecycle.ts";
 
 const { lifecycle } = extension;
+const transitions: Record<
+  string,
+  { from: string[]; to?: string; requires?: { when: string } }
+> = lifecycle.transitions;
 
 Deno.test("issue factory: it has today's phases, in today's order", () => {
   assertEquals(lifecycle.states, Phase.options);
@@ -57,6 +61,67 @@ Deno.test("issue factory: it has every method of today's but the one that only r
     Object.keys(model.methods).filter((name) => name !== "review").toSorted(),
   );
   assertEquals(Object.keys(methods).toSorted(), Object.keys(steps).toSorted());
+});
+
+Deno.test("issue factory: every method leads to the phase it leads to today", () => {
+  const today = Object.fromEntries(
+    Object.keys(steps).map((name) => {
+      const { execute } = model.methods[name as keyof typeof methods];
+      const written = [...execute.toString().matchAll(/\bphase: "(\w+)"/g)]
+        .map(([, phase]) => phase);
+      assert(written.length <= 1, `${name} writes one phase: ${written}`);
+      return [name, written[0]];
+    }),
+  );
+  const factory: Record<string, string | undefined> = Object.fromEntries(
+    Object.entries(steps).map(([name, { from, to }]) => [
+      name,
+      // Today's writes the phase it is in. Here a step that stays has no target.
+      to ?? (name === "verification_passed" ? from[0] : undefined),
+    ]),
+  );
+  assertEquals(factory, today);
+  for (const [name, { to }] of Object.entries(steps)) {
+    assertEquals(transitions[`swamp_${name}`].to, to, name);
+  }
+});
+
+Deno.test("issue factory: every method that is gated today has a gate", () => {
+  // The phases cover the first, and the methods themselves wait for CI.
+  const elsewhere = ["valid-transition", "pr-cooldown"];
+  const today = Object.entries(model.checks)
+    .filter(([name]) => !elsewhere.includes(name))
+    .flatMap(([, check]) => "appliesTo" in check ? check.appliesTo : []);
+  const gated = Object.keys(steps).filter((name) =>
+    transitions[`swamp_${name}`].requires
+  );
+  assertEquals(gated.toSorted(), [...new Set(today)].toSorted());
+});
+
+Deno.test("issue factory: every gate reads the records it is about", () => {
+  const plan = ["note-findings-plan", "note-plan-plan"];
+  const approval = ["subject-plan", "swampApproval"];
+  const pullRequest = [
+    "note-findings-conformance",
+    "subject-conformance",
+    "subject-plan",
+    "swampApproval",
+    "swampCommit",
+    "swampVerificationResult",
+  ];
+  const expected = {
+    approve: plan,
+    implement: approval,
+    post_attestation: pullRequest,
+    link_pr: pullRequest,
+    complete: pullRequest,
+  };
+  for (const [name, records] of Object.entries(expected)) {
+    const when = transitions[`swamp_${name}`].requires?.when ?? "";
+    const read = [...when.matchAll(/self\.data\["([^"]+)"\]/g)]
+      .map(([, record]) => record);
+    assertEquals([...new Set(read)].toSorted(), records, name);
+  }
 });
 
 /** The shape alone: the wording of a description may differ. */
