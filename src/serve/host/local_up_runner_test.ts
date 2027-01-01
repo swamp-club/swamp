@@ -78,6 +78,8 @@ class World {
   healthy = true;
   /** how many looks a started host's root is still not answering */
   rootSlowFor = 2;
+  /** how many sleeps a suspended serve takes to stop */
+  stopsAfter = 0;
   clock = 0;
   reports = 0;
   changes: string[] = [];
@@ -205,7 +207,11 @@ class World {
       },
       resume: (_address, name) => {
         assert(this.rootSlowFor <= 0, "asked before the root answers");
-        this.#change("resume");
+        this.#change(
+          this.status?.wanted === "suspended" && this.status.state !== "stopped"
+            ? "resume before it stopped"
+            : "resume",
+        );
         this.workspace = HostedWorkspace.active(name).withFolder(REPO);
         this.report(
           this.startsAs,
@@ -217,7 +223,7 @@ class World {
         this.#change("suspend");
         this.status = {
           ...this.status!,
-          state: "stopped",
+          state: this.stopsAfter === 0 ? "stopped" : "starting",
           wanted: "suspended",
         };
         return Promise.resolve();
@@ -231,6 +237,9 @@ class World {
           : Promise.reject(new Error("unhealthy")),
       sleep: (ms) => {
         this.clock += ms;
+        if (this.status?.wanted === "suspended" && --this.stopsAfter === 0) {
+          this.status = { ...this.status, state: "stopped" };
+        }
         return Promise.resolve();
       },
       now: () => this.clock,
@@ -478,6 +487,40 @@ Deno.test("runLocalUp: a serve that fails again and again on a shared datastore 
   assertEquals(error.message.includes("Nothing was changed"), false);
 });
 
+Deno.test("runLocalUp: starts a retrying serve only once it has stopped, and never leaves it suspended", async () => {
+  const world = new World().shared();
+  await world.up();
+  world.report("backoff", "AccessDenied");
+  world.changes = [];
+  world.stopsAfter = 3;
+  assertEquals((await world.up()).kind, "up");
+  assertEquals(world.changes, ["renew", "mark", "suspend", "resume"]);
+
+  world.report("backoff", "AccessDenied");
+  world.changes = [];
+  world.stopsAfter = Infinity;
+  await assertRejects(() => world.up(), Error, "still finishing its work");
+  assertEquals(world.changes.slice(2), ["suspend", "resume before it stopped"]);
+  assertEquals(world.status?.wanted, "active");
+});
+
+Deno.test("runLocalUp: a retrying serve that gets ready meanwhile is not stopped", async () => {
+  const world = new World().shared();
+  await world.up();
+  world.report("backoff", "AccessDenied");
+  world.changes = [];
+  const deps = world.deps();
+  const events = await Array.fromAsync(runLocalUp({
+    ...deps,
+    renewSignIn: (address, username) => {
+      world.report("ready");
+      return deps.renewSignIn(address, username);
+    },
+  }));
+  assertEquals(events.at(-1)?.kind, "up");
+  assertEquals(world.changes, ["renew", "mark"]);
+});
+
 Deno.test("runLocalUp: a serve that waits for another one keeps its place", async () => {
   const world = new World().shared();
   await world.up();
@@ -494,6 +537,10 @@ Deno.test("runLocalUp: a serve that waits for another one keeps its place", asyn
     assertEquals(
       error.message.includes("goes on once that one has stopped"),
       state === "backoff",
+    );
+    assertEquals(
+      error.message.includes("has stopped, run swamp serve local up again"),
+      state === "failed",
     );
   }
 });

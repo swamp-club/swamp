@@ -218,14 +218,22 @@ export async function* runLocalUp(
   // before the resume: an unmarked served workspace would refuse this repo's own commands
   await deps.saveMark(mark);
   // the host gives up on a serve that failed too often, until it is resumed
-  const retrying = running && shared && before?.state === "backoff";
+  const retrying = running && shared && before?.state === "backoff" &&
+    // its last try may have worked meanwhile
+    (await deps.status(name))?.state !== "ready";
   const resumes = !running || retrying || before?.state === "failed";
   if (resumes) {
     yield { kind: "resuming", name };
     if (retrying) {
       // only a stopped serve starts with serve.env as it is now
-      await deps.suspend(address, name);
-      await waitStopped(name, deps);
+      try {
+        await deps.suspend(address, name);
+        await waitStopped(name, deps);
+      } catch (error) {
+        // a marked repo that is suspended would refuse its own commands
+        await deps.resume(address, name).catch(() => {});
+        throw error;
+      }
     }
     await deps.resume(address, name);
   }
@@ -340,7 +348,7 @@ async function refuseWhileOtherLeads(
     `${datastoreServedRefusal(other, LOCAL_UP_COMMAND)}\nNothing was changed.${
       status.state === "backoff"
         ? " The repo was up before, so its serve goes on once that one has stopped."
-        : ""
+        : ` Once that serve has stopped, run ${LOCAL_UP_COMMAND} again: this repo's serve failed too often to go on by itself.`
     }`,
   );
 }
