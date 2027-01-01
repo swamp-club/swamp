@@ -22,6 +22,7 @@ import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import type {
   LocalDatastore,
+  LocalHostLasts,
   LocalInterruptedRun,
   LocalServeFacts,
   LocalServeHealth,
@@ -35,6 +36,15 @@ import type { OutputMode } from "./output.ts";
 import { renderAttachedStartEvent } from "./serve_attach_output.ts";
 
 const one = escapeControlCharacters;
+
+const HOST_LASTS_TEXT: Readonly<Record<LocalHostLasts, string>> = {
+  "survives-restart":
+    "The serve host runs as a login service of your user, so it comes back after a restart.",
+  "while-signed-in":
+    "The serve host runs as a login service of your user. It starts when you sign in and stops when you sign out. To keep it running, turn on lingering: loginctl enable-linger",
+  "until-restart":
+    "The serve host runs as a background process, so it does not come back after a restart. Run swamp serve local up again then.",
+};
 
 /** json mode writes one object a line, with its kind as status */
 export function renderLocalUpEvent(
@@ -95,12 +105,8 @@ function logText(
         `${green("✓")} ${
           event.alreadyRunning ? "Already serving" : "Serving"
         } ${bold(one(event.name))} at ${bold(one(event.address))}`,
-        ...(event.installedService
-          ? [
-            dim(
-              "The serve host runs as a login service of your user, so it comes back after a restart.",
-            ),
-          ]
+        ...(event.hostLasts !== null
+          ? [dim(HOST_LASTS_TEXT[event.hostLasts])]
           : []),
         ...(event.signInExpiresAt !== null
           ? [

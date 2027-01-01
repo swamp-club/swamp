@@ -33,6 +33,7 @@ import {
   createHostServiceScheduler,
 } from "../infrastructure/daemon/service_scheduler_factory.ts";
 import { hasSystemctl } from "../infrastructure/daemon/has_systemctl.ts";
+import { readUserLingering } from "../infrastructure/daemon/user_lingering.ts";
 import { v3WriterLeaseHolder } from "../infrastructure/datastore_v3/v3_writer_lock.ts";
 import { AuthRepository } from "../infrastructure/persistence/auth_repository.ts";
 import {
@@ -428,6 +429,7 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
     },
     servedElsewhere: servedNow,
     problems: options.problems,
+    lingering: () => readUserLingering(),
     hostRecord: finder.readHostRecord,
     hasSignIn: async (address) => await credentials.get(address) !== null,
 

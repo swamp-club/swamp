@@ -23,6 +23,8 @@ import type { HostedWorkspaceRead } from "../../domain/serve/hosted_workspace.ts
 import {
   type LocalDatastore,
   localDatastoreRefusal,
+  type LocalHostLasts,
+  localHostLasts,
   type LocalServeMark,
   type ServeAuthFound,
   serveAuthVerdict,
@@ -93,6 +95,8 @@ export interface LocalUpDeps {
   readonly resume: (address: string, name: string) => Promise<void>;
   readonly status: (name: string) => Promise<HostedWorkspaceStatus | null>;
   readonly checkHealth: (address: string) => Promise<void>;
+  /** whether the user's services run while they are signed out; null off Linux or with no answer */
+  readonly lingering: () => Promise<boolean | null>;
   /** what is wrong with a serve that runs, such as a missing grant */
   readonly problems: () => Promise<readonly string[]>;
   readonly sleep: (ms: number) => Promise<void>;
@@ -119,6 +123,7 @@ export type LocalUpEvent =
     readonly address: string;
     readonly alreadyRunning: boolean;
     readonly installedService: boolean;
+    readonly hostLasts: LocalHostLasts | null;
     /** null for a sign-in up does not renew */
     readonly signInExpiresAt: string | null;
     readonly problems: readonly string[];
@@ -211,6 +216,11 @@ export async function* runLocalUp(
     address: served,
     alreadyRunning: running,
     installedService: mark.installedService,
+    hostLasts: localHostLasts({
+      record: await deps.hostRecord(),
+      installedService: mark.installedService,
+      lingering: mark.installedService ? await deps.lingering() : null,
+    }),
     signInExpiresAt: signIn.kind === "not-ours" ? null : signIn.expiresAt,
     problems: await deps.problems(),
   };

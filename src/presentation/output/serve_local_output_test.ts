@@ -86,7 +86,17 @@ const REPORT = {
 };
 
 Deno.test("renderLocalUpEvent: says whether the host comes back after a restart", () => {
-  for (const installedService of [true, false]) {
+  for (
+    const [hostLasts, line] of [
+      ["survives-restart", "so it comes back after a restart."],
+      [
+        "while-signed-in",
+        "stops when you sign out. To keep it running, turn on",
+      ],
+      ["until-restart", "Run swamp serve local up again then."],
+      [null, null],
+    ] as const
+  ) {
     const text = captured(() =>
       renderLocalUpEvent({
         kind: "up",
@@ -94,14 +104,16 @@ Deno.test("renderLocalUpEvent: says whether the host comes back after a restart"
         folder: "/repos/shop",
         address: REPORT.address,
         alreadyRunning: false,
-        installedService,
+        installedService: hostLasts === "survives-restart",
+        hostLasts,
         signInExpiresAt: null,
         problems: ["no grant"],
       }, "log")
     );
     assertStringIncludes(text, REPORT.address);
     assertStringIncludes(text, "- no grant");
-    assertEquals(text.includes("login service"), installedService);
+    if (line !== null) assertStringIncludes(text, line);
+    assertEquals(text.includes("The serve host runs"), line !== null);
   }
 });
 

@@ -22,6 +22,7 @@ import type { HostRecordView } from "./attached_start.ts";
 import { HostedWorkspace } from "./hosted_workspace.ts";
 import {
   localDatastoreRefusal,
+  localHostLasts,
   type LocalServeFacts,
   localServeHealth,
   localServeLookup,
@@ -238,5 +239,42 @@ Deno.test("localDatastoreRefusal: names the setting of a shared datastore, and o
     ] as const
   ) {
     assertEquals(localDatastoreRefusal(datastore)?.includes(setting), true);
+  }
+});
+
+Deno.test("localHostLasts: speaks only of a host whose starter is certain", () => {
+  const lasts = (
+    startedBy: "daemon" | "detached" | "foreground",
+    installedService: boolean,
+    lingering: boolean | null = null,
+  ) =>
+    localHostLasts({
+      record: {
+        kind: "found",
+        liveness: "live",
+        record: { startedBy },
+      } as unknown as HostRecordView,
+      installedService,
+      lingering,
+    });
+  assertEquals(lasts("daemon", true, true), "survives-restart");
+  assertEquals(lasts("daemon", true, null), "survives-restart");
+  assertEquals(lasts("daemon", true, false), "while-signed-in");
+  assertEquals(lasts("detached", false, false), "until-restart");
+  // a service the user installed, a terminal's host, and one that up's own service may replace
+  assertEquals(lasts("daemon", false, false), null);
+  assertEquals(lasts("foreground", false), null);
+  assertEquals(lasts("foreground", true), null);
+  assertEquals(lasts("detached", true), null);
+  const dead = {
+    kind: "found",
+    liveness: "stale",
+    record: { startedBy: "daemon" },
+  } as unknown as HostRecordView;
+  for (const record of [{ kind: "absent" } as const, dead]) {
+    assertEquals(
+      localHostLasts({ record, installedService: true, lingering: false }),
+      null,
+    );
   }
 });

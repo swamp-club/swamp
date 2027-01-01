@@ -273,3 +273,28 @@ export function localServeHealth(
     }
     : { kind: "healthy" };
 }
+
+/** how long the host keeps running; scripts read these values in up's JSON output */
+export type LocalHostLasts =
+  | "survives-restart"
+  | "while-signed-in"
+  | "until-restart";
+
+/** null where nothing certain can be said, as for a service the user installed */
+export function localHostLasts(input: {
+  readonly record: HostRecordView;
+  readonly installedService: boolean;
+  /** null off Linux, or where it could not be learned */
+  readonly lingering: boolean | null;
+}): LocalHostLasts | null {
+  if (input.record.kind !== "found" || input.record.liveness !== "live") {
+    return null;
+  }
+  const { startedBy } = input.record.record;
+  if (input.installedService) {
+    // another host may run while the service is down, and the service starts again later
+    if (startedBy !== "daemon") return null;
+    return input.lingering === false ? "while-signed-in" : "survives-restart";
+  }
+  return startedBy === "detached" ? "until-restart" : null;
+}
