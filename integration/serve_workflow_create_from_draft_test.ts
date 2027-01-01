@@ -24,6 +24,7 @@ import type { Principal } from "../src/domain/access/principal.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
+import { createSyncGate } from "../src/serve/sync_gate.ts";
 import { WORKFLOW_DRAFT_MAX_BYTES } from "../src/domain/workflows/workflow_draft.ts";
 import {
   createServeCtx,
@@ -263,4 +264,23 @@ Deno.test("workflow.create_from_draft: two at once with no sync gate give one su
       "workflow_create_failed",
     ]);
   });
+});
+
+Deno.test("workflow.create_from_draft: two at once of a scoped name, whose files never collide, are kept apart by the sync gate", async () => {
+  const scoped = "@acme/low-disk";
+  await asPerson(
+    [...without("workflow"), ["write", "workflow", scoped]],
+    async (create) => {
+      const answers = await Promise.all([
+        create(draft(), scoped),
+        create(draft(), scoped),
+      ]);
+      assertEquals(answers.sort(), [
+        "workflow.create_from_draft",
+        "workflow_create_failed",
+      ]);
+    },
+    {},
+    { syncGate: createSyncGate() },
+  );
 });

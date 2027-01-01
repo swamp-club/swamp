@@ -3021,6 +3021,13 @@ same moment is refused depends on where workflows are stored
   machine. Two machines that create the same name before they sync end with the
   last writer, as for every config write on that format.
 
+**Scoped names** such as `@acme/deploy` can't be a file name, so they are stored
+at `workflow-{uuid}.yaml` and two creates never meet at one file. A name that is
+already taken is refused as for any other, and nothing is ever replaced, but two
+creates at the same moment can leave two workflows with that name. Serve
+prevents it between its own requests where it has a sync gate, which it has when
+its datastore syncs.
+
 #### From a Draft
 
 `workflow create <name> --from <behavior>.<method>` creates the workflow that a
