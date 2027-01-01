@@ -53,6 +53,10 @@ class InMemoryWorkflowRepository implements WorkflowRepository {
     return Promise.resolve([...this.workflows.values()]);
   }
 
+  create(workflow: Workflow): Promise<void> {
+    return this.save(workflow);
+  }
+
   save(workflow: Workflow): Promise<void> {
     this.workflows.set(workflow.id, workflow);
     return Promise.resolve();

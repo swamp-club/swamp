@@ -52,6 +52,10 @@ class FakeWorkflowRepo implements WorkflowRepository {
     return [...this.workflows.values()];
   }
 
+  create(): Promise<void> {
+    return Promise.resolve();
+  }
+
   async save(_w: Workflow) {
     await Promise.resolve();
   }

@@ -101,6 +101,7 @@ function createRepo(workflows: Workflow[]): WorkflowRepository {
     findByName: (name: string) =>
       Promise.resolve(workflows.find((w) => w.name === name) ?? null),
     save: () => Promise.resolve(),
+    create: () => Promise.resolve(),
     delete: () => Promise.resolve(),
     nextId: () => crypto.randomUUID() as WorkflowId,
     getPath: () => "",

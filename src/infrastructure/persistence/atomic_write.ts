@@ -76,6 +76,58 @@ export async function atomicWriteTextFile(
   }
 }
 
+/**
+ * false when anything is at path, which is then untouched. A hard link never
+ * replaces and a reader never sees half a file; without hard links the path is
+ * created itself
+ */
+export async function atomicCreateTextFile(
+  path: string,
+  content: string,
+  link: typeof Deno.link = Deno.link,
+): Promise<boolean> {
+  const tmpPath = join(dirname(path), `.${crypto.randomUUID()}.tmp`);
+  try {
+    await Deno.writeTextFile(tmpPath, content, { createNew: true });
+    try {
+      await link(tmpPath, path);
+      return true;
+    } catch (error) {
+      if (error instanceof Deno.errors.AlreadyExists) return false;
+    }
+    return await createNewTextFile(path, content);
+  } finally {
+    await Deno.remove(tmpPath).catch(() => {});
+  }
+}
+
+async function createNewTextFile(
+  path: string,
+  content: string,
+): Promise<boolean> {
+  let file: Deno.FsFile;
+  try {
+    file = await Deno.open(path, { write: true, createNew: true });
+  } catch (error) {
+    if (error instanceof Deno.errors.AlreadyExists) return false;
+    throw error;
+  }
+  try {
+    const bytes = new TextEncoder().encode(content);
+    let written = 0;
+    while (written < bytes.length) {
+      written += await file.write(bytes.subarray(written));
+    }
+  } catch (error) {
+    file.close();
+    // half a file would hold the name
+    await Deno.remove(path).catch(() => {});
+    throw error;
+  }
+  file.close();
+  return true;
+}
+
 export const ATOMIC_WRITE_CHUNK_BYTES = 64 * 1024;
 
 export interface ChunkedWriteOptions {

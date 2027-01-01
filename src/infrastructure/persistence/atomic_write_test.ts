@@ -25,6 +25,7 @@ import {
 } from "@std/assert";
 import { join } from "@std/path";
 import {
+  atomicCreateTextFile,
   atomicWriteFile,
   type AtomicWriteSync,
   atomicWriteTextFile,
@@ -397,3 +398,35 @@ Deno.test("atomicWriteTextFileChunked: refuses a chunk too small for a code poin
     assertEquals(await listTmpFiles(dir), []);
   });
 });
+
+const noHardLinks = () =>
+  Promise.reject(new Deno.errors.NotSupported("no hard links here"));
+
+for (
+  const [where, link] of [
+    ["with hard links", Deno.link],
+    ["without hard links", noHardLinks],
+  ] as const
+) {
+  Deno.test(`atomicCreateTextFile ${where}: of many at once one writes, and nothing is replaced`, async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const path = join(dir, "workflow-deploy.yaml");
+      const texts = Array.from({ length: 20 }, (_, i) => `writer ${i}\n`);
+      const wrote = await Promise.all(
+        texts.map((text) => atomicCreateTextFile(path, text, link)),
+      );
+      assertEquals(wrote.filter((won) => won).length, 1);
+      const winner = texts[wrote.indexOf(true)];
+      assertEquals(await Deno.readTextFile(path), winner);
+
+      assertEquals(await atomicCreateTextFile(path, "late\n", link), false);
+      assertEquals(await Deno.readTextFile(path), winner);
+      const left = [];
+      for await (const entry of Deno.readDir(dir)) left.push(entry.name);
+      assertEquals(left, ["workflow-deploy.yaml"]);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+}

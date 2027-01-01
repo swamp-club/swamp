@@ -426,6 +426,10 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
     return workflows;
   }
 
+  create(workflow: Workflow): Promise<void> {
+    return this.save(workflow);
+  }
+
   save(_workflow: Workflow): Promise<void> {
     return Promise.reject(
       new UserError(
@@ -579,6 +583,10 @@ class MemoizedExtensionWorkflows implements WorkflowRepository {
 
   save(workflow: Workflow): Promise<void> {
     return this.source.save(workflow);
+  }
+
+  create(workflow: Workflow): Promise<void> {
+    return this.source.create(workflow);
   }
 
   delete(id: WorkflowId): Promise<void> {

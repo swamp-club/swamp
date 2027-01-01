@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { basename } from "@std/path";
 import {
   Workflow,
   workflowNameViolation,
@@ -24,9 +25,11 @@ import {
 import { Job } from "../../domain/workflows/job.ts";
 import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
+import { WorkflowNameTakenError } from "../../domain/workflows/workflow_name_taken.ts";
 import type { WorkflowId } from "../../domain/workflows/workflow_id.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
+import { listBrokenWorkflows, workflowsDirFor } from "./broken_workflow.ts";
 import type { LibSwampContext } from "../context.ts";
 import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
@@ -68,6 +71,9 @@ export interface WorkflowCreateInput {
 
 export interface WorkflowCreateDeps {
   findByName: (name: string) => Promise<Workflow | null>;
+  /** a file that can't be loaded holds or declares this name */
+  isBroken?: (name: string) => Promise<boolean>;
+  /** never replaces: throws WorkflowNameTakenError when the file exists */
   save: (workflow: Workflow) => Promise<void>;
   getPath: (id: WorkflowId) => string;
 }
@@ -79,8 +85,20 @@ export function createWorkflowCreateDeps(
   const repo = injectedWorkflowRepo ?? new YamlWorkflowRepository(repoDir);
   return {
     findByName: (name) => repo.findByName(name),
-    save: (workflow) => repo.save(workflow),
+    isBroken: async (name) =>
+      (await listBrokenWorkflows(workflowsDirFor(repoDir))).some((broken) =>
+        broken.name === name ||
+        basename(broken.file) === `workflow-${name}.yaml`
+      ),
+    save: (workflow) => repo.create(workflow),
     getPath: (id) => repo.getPath(id),
+  };
+}
+
+function nameTaken(name: string): SwampError {
+  return {
+    ...alreadyExists("Workflow", name),
+    message: new WorkflowNameTakenError(name).message,
   };
 }
 
@@ -114,6 +132,12 @@ export async function* workflowCreate(
           return;
         }
 
+        // first, since the lookup throws on a broken file under this name
+        if (await deps.isBroken?.(input.name)) {
+          yield { kind: "error", error: nameTaken(input.name) };
+          return;
+        }
+
         const existing = await deps.findByName(input.name);
         if (existing) {
           yield {
@@ -141,7 +165,13 @@ export async function* workflowCreate(
           jobs: [defaultJob],
         });
 
-        await deps.save(workflow);
+        try {
+          await deps.save(workflow);
+        } catch (error) {
+          if (!(error instanceof WorkflowNameTakenError)) throw error;
+          yield { kind: "error", error: nameTaken(input.name) };
+          return;
+        }
 
         ctx.logger.debug`Created workflow with ID: ${workflow.id}`;
 

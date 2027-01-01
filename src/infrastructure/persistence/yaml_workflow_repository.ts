@@ -39,7 +39,7 @@ import {
 } from "./workflow_file_parse.ts";
 import { getLogger } from "@logtape/logtape";
 import { cachedWorkflow, keepWorkflow } from "./workflow_definition_cache.ts";
-import { atomicWriteTextFile } from "./atomic_write.ts";
+import { atomicCreateTextFile, atomicWriteTextFile } from "./atomic_write.ts";
 import { isIoError } from "./io_errors.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import type {
@@ -56,6 +56,7 @@ import {
   isFilenameSafeName,
   type Workflow,
 } from "../../domain/workflows/workflow.ts";
+import { WorkflowNameTakenError } from "../../domain/workflows/workflow_name_taken.ts";
 import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_error.ts";
 import {
   type WorkflowListing,
@@ -112,6 +113,11 @@ function namingWorkflowFile(error: unknown, path: string): unknown {
 }
 
 const WORKFLOW_ID_LINE = /^id:\s*["']?([0-9a-fA-F-]{36})["']?\s*$/m;
+
+function workflowFileContent(workflow: Workflow): string {
+  const cleanData = JSON.parse(JSON.stringify(workflow.toData()));
+  return stringifyYaml(cleanData as Record<string, unknown>);
+}
 
 export class YamlWorkflowRepository implements WorkflowRepository {
   private readonly baseDir: string;
@@ -471,9 +477,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
           !(previousPath && await this.exists(previousPath)) &&
           !(await this.exists(legacyPath));
 
-        const data = workflow.toData();
-        const cleanData = JSON.parse(JSON.stringify(data));
-        const content = stringifyYaml(cleanData as Record<string, unknown>);
+        const content = workflowFileContent(workflow);
         await atomicWriteTextFile(targetPath, content);
         const removed: string[] = [];
 
@@ -538,6 +542,46 @@ export class YamlWorkflowRepository implements WorkflowRepository {
             : createWorkflowUpdated(workflow.id, workflow.name);
           await this.eventBus.publish(event);
         }
+      },
+    );
+  }
+
+  async create(workflow: Workflow): Promise<void> {
+    const dir = this.getWorkflowsDir();
+    await assertSafePath(dir, this.baseDir);
+    await ensureDir(dir);
+
+    const targetPath = this.resolveWritePath(workflow);
+    await withChangeSignalled(
+      this.markDirtyHook,
+      { kind: "write", path: targetPath },
+      { typed: true },
+      async () => {
+        const content = workflowFileContent(workflow);
+        if (!await atomicCreateTextFile(targetPath, content)) {
+          throw new WorkflowNameTakenError(workflow.name);
+        }
+        this.idToActualPath.set(workflow.id, targetPath);
+        if (typedStagingActive(this.markDirtyHook)) {
+          // no priors: on v3 the commit expects the key absent
+          for (
+            const batch of definitionSaveBatches({
+              kind: "workflow",
+              id: workflow.id,
+              name: workflow.name,
+              targetPath,
+              content: new TextEncoder().encode(content),
+              removed: [],
+              priors: new Map(),
+              tierOf: (path) => this.stagingTierOf(path),
+            })
+          ) {
+            await stageTyped(this.markDirtyHook, () => batch);
+          }
+        }
+        await this.eventBus?.publish(
+          createWorkflowCreated(workflow.id, workflow.name),
+        );
       },
     );
   }

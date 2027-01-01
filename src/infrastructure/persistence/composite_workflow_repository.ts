@@ -128,6 +128,10 @@ export class CompositeWorkflowRepository implements WorkflowRepository {
     await this.primary.save(workflow);
   }
 
+  async create(workflow: Workflow): Promise<void> {
+    await this.primary.create(workflow);
+  }
+
   async delete(id: WorkflowId, name?: string): Promise<void> {
     await this.primary.delete(id, name);
   }
