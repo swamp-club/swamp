@@ -8,8 +8,8 @@ done, with as few people as the team chooses. Build it from the
   checker judges it, a decider chooses, an output acts outside. Each slot has
   fillers to pick from, or write your own.
 - **Ledgers keep the score:** each item has its own ledgers (findings, evidence,
-  decision, plan, …), named `<item>-<ledger>`. A ledger writes a note onto the
-  item, and nothing else may.
+  decision, approval, plan, …), named `<item>-<ledger>`. A ledger writes a note
+  onto the item, and nothing else may.
 - **The process ties them together:** your own extension attaches a lifecycle to
   `@swamp/factory/item`. Its gates read the notes; its stages are workflows
   started by signals.
@@ -35,7 +35,10 @@ on every machine that runs serve or pulls extensions.
      which findings block?
    - **The decisions:** which can rules make, which can an AI make with what
      confidence, and which must a person make?
-   - **People:** who may approve or override, and who may change settings?
+   - **People:** who may approve, how many of them must, and may the author? Who
+     may override a rule, and who may change settings?
+   - **Where people answer:** signed in to serve, or from a chat? The kit can
+     post the question; the app that takes the answer is the user's own.
    - **Where it runs:** one machine or several clones, which datastore (local,
      S3, GCS), remote workers?
    - **Outside services:** where status goes (Discord, Slack, a ticket), and
@@ -44,9 +47,11 @@ on every machine that runs serve or pulls extensions.
      a text)? That is the subject's digest.
    - **Failure:** on a "no" or a failed check, is the item rejected for good, or
      sent back to be fixed and checked again?
+   - **Afterwards:** is finished work watched for a while, to learn which checks
+     let bad work through?
    - **Stuck:** who is told when an item is stuck, and after how long?
-   - **Sign-in:** will people reach serve with tokens? A person's override needs
-     it.
+   - **Sign-in:** will people reach serve with tokens? A person's approval or
+     override needs it.
    - **Volume:** how many items, and how fast? Each stage takes seconds to tens
      of seconds under serve.
    - **Serve or not:** must stages start by themselves, webhooks arrive, or
@@ -133,36 +138,39 @@ When something is stuck or refused, go straight to the troubleshooting table in
 
 ## Choose the parts
 
-| Need                                       | Pull                                                   | Notes                                                                                                                                          |
-| ------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Every factory                              | `item`, `lease`, `workflows`                           | The thing moving through, one run per stage (`claim`), and `verify`, `drive` and `heal`                                                        |
-| Items from a webhook or feed               | `source-payload`, `signals`                            | Map payloads by CEL; dedupe; correlate into items                                                                                              |
-| A plan before work                         | `plan`                                                 | Versioned by content; checkers review its file                                                                                                 |
-| Agent does the work                        | `worker-agent`, `lease`                                | Claude Code or Codex in a sandbox, a fresh clone per attempt; the worker commits. Another agent or sandbox: your own worker passing `worker@1` |
-| Command checks (tests, lint, grep)         | `checker-command`, `findings`, `evidence`, `workflows` | `verify` runs checkers, and can repair                                                                                                         |
-| AI review from one angle                   | `checker-lens`, `findings`, `evidence`, `workflows`    | Reads only its `workingDir`; on a remote worker from 2026.12.27.1 (absolute `workingDir`, `documents: [plan]`)                                 |
-| Rule decisions                             | `decision`, `decider-rules`                            | CEL rules over facts in ledgers                                                                                                                |
-| AI or classifier decisions                 | `decision`, `decider-method`                           | Calls any behavior's method; fails closed to `needs_person`                                                                                    |
-| Rules before AI                            | `decision`, `decider-rules`, `decider-method`          | `precedence` and `ranked` caps                                                                                                                 |
-| Act outside (chat, tickets)                | `outputs`, `output-http`                               | Desired state first; never blocks the item                                                                                                     |
-| Repair failed checks                       | `worker-agent` as `repairWith` on `verify`             | Only where the stage's checkers cover its gate                                                                                                 |
-| The item's clone, and its commit delivered | `workspace-git`                                        | Prepare a clone per item on any machine, save the commit into swamp, push it from serve; `done` waits for `delivered`                          |
+| Need                                       | Pull                                                   | Notes                                                                                                                                           |
+| ------------------------------------------ | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Every factory                              | `item`, `lease`, `workflows`                           | The thing moving through, one run per stage (`claim`), and `verify`, `drive` and `heal`                                                         |
+| Items from a webhook or feed               | `source-payload`, `signals`                            | Map payloads by CEL; dedupe; correlate into items                                                                                               |
+| A plan before work                         | `plan`                                                 | Versioned by content; checkers review its file                                                                                                  |
+| Agent does the work                        | `worker-agent`, `lease`                                | Claude Code or Codex in a sandbox, a fresh clone per attempt; the worker commits. Another agent or sandbox: your own worker passing `worker@1`  |
+| Command checks (tests, lint, grep)         | `checker-command`, `findings`, `evidence`, `workflows` | `verify` runs checkers, and can repair                                                                                                          |
+| AI review from one angle                   | `checker-lens`, `findings`, `evidence`, `workflows`    | Reads only its `workingDir`; on a remote worker from 2026.12.27.1 (absolute `workingDir`, `documents: [plan]`)                                  |
+| Rule decisions                             | `decision`, `decider-rules`                            | CEL rules over facts in ledgers                                                                                                                 |
+| AI or classifier decisions                 | `decision`, `decider-method`                           | Calls any behavior's method; fails closed to `needs_person`                                                                                     |
+| Rules before AI                            | `decision`, `decider-rules`, `decider-method`          | `precedence` and `ranked` caps                                                                                                                  |
+| A person's approval                        | `approval`                                             | Different people, rejections, no author; from a chat too, through an app of the user's. Read [references/approvals.md](references/approvals.md) |
+| Act outside (chat, tickets)                | `outputs`, `output-http`                               | Desired state first; never blocks the item                                                                                                      |
+| Repair failed checks                       | `worker-agent` as `repairWith` on `verify`             | Only where the stage's checkers cover its gate                                                                                                  |
+| The item's clone, and its commit delivered | `workspace-git`                                        | Prepare a clone per item on any machine, save the commit into swamp, push it from serve; `done` waits for `delivered`                           |
+| A record of what let a version through     | `attestation`                                          | Checks, evidence and decisions behind one version. Not a signature                                                                              |
+| Learn from what went bad                   | `outcome`, `learner-rules`                             | Keeps reverts and reopened items; proposes which checker or decider a person should look at                                                     |
 
 Pull each with `swamp extension pull @swamp/factory/<name>`, without a version,
 and update them all together.
 
-**A person's approval is in the kit:** ask the decision ledger a question whose
-rules answer that a person must decide (as `needed` does in the change-review
-recipe), and let the people you name replace that answer with `approved` or
-`rejected` through `override`, with `overrideWhen` on `actor.initiatedBy` (they
-sign in to serve). The answer names the version the person read, never the
-item's current one (see "A person's answer" in the change-review example). A
-question needs at least one decider, so a question for a person alone is
-refused.
+**A person's approval is the `approval` ledger.** Use it wherever a person must
+say yes: it keeps the person's own answer, which serve checked, for the exact
+version they read. Use the decision ledger with an override where a rule or an
+AI answers first and a person only replaces that, as in the change review. A
+question there needs at least one decider, so it can't be for a person alone.
+[references/approvals.md](references/approvals.md) has the stages, the workflow
+people answer with, chats and apps.
 
-**Not in the kit yet:** attestation, messenger, learner, the stage template and
-intake workflows. Write these as small behaviors or workflows of your own. (A
-pull request is an output-http object, waiting for workspace-git's `delivered`.)
+**Not in the kit yet:** an app that takes answers from a chat, a signer, the
+stage template and intake workflows. Write these as small behaviors, workflows
+or an app of your own. (A pull request is an output-http object, waiting for
+workspace-git's `delivered`.)
 
 ## Hard limits to state up front
 

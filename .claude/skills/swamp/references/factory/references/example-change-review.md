@@ -41,7 +41,10 @@ with the one below, keeping the `id` swamp gave it.
 ## The process
 
 Each answer of the one question `review` has a gate; a person's `approved` or
-`rejected` replaces the rules' `needed` through `override`.
+`rejected` replaces the rules' `needed` through `override`. It reads no approval
+note, since the rules decide first and a person only replaces their answer.
+Where a person must always say yes, use the approval ledger instead
+([approvals.md](approvals.md)).
 
 ```ts
 const states = [

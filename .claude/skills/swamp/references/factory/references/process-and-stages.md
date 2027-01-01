@@ -37,16 +37,23 @@ const states = [
   "done",
 ];
 
-// States where the factory does work that can get stuck. A state that only
-// waits for a person ("approving") is not one.
+// The states where the factory itself does something that can get stuck.
 export const workingStates = ["planning", "building"];
+// "approving" waits for a person, however long that takes. Its stage only looks
+// whether the answer is there.
+export const nonWorkingStages = ["approving"];
 
-// Ledgers and people call these in any state; swamp refuses methods the
-// lifecycle doesn't name.
-const housekeeping = Object.fromEntries(
-  ["note", "link", "set_field", "advance"].map((m) => [m, { from: states }]),
-);
+// The item methods ledgers and people use in any state. Swamp refuses a method
+// your lifecycle does not name, and `from: "*"` leaves out the final states.
+const housekeeping = {
+  ...Object.fromEntries(
+    ["note", "link", "set_field"].map((m) => [m, { from: states }]),
+  ),
+  // The plan cannot change while somebody is asked about it.
+  advance: { from: states.filter((state) => state !== "approving") },
+};
 
+// A note counts only if it is there, about the current subject and finished.
 const note = 'self.data["note-findings-plan"]';
 const summary = `${note}.attributes.summary`;
 const planIsClean = [
@@ -57,10 +64,26 @@ const planIsClean = [
   `${summary}.missingVerifiers == 0`,
   `${summary}.errored == 0`,
 ].join(" && ");
-const needsCleanPlan = {
-  when: "${{ " + planIsClean + " }}",
-  message: "The plan needs clean checks.",
-};
+
+// What people said about the plan, from the approval ledger.
+const answer = 'self.data["note-approval-plan"]';
+const answered = `${answer}.attributes.summary`;
+const planIsAsked = [
+  `${answer} != null`,
+  `${answer}.attributes.current`,
+  `"summary" in ${answer}.attributes`,
+].join(" && ");
+
+// No server checked who answered when it is `unchecked`.
+const planIsApproved = [
+  planIsAsked,
+  `${answered}.state == "approved"`,
+  `!${answered}.unchecked`,
+].join(" && ");
+
+const requires = (message: string, ...all: string[]) => ({
+  requires: { when: "${{ " + all.join(" && ") + " }}", message },
+});
 
 export const extension = {
   type: "@swamp/factory/item",
@@ -74,16 +97,39 @@ export const extension = {
       acme_planned: {
         from: ["planning"],
         to: "approving",
-        requires: needsCleanPlan,
+        // A version that was rejected is not asked about twice.
+        ...requires(
+          "The plan needs clean checks, and approvals that were asked for.",
+          planIsClean,
+          planIsAsked,
+          `${answered}.state in ["waiting", "approved"]`,
+        ),
       },
+      // The checks count again: one may have found something since.
       acme_approve: {
         from: ["approving"],
         to: "building",
-        requires: needsCleanPlan,
+        ...requires(
+          "The plan needs clean checks and its approvals.",
+          planIsClean,
+          planIsApproved,
+        ),
       },
+      acme_reject: {
+        from: ["approving"],
+        to: "planning",
+        ...requires(
+          "Nobody rejected the plan.",
+          planIsAsked,
+          `${answered}.state == "rejected"`,
+        ),
+      },
+      // The way back for a plan that has to change while people are asked.
+      acme_replan: { from: ["approving"], to: "planning" },
       acme_ship: { from: ["building"], to: "done" },
-      // A failed stage passes its own state, `drive` since when the item was
-      // in it; serve's timers pass nothing.
+      // A failed stage passes its own state, so it cannot stall an item that
+      // has moved on. `drive` passes since when the item was in the state whose
+      // timer it saw. The timers of swamp serve pass nothing: it checks itself.
       acme_stalled: {
         from: workingStates,
         to: "needs_attention",
@@ -100,6 +146,17 @@ export const extension = {
       in: state,
       after: "2h",
       run: "acme_stalled",
+    })),
+    // The workflow of each stage, which swamp serve starts by itself and
+    // `@swamp/factory/drive` starts without a server.
+    triggers: [...workingStates, ...nonWorkingStages].map((state) => ({
+      on: { transition: { to: state } },
+      signal: {
+        workflow: `acme-${state}`,
+        key: "stage",
+        scope: "${{ self.name }}",
+        payload: { item: "${{ self.name }}", id: "${{ self.id }}" },
+      },
     })),
   },
 };
@@ -132,7 +189,9 @@ export const extension = {
   type: "@swamp/factory/item",
   methods: [{
     acme_planned: stage("The plan is ready to approve"),
-    acme_approve: stage("A person approves the plan"),
+    acme_approve: stage("The plan has its approvals"),
+    acme_reject: stage("Somebody rejected the plan"),
+    acme_replan: stage("The plan has to change before anybody answers"),
     acme_ship: stage("It is out"),
     acme_stalled: stage("A stage failed or went quiet"),
     acme_resume: stage("A person looked at it"),
@@ -145,7 +204,13 @@ Rules for the process:
 - Select items by a name prefix (`select: { name: "acme-*" }`), never by tags.
 - Start stage methods with the factory's name (`acme_…`).
 - Declare the housekeeping methods (`note`, `link`, `set_field`, `advance`) in
-  every state.
+  every state, final ones included. Only a state that waits on the approval
+  ledger leaves `advance` out, so nobody is asked about a version that has
+  changed since.
+- Where a person decides, gate on the approval ledger's note, as `acme_approve`
+  does. Clean checks alone let anybody who may run the method through, and
+  `process@1` checks approvals only in a process that reads an approval note.
+  How people are asked and answer: [approvals.md](approvals.md).
 - Give every working state a timer that runs `<factory>_stalled` into
   `needs_attention`. Keep `needs_attention` non-final, and list it in each
   `limit`'s `resetOn` so people can resume. No automatic move (a timer, a
@@ -167,6 +232,10 @@ is `self.data["note-<ledger>-<subject kind>"]`.
   `errored` out).
 - Evidence: `size(E.attributes.summary.missing) == 0`, with
   `E = self.data["note-evidence-commit"]`.
+- Approvals: `A.attributes.summary.state == "approved"` and
+  `!A.attributes.summary.unchecked`, with `A = self.data["note-approval-plan"]`.
+  Write the note's name out in full: `process@1` doesn't see one that is put
+  together.
 - Decisions: name the outcome, never negate it:
   `"safe" in D.outcomes && D.outcomes["safe"] == "yes"` with
   `D = self.data["note-decision-plan"].attributes.summary`. Never `!= "no"`.
@@ -180,21 +249,8 @@ is `self.data["note-<ledger>-<subject kind>"]`.
 A stage is a workflow that does one state's work. The item's lifecycle starts it
 with a signal when the item enters the state.
 
-On the item's lifecycle:
-
-```ts
-triggers: [{
-  on: { transition: { to: "planning" } },
-  signal: {
-    workflow: "acme-planning",
-    key: "stage",
-    scope: "${{ self.name }}",
-    payload: { item: "${{ self.name }}" },
-  },
-}],
-```
-
-In the stage workflow:
+The process above has these triggers: one for each state with a stage. In the
+stage workflow:
 
 ```yaml
 trigger:
@@ -286,8 +342,11 @@ has the reasons, and a stage that holds a workspace.
   computer a process that still runs keeps its claim for `maxHold`, or `minutes`
   when that is longer.
 - Keep these steps in one job, since they read each other's outputs, and call no
-  workflow of your own from a stage but `@swamp/factory/verify`: after a restart
-  swamp can go on with a called workflow while another run has the stage.
+  workflow from a stage but `@swamp/factory/verify`: after a restart swamp can
+  go on with a called workflow while another run has the stage. The one
+  exception is `outputs`, to ask people in a chat
+  ([approvals.md](approvals.md)): its ledger records each attempt before
+  anything is sent, so a second run doesn't send what the first one did.
 - A stage that is cancelled goes to a person too.
 - A run can be killed after its work and before the item moves, so do work that
   can be repeated.
@@ -327,8 +386,9 @@ Without serve nothing notices a stage that never started, a run that was killed
 or a timer that is overdue. So give every factory without serve
 `@swamp/factory/heal`, from cron. It finds those items and drives each by one
 stage. The stage's `claim` still decides, so an item somebody works on is left
-alone. Under serve use the watcher instead: serve recovers lost starts and most
-cut-off runs itself.
+alone. Under serve use the watcher instead. Serve sends lost starts again, and
+goes on with a stage that was cut off when every one of its steps has a guard,
+those of a workflow it calls included.
 
 ```sh
 */30 * * * * cd /path/to/repo && /path/to/swamp workflow run @swamp/factory/heal --input prefix=acme- --input next=acme_next
