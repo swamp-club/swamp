@@ -23,7 +23,7 @@
  * question is asked
  */
 
-import { UserError } from "../../domain/errors.ts";
+import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
 import {
@@ -304,14 +304,16 @@ class DraftRunCapture implements ModelMethodRunRenderer {
   attributes(from: string): Record<string, unknown> {
     const run = this.#run;
     if (run?.status !== "succeeded") {
-      throw new UserError(
-        [
-          `${from} ${
-            run?.status === "cancelled" ? "was cancelled" : "failed"
-          }, so there is no draft.`,
-          ...this.#output,
-          ...(run?.logFile ? [`Full output: ${run.logFile}`] : []),
-        ].join("\n"),
+      const why = run?.status === "cancelled" ? "was cancelled" : "failed";
+      throw markErrorPaths(
+        new UserError(
+          [
+            `${from} ${why}, so there is no draft.`,
+            ...this.#output,
+            ...(run?.logFile ? [`Full output: ${run.logFile}`] : []),
+          ].join("\n"),
+        ),
+        [run?.logFile],
       );
     }
     const resources = run.dataArtifacts.filter(({ tags }) =>

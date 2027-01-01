@@ -143,8 +143,9 @@ function readablePath(path: string): string {
 
 /** an assert's raw text is the bare expression */
 function celOf(raw: string): string {
-  const inner = /^\$\{\{([\s\S]*)\}\}$/.exec(raw);
-  return inner ? inner[1].trim() : raw;
+  return raw.startsWith("${{") && raw.endsWith("}}")
+    ? raw.slice(3, -2).trim()
+    : raw;
 }
 
 function stepRuns(workflow: Workflow): WorkflowDraftRun[] {

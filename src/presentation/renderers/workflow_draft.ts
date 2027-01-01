@@ -66,8 +66,10 @@ export function workflowDraftLines(data: WorkflowDraftData): string[] {
     lines.push(
       "",
       `${heading("The method says:")} ${dim("(not checked by swamp)")}`,
-      ...data.warnings.flatMap(indented),
     );
+    for (const warning of data.warnings) {
+      for (const line of indented(warning)) lines.push(line);
+    }
   }
   if (data.notices.length > 0) {
     lines.push("", heading("Before you save it:"));

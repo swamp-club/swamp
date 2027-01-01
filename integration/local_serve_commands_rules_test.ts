@@ -95,6 +95,7 @@ const READS_SERVER_ITSELF = [
   "workflow_approvals.ts",
   "workflow_approve.ts",
   "workflow_cancel.ts",
+  "workflow_create_from.ts",
   "workflow_recover.ts",
   "workflow_reject.ts",
   "workflow_resume.ts",

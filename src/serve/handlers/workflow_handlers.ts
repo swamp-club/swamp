@@ -3510,6 +3510,9 @@ export async function handleWorkflowCreate(
   payload: WorkflowCreatePayload,
   controller: AbortController,
   principal: Principal | null,
+  draft?: Required<
+    Pick<WorkflowCreateInput, "drafted" | "authorizeDrafted">
+  >,
 ): Promise<void> {
   if (
     !authorizeOrReject(socket, requestId, principal, "write", {
@@ -3520,14 +3523,66 @@ export async function handleWorkflowCreate(
     }, ctx).allowed
   ) return;
 
-  await createAndReply(
-    socket,
-    ctx,
-    requestId,
-    "workflow.create",
-    { name: payload.name },
-    controller,
-    principal,
+  // the root pushes only once the success reply was sent
+  let replied = false;
+  await runInRootUnitOfWork(
+    ctx.repoContext,
+    {
+      flush: () =>
+        replied
+          ? pushChangedToRemote(ctx, {
+            onError: (error) =>
+              logger.warn(
+                "Failed to push workflow create to remote datastore: {error}",
+                { error },
+              ),
+          })
+          : Promise.resolve(),
+    },
+    async () => {
+      try {
+        const libCtx = handlerLibSwampContext(ctx);
+        const deps = createWorkflowCreateDeps(
+          ctx.repoDir,
+          ctx.repoContext.workflowRepo,
+        );
+
+        let result: Record<string, unknown> | undefined;
+        await consumeStream(
+          workflowCreate(libCtx, deps, {
+            name: payload.name,
+            ...draft,
+            principalId: principal ? principalToString(principal) : undefined,
+          }),
+          {
+            creating: () => {},
+            completed: (e) => {
+              result = e.data as unknown as Record<string, unknown>;
+            },
+            error: (e) => {
+              throw new Error(e.error.message);
+            },
+          },
+        );
+
+        if (controller.signal.aborted) {
+          sendError(socket, requestId, "cancelled", "Operation was cancelled");
+          return;
+        }
+
+        send(socket, {
+          type: draft ? "workflow.create_from_draft" : "workflow.create",
+          id: requestId,
+          payload: { data: result ?? {} },
+        });
+        replied = true;
+      } catch (error) {
+        // a refused draft was already reported
+        if (wasRequestErrored(socket, requestId)) return;
+        const message = sanitizeErrorForClient(error);
+        sendError(socket, requestId, "workflow_create_failed", message);
+      }
+    },
   );
 }
 
@@ -3563,13 +3618,14 @@ export async function handleWorkflowCreateFromDraft(
     if (!tagged.every((on) => allowed("tag", on))) return;
   }
 
-  await createAndReply(
+  await handleWorkflowCreate(
     socket,
     ctx,
     requestId,
-    "workflow.create_from_draft",
+    { name: payload.name },
+    controller,
+    principal,
     {
-      name: payload.name,
       drafted,
       authorizeDrafted: async (workflow) => {
         // as for an edit: a short retention lets a forwarded record replace a
@@ -3592,79 +3648,6 @@ export async function handleWorkflowCreateFromDraft(
         sendError(socket, requestId, "unauthorized", refusal);
         return false;
       },
-    },
-    controller,
-    principal,
-  );
-}
-
-async function createAndReply(
-  socket: WebSocket,
-  ctx: ConnectionContext,
-  requestId: string,
-  type: "workflow.create" | "workflow.create_from_draft",
-  input: Omit<WorkflowCreateInput, "principalId">,
-  controller: AbortController,
-  principal: Principal | null,
-): Promise<void> {
-  // the root pushes only once the success reply was sent
-  let replied = false;
-  await runInRootUnitOfWork(
-    ctx.repoContext,
-    {
-      flush: () =>
-        replied
-          ? pushChangedToRemote(ctx, {
-            onError: (error) =>
-              logger.warn(
-                "Failed to push workflow create to remote datastore: {error}",
-                { error },
-              ),
-          })
-          : Promise.resolve(),
-    },
-    async () => {
-      try {
-        const libCtx = handlerLibSwampContext(ctx);
-        const deps = createWorkflowCreateDeps(
-          ctx.repoDir,
-          ctx.repoContext.workflowRepo,
-        );
-
-        let result: Record<string, unknown> | undefined;
-        await consumeStream(
-          workflowCreate(libCtx, deps, {
-            ...input,
-            principalId: principal ? principalToString(principal) : undefined,
-          }),
-          {
-            creating: () => {},
-            completed: (e) => {
-              result = e.data as unknown as Record<string, unknown>;
-            },
-            error: (e) => {
-              throw new Error(e.error.message);
-            },
-          },
-        );
-
-        if (controller.signal.aborted) {
-          sendError(socket, requestId, "cancelled", "Operation was cancelled");
-          return;
-        }
-
-        send(socket, {
-          type,
-          id: requestId,
-          payload: { data: result ?? {} },
-        });
-        replied = true;
-      } catch (error) {
-        // a refused draft was already reported
-        if (wasRequestErrored(socket, requestId)) return;
-        const message = sanitizeErrorForClient(error);
-        sendError(socket, requestId, "workflow_create_failed", message);
-      }
     },
   );
 }

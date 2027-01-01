@@ -690,7 +690,7 @@ const PINNED_STAGED_CHANGES: readonly string[] = [
   "src/infrastructure/persistence/yaml_evaluated_definition_repository.ts: YamlEvaluatedDefinitionRepository write",
   "src/infrastructure/persistence/yaml_evaluated_workflow_repository.ts: YamlEvaluatedWorkflowRepository remove (x3)",
   "src/infrastructure/persistence/yaml_evaluated_workflow_repository.ts: YamlEvaluatedWorkflowRepository write (x2)",
-  "src/infrastructure/persistence/yaml_workflow_repository.ts: YamlWorkflowRepository write",
+  "src/infrastructure/persistence/yaml_workflow_repository.ts: YamlWorkflowRepository write (x2)",
   "src/infrastructure/persistence/yaml_workflow_repository.ts: YamlWorkflowRepository write|remove",
   "src/infrastructure/persistence/yaml_workflow_run_repository.ts: YamlWorkflowRunRepository remove (x3)",
   "src/infrastructure/persistence/yaml_workflow_run_repository.ts: YamlWorkflowRunRepository write",

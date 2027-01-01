@@ -262,6 +262,7 @@ for (const limited of LIMITED) {
             workflowIdOrName: workflow.name,
             content: "name: edited",
           },
+          "workflow.create_from_draft": { name: "new-flow", workflow: {} },
           "vault.edit": { vaultNameOrId: "any-vault", content: "name: edited" },
           "run.attach": { runId: ACTIVE_RUN },
           "workflow.cancel": {
