@@ -143,7 +143,6 @@ function createMockOutputRepo(
     findLatestByDefinition: () => Promise.resolve(null),
     findAll: () => Promise.resolve([]),
     save: () => Promise.resolve(),
-    create: () => Promise.resolve(),
     delete: () => Promise.resolve(),
     deleteOlderThan: () => Promise.resolve({ deleted: 0, bytesReclaimed: 0 }),
     deleteByMethodLifetime: () =>
@@ -184,7 +183,6 @@ function createMockWorkflowRunRepo(
     findAllByWorkflowId: () => Promise.resolve([]),
     findLatestByWorkflowId: () => Promise.resolve(null),
     save: () => Promise.resolve(),
-    create: () => Promise.resolve(),
     nextId: () => "mock-id" as ReturnType<WorkflowRunRepository["nextId"]>,
     getPath: () => "",
     deleteAllByWorkflowId: () => Promise.resolve(0),
