@@ -6,6 +6,7 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
 ## Contents
 
 - Gates and notes
+- Approvals
 - Settings and grants
 - Stages and workflows
 - Deciders
@@ -47,6 +48,17 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
   version your call returned.
 - An empty requirement list has nothing to judge: `judgedAt` stays null, so
   leave the freshness condition out.
+
+## Approvals
+
+- Gate on `note-approval-<kind>` where a person must say yes, never on clean
+  checks or a decider's outcome alone. Require `state == "approved"` and
+  `!unchecked`.
+- Ask, then post the question, then move the item. `advance` and timers stay out
+  of the state that waits, and it has a way back.
+- An answer is the first step of a run the person starts themselves.
+- Keep an app's number in `apps` below `need`, so that one person signs in
+  directly, and let the app run nothing but the workflow that answers.
 
 ## Settings and grants
 
@@ -156,7 +168,8 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
 
 - A method that reads, merges and saves must not be `kind: "read"`: reads run
   without the behavior's lock, so concurrent calls lose updates.
-- Pass the kit's contract suite for what you build (`ledger@1`, `checker@1`,
-  `decider@1`, `worker@1`, `source@1`, `output@1`).
+- Pass the kit's contract suite for what you build (`ledger@1`, `source@1`,
+  `workspace@1`, `worker@1` and, if it repairs, `repair@1`, `checker@1`,
+  `decider@1`, `output@1`, `learner@1`).
 - List your ledger's type in the item's `noteSources`; reserved names are
   refused.

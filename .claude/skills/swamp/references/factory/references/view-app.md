@@ -101,7 +101,7 @@ export const design = {
 **Where an answer is:** in `judged`, each entry of `attributes.entries[]` names
 its slot in `receipt.behavior`; the answer is `verdict` in findings,
 `data.verdict` in evidence (`kind` is only what was checked), and `outcome` in
-decision.
+decision. Who approved what is in `requests-main` of `<item>-approval`.
 
 ## Working out the design
 

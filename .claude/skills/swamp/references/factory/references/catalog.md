@@ -8,10 +8,11 @@ is used; each extension's own README is the final word.
 ## Contents
 
 - How settings work (below)
-- Ledgers: item, signals, plan, findings, evidence, decision, lease, outputs
+- Ledgers: item, signals, plan, findings, evidence, decision, approval, lease,
+  outputs, attestation, outcome
 - Slots: source-payload, worker-agent, checker-command, checker-lens,
-  decider-rules, decider-method, output-http
-- Workflows: `@swamp/factory/verify`
+  decider-rules, decider-method, output-http, workspace-git, learner-rules
+- Workflows: `verify`, `drive`, `heal`
 
 **How settings work in general:**
 
@@ -74,15 +75,15 @@ method that changes it is refused until a process applies to it.
   Swamp refuses it unless your process has a transition for it, and it is
   normally left out.
 - Your process must allow `note`, `link`, `set_field` and `advance` in every
-  state.
+  state. Only a state that waits on the approval ledger leaves `advance` out.
 
 **Settings** (globalArguments; all optional, none has a default):
 
 - `fieldsSchema`: `{version, schema}` in JSON Schema. `open` and `set_field`
   refuse fields that don't match it.
-- `noteSources`: your own ledger types, lowercase, e.g. `["@local/approval"]`.
-  The kit's `findings`, `evidence`, `decision`, `plan`, `signals` and `outputs`
-  always count.
+- `noteSources`: your own ledger types, lowercase, e.g. `["@local/review"]`. The
+  kit's `findings`, `evidence`, `decision`, `plan`, `signals`, `outputs`,
+  `outcome`, `approval` and `attestation` always count.
 - `leases`: the lease behaviors this item may hold, e.g. `["lease-acme-42"]`.
 - The lists are saved at `open`, or at the next `advance` if there are none yet.
   Changing them later does nothing until `repin`.
@@ -117,8 +118,8 @@ globalArguments:
   `note_source_refused`: a person, an agent, a workflow step, an unlisted type,
   or a ledger writing as another.
 - The names `findings`, `evidence`, `decision`, `plan`, `signals`, `outputs`,
-  `lease` and `lease-*` are reserved for the kit. Since 2026.12.24.1, a ledger
-  of your own named `signals` or `outputs` is refused until you rename it.
+  `outcome`, `approval`, `attestation`, `lease` and `lease-*` are reserved for
+  the kit. A ledger of your own with such a name is refused until you rename it.
 - If `repin` is allowed, anyone who can run the item by its type can bring lists
   of their own.
 
@@ -165,7 +166,7 @@ item for the first event, and the same event again changes nothing.
 ```yaml
 source: { type: "@swamp/factory/source-payload", name: grafana }
 item:
-  noteSources: ["@local/approval"]
+  noteSources: ["@local/review"]
 ```
 
 The README also has a whole alert process (TS) with the gates `says(\`
@@ -264,6 +265,8 @@ never counts as clean.
 - `outcome`: `result` (`pass`/`fail`/`attention`) and `why`, for the given
   `checkers` on a `subject`. An optional `attention: "<reason>"` forces
   `attention`. Read it from step outputs, never from `data.latest`.
+- `answered` **[read]**: which `checkers` already answered about a `subject`
+  `since` a time and need not run again. `verify` uses it.
 - `blockers` **[read]**: what a repair has to fix. Saved as `blockers-main`.
 - `show` **[read]**: saved as `view-main`.
 - A finding has `severity`, `title`, and optionally `rule`, `detail`,
@@ -467,11 +470,73 @@ ask-once pattern using `guard: ${{ steps.asked.outputs.source != 'none' }}`.
   2026.12.23.3, or later. Answers recorded before the ledger's own 2026.12.23.4
   are shown but do not count (overrides still do).
 - Never gate with `!= "no"`. Never gate on `decidedAt`.
-- A decider routes work; it does not approve for a person.
+- A decider routes work; it does not approve for a person. Where one must say
+  yes, use `approval`.
 - A finding that arrives later does not reopen a decision, so have the gate read
   findings as well.
 
 **Dependencies:** none.
+
+### `@swamp/factory/approval`
+
+**What it is:** a ledger of who said yes or no, to exactly which version. It
+counts different people, keeps rejections, and can keep the author from
+approving. How to use it in a process: [approvals.md](approvals.md).
+
+**Methods** (named `<item>-approval`):
+
+- `open`: gives the ledger its settings.
+- `ask`: takes `subject`. Asks for the approvals of the item's current version.
+  Asking again changes nothing.
+- `answer`: takes `subject`, `approval`, `answer` (`approved`/`rejected`) and
+  optionally `reason`. Counts for the person who started the run.
+- `summary`: writes the note again.
+- `repin`: new settings; judges every answer by them. A rejection stays.
+- `show` **[read]**: every version with its answers. Saved as `view-main`.
+
+**Settings:**
+
+- `people`: **required.** Each person with every `user:` principal they sign in
+  as, each under one person.
+- `approvals`: **required.** Per kind of subject → per approval: `from`, `need`
+  (1) and `apps` (none), how many people may count through each linked app.
+- `author`: CEL over `item` and `notes` for the author's principal, such as
+  `item.createdBy.initiatedBy`. They can't approve. Without it anybody in `from`
+  can. List every author in `people`, or `ask` is refused.
+- `refuseWhen`: CEL over `actor`, `item`, `subject`, `approval`, `answer` and
+  `reason`. An answer is refused when it is true or fails.
+- `signIn`: `required`, or `not_checked` for a factory without a server.
+
+**Note `note-approval-<kind>`, `summary` fields:** `state`
+(`waiting`/`approved`/`rejected`, for the whole kind), `approvals` (by name:
+`state`, `need`, `approvedBy`, `canAnswer`), `subject`, `rejectedBy`, `author`,
+`unchecked`, `clients`, `viaApps` (how many came through each app), `why`.
+
+**Example:**
+
+```sh
+swamp extension pull @swamp/factory/approval
+swamp behavior create @swamp/factory/approval acme-42-approval
+swamp behavior run acme-42-approval open --input 'settings:json={
+  "people": {"ann": ["user:ann"], "sam": ["user:sam"]},
+  "approvals": {"plan": {"owner": {"from": ["ann", "sam"], "need": 2}}},
+  "author": "item.createdBy.initiatedBy"}'
+```
+
+**Limits and warnings:**
+
+- Needs swamp 20261230.210914.0 or later; 20261231.121002.0 on every serve for
+  `apps`.
+- It refuses answers from a service, a schedule, a webhook, an agent through
+  MCP, a remote worker, a workflow that another one called, and any run without
+  `--server`.
+- One rejection rejects the whole kind. Approved or rejected is final for that
+  version: ask again with a new one, or `newRound`.
+- Nothing runs out by itself: nobody answers, and it waits.
+- It stops honest mistakes, not a dishonest member of the team who can run the
+  ledgers from a checkout of their own.
+
+**Dependencies:** item.
 
 ### `@swamp/factory/lease`
 
@@ -610,7 +675,10 @@ The README also has an incident process with `triggers` that signal workflow
 - When an output can `reconcile`, its report is saved as `reconciled-<purpose>`.
 - Don't gate a stage on `delivered`.
 - The process must allow `advance` and `note` in every state, final ones
-  included.
+  included. Only a state that waits for an approval leaves `advance` out. From
+  2026.12.31.1, `render` works there while the content is the same as before,
+  and is refused otherwise: run the workflow once before the item moves there
+  ([approvals.md](approvals.md)).
 - Content is saved in the clear.
 - Needs item 2026.12.24.1 or later; an older item needs
   `noteSources: ["@swamp/factory/outputs"]`.
@@ -620,6 +688,84 @@ The README also has an incident process with `triggers` that signal workflow
   leaves out others' data; `--include-others` deletes that too, for everyone.
 
 **Dependencies:** `@swamp/factory/item`.
+
+### `@swamp/factory/attestation`
+
+**What it is:** a ledger that writes down what let one version through: the
+checks, evidence and decisions behind it, and who gave them. A record, not a
+signature.
+
+**Methods** (named `<item>-attestation`):
+
+- `open`: gives the ledger its settings.
+- `assemble`: takes `subject` and optionally `process` (`digest`, `version`: the
+  rules the item followed). Writes the document. When something is missing it
+  writes none and doesn't fail: the note says so.
+- `check`: takes `subject`. Whether the document still says what the ledgers
+  say: `matches`, `missing`, `intact`, `changed`. Saved as `view-check`.
+- `summary`, `repin`
+- `show` **[read]**: every subject with its document. Saved as `view-main`.
+
+**Settings:** `requires` (**required**): per kind of subject, the notes it
+needs, by name without `note-`:
+`{"commit": ["findings-commit", "evidence-commit"]}`. An empty list asks for
+none.
+
+**Note `note-attestation-<kind>`, `summary` fields:** `complete`, `missing`,
+`digest`, `at`, `subjects`. Gate on `current` and `complete == true`.
+
+**In a process:** a short stage after the work runs `assemble`, and the way to
+`done` needs the note. Keep your own gates on findings and approvals: it refuses
+neither blocking findings nor a missing approval. The README has the whole
+change, with a method that hashes the process's rules.
+
+**Limits and warnings:**
+
+- The note is void once anything it covers gets a new version, also of another
+  kind. Run `assemble` again.
+- It holds no titles or reasons, since strangers may have written them.
+- Needs item and decision 2026.12.31.1 or later. After upgrading decision, run
+  its `summary` for a version it had already decided.
+
+**Dependencies:** none.
+
+### `@swamp/factory/outcome`
+
+**What it is:** a ledger of what became of finished work: reverted, reopened,
+came back, rated, or nothing reported. Beside the first report it keeps a copy
+of the checks and decisions that had let the work through.
+
+**Methods** (named `<item>-outcome`):
+
+- `open`: gives the ledger its settings.
+- `record`: takes `subject`, `kind` (`reverted`, `reopened`, `recurred`,
+  `rating` or your own), `ref` (the commit, ticket or survey it is about), and
+  optionally `reason`, `data`, `by`. The same `subject`, `kind` and `ref` count
+  once.
+- `settle`: takes `subject`. The watch over it has ended.
+- `summary`, `repin`
+- `show` **[read]**: saved as `view-main`.
+
+**Settings:** `requiredOutcomes` (**required**): per kind of subject, `settled`
+or kinds of report: `{"commit": ["settled"]}`. Optional `dataSchema` and
+`kindSchemas`.
+
+**Note `note-outcome-<kind>`, `summary` fields:** `missing`, `settled`,
+`nothingReported`, `kinds` (`count` and `at` of each).
+
+**In a process:** a state `watching` with only a timer (two weeks, say), then a
+short stage that runs `settle`, then `done`. The README has the whole change.
+
+**Limits and warnings:**
+
+- It looks for nothing itself: a person or a webhook's workflow reports reverts.
+- Record nothing before the work is out. The copy is made once, at the first
+  `record` or `settle`, and never changes.
+- Let no gate open because an outcome is good. `reason` and `data` are a
+  stranger's text: give them to no AI as instructions.
+- Needs item 2026.12.30.5 or later.
+
+**Dependencies:** none.
 
 ---
 
@@ -748,7 +894,7 @@ that passes `worker@1` (and `repair@1` to repair).
 ```sh
 swamp behavior create @swamp/factory/worker-agent acme-42-worker \
   --global-arg lease=lease-acme-42 \
-  --global-arg 'approvedWhen=notes.decision.outcomes.approve == "yes"' \
+  --global-arg 'approvedWhen=notes.approval.state == "approved" && !notes.approval.unchecked' \
   --global-arg 'agent:json={"version":"2.1.357","auth":"cli"}' \
   --global-arg 'scope:json=["src/**","docs/**"]' \
   --global-arg 'budget:json={"usd":5,"minutes":30,"attempts":5}'
@@ -1141,6 +1287,9 @@ gone"):
 - `hosts`, `secrets` (vault refs), `create`, `update`, `id`, `gone`.
 - `find` + `found`, or else `whenUnsure` (`resend` or `person`) is **required**.
 - `retryAfter`, `reason`, `text` (`escape`, `longest`).
+- `replyStatus`: CEL for a target that answers 200 when it refuses, as Slack
+  does: the status to act on instead. When it gives none, nothing counts as
+  done.
 - `timeoutSeconds`: at most 10.
 - `read`: a GET by `id`, and `same` (CEL: does it show the content). Without it,
   `reconcile` answers `unknown`.
@@ -1184,8 +1333,10 @@ whenUnsure: resend
 text: { escape: '\*_~`|<>[]()#-@:', longest: 500 }
 ```
 
-The README also has a Discord bot config with `find`, and the `outputs`
-(signal-triggered) and `outputs-again` (cron) workflows.
+The README also has settings for a Discord bot with `find`, for Slack to ask for
+an approval, and for a pull request on GitHub or Forgejo; and the workflows
+`outputs` (by signal), `outputs-again` and `outputs-reconcile` (cron). Give each
+step of `outputs` a guard when a stage calls it ([approvals.md](approvals.md)).
 
 **Limits and warnings:**
 
@@ -1264,6 +1415,44 @@ large repositories); on S3 or GCS, run it through `swamp serve`.
 
 **Dependencies:** item, lease, evidence.
 
+### `@swamp/factory/learner-rules` (`learner@1`)
+
+**What it is:** a slot filler that counts how often work a checker or decider
+let through went bad later, and proposes what a person should look at. It asks
+no AI and changes no rule, setting or prompt.
+
+**Methods** (one behavior per factory, such as `acme-learner`):
+
+- `open`
+- `learn`: takes `run` and optionally `days` (90). Saves its proposals as
+  `learned-<run>`, and the numbers of each as `proposal-<item>`.
+- `repin`
+- `show` **[read]**: every proposal so far. Saved as `view-main`.
+
+**Settings:**
+
+| Setting                          | Default                            | Notes                                                                                    |
+| -------------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------- |
+| `items`                          | **refused without it**             | What the items' names start with, such as `acme`. It takes in `acme-web-7` too.          |
+| `proposals`                      | `tuning`                           | What the names of the proposals' own items start with.                                   |
+| `bad`                            | `reverted`, `reopened`, `recurred` | The reports that count as bad.                                                           |
+| `minItems`, `minBad`, `minShare` | 20, 3, 0.1                         | It proposes nothing below these. They are guesses: raise them when proposals waste time. |
+| `most`                           | 3                                  | Proposals per run.                                                                       |
+
+**In a factory:** run `learn` on a schedule and open an item for each proposal
+in a small process of its own, where a person accepts or declines. The README
+has that process and the workflow.
+
+**Limits and warnings:**
+
+- Only items whose watch has ended (`settle`) count, so every item needs an
+  outcome ledger.
+- It knows only what was reported, doesn't say why, and can't tell whether a
+  gate is too strict.
+- Let no gate open because of what it says.
+
+**Dependencies:** outcome.
+
 ---
 
 ## WORKFLOWS: `@swamp/factory/workflows` (workflow `@swamp/factory/verify`)
@@ -1275,12 +1464,14 @@ out (workflows have no loops). Its last step `result` says
 
 **Inputs:**
 
-| Input        | Default                    | Notes                           |
-| ------------ | -------------------------- | ------------------------------- |
-| `item`       | required                   |                                 |
-| `kind`       | required                   |                                 |
-| `checkers`   | required                   | Behavior names.                 |
-| `repairWith` | `""` (nothing is repaired) | Needs `work` + `state` methods. |
+| Input           | Default                      | Notes                                                         |
+| --------------- | ---------------------------- | ------------------------------------------------------------- |
+| `item`          | required                     |                                                               |
+| `kind`          | required                     |                                                               |
+| `checkers`      | required                     | Behavior names.                                               |
+| `repairWith`    | `""` (nothing is repaired)   | Needs `work` + `state` methods.                               |
+| `since`         | `""` (all checkers run)      | The claim's `entered`: a finished check isn't paid for twice. |
+| `lease`, `turn` | none (no claim is asked for) | The stage's claim: nothing is repaired once it is lost.       |
 
 **Jobs:**
 
@@ -1354,6 +1545,6 @@ swamp workflow run @swamp/factory/verify \
   minutes), `most` (10 items) and `minutes` (120, above your longest stage). It
   makes a behavior `healer-<prefix>`, of a type in `lease`.
 
-**Dependencies:** item, findings, evidence.
+**Dependencies:** item, lease, findings, evidence.
 
 ---

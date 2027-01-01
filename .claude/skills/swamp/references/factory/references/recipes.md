@@ -27,23 +27,22 @@ swamp extension pull @swamp/factory/checker-lens
 swamp extension pull @swamp/factory/lease
 swamp extension pull @swamp/factory/worker-agent
 swamp extension pull @swamp/factory/workflows
-swamp extension pull @swamp/factory/decision
-swamp extension pull @swamp/factory/decider-rules
+swamp extension pull @swamp/factory/approval
 swamp extension pull @swamp/factory/workspace-git
-# optional, for intake from a webhook and posting status:
+# optional, for intake from a webhook, and posting status or asking in a chat:
 swamp extension pull @swamp/factory/source-payload
 swamp extension pull @swamp/factory/output-http
 ```
 
-| State          | Stage does                                                                                                                                                                                                                                                                                                                                               | Gate out                                               |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| planning       | open the plan ledger; write the plan (`plan.write`, file outside any workspace)                                                                                                                                                                                                                                                                          | plan exists                                            |
-| reviewing_plan | open lens checkers with `documents: [plan]` (the plan's text, bound to its version); verify kind `plan`                                                                                                                                                                                                                                                  | plan note clean                                        |
-| approving      | ask decider-rules `approve_plan` (outcomes `needed`, `approved`, `rejected`); the rules answer `needed`, and a person overrides it (`overrideWhen` names who)                                                                                                                                                                                            | `approve_plan` is `approved` for the plan              |
-| building       | one stage, on the worker's label with `affinity: true`: acquire the lease; workspace `prepare`; `worker.work`; workspace `save`; verify kind `commit` with the `tests`/`lint` checkers and `repairWith: <item>-worker`; a lens checks the commit against the plan (`documents: [plan]`); workspace `save` again; release the lease, also after a failure | commit note fully clean, by name                       |
-| delivering     | workspace `push` (no label: runs at serve, from what was saved)                                                                                                                                                                                                                                                                                          | evidence `delivered` for the commit, evidence complete |
-| done           | workspace `tidy`, with the building stage's label and `writes: true` (it runs where the clone is); a PR, if you want one, is an output-http object                                                                                                                                                                                                       | —                                                      |
-| rejected       | final: a person rejected the plan; workspace `tidy` the same way, if a clone was made                                                                                                                                                                                                                                                                    | —                                                      |
+| State          | Stage does                                                                                                                                                                                                                                                                                                                                               | Gate out                                                  |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| planning       | open the plan ledger; write the plan (`plan.write`, file outside any workspace)                                                                                                                                                                                                                                                                          | plan exists                                               |
+| reviewing_plan | open lens checkers with `documents: [plan]` (the plan's text, bound to its version); verify kind `plan`; then the approval ledger's `ask`, `outputs` if a chat asks, and the move                                                                                                                                                                        | plan note clean, approval asked for                       |
+| approving      | a person answers through `acme-answer`; the stage itself only looks for an answer that moved nothing ([approvals.md](approvals.md))                                                                                                                                                                                                                      | `note-approval-plan` says `approved`, and not `unchecked` |
+| building       | one stage, on the worker's label with `affinity: true`: acquire the lease; workspace `prepare`; `worker.work`; workspace `save`; verify kind `commit` with the `tests`/`lint` checkers and `repairWith: <item>-worker`; a lens checks the commit against the plan (`documents: [plan]`); workspace `save` again; release the lease, also after a failure | commit note fully clean, by name                          |
+| delivering     | workspace `push` (no label: runs at serve, from what was saved)                                                                                                                                                                                                                                                                                          | evidence `delivered` for the commit, evidence complete    |
+| done           | workspace `tidy`, with the building stage's label and `writes: true` (it runs where the clone is); a PR, if you want one, is an output-http object                                                                                                                                                                                                       | —                                                         |
+| rejected       | final: a person rejected the plan; workspace `tidy` the same way, if a clone was made                                                                                                                                                                                                                                                                    | —                                                         |
 
 - Keep the work, the checks, the conformance review and the release in one
   stage, as the worker README's stage does: the lease's `turn` stays in that
@@ -54,8 +53,12 @@ swamp extension pull @swamp/factory/output-http
   2026.12.27.1 or later): give it an absolute `workingDir`, `runner.settings`
   for `@swamp/agent-runner`, and `documents: [plan]`. The worker README's "On
   another machine" has the step to copy.
-- `approving` asks the rules and then waits for a person, and `done` starts only
-  `tidy`: list both in `nonWorkingStages` for `process@1`.
+- `approving` only waits, and `done` starts only `tidy`: list both in
+  `nonWorkingStages` for `process@1`.
+- This recipe uses the approval ledger, since a person must say yes to every
+  plan: it keeps their own answer, which serve checked. Let the worker's
+  `approvedWhen` ask for it too:
+  `notes.approval.state == "approved" && !notes.approval.unchecked`.
 - Workflow names refuse underscores: name a stage's workflow with hyphens
   (`acme-reviewing-plan` for `reviewing_plan`).
 - To change the plan after `needs_attention`, `write` the plan again (a new
@@ -150,6 +153,13 @@ One question, `review`, carries the whole decision: the rules answer
 `not_needed` or `needed`, and a person replaces `needed` with `approved` or
 `rejected` through `override`. A decision question needs at least one decider,
 so a question for a person alone is refused.
+
+This recipe keeps the decision ledger on purpose: the rules decide first, and a
+person is needed only where they say so. What the gate reads is the outcome of a
+question, which a person replaced. It isn't an approval that counts people or
+keeps the author out, and `process@1` checks no approvals here. Where a person
+must always say yes, or two must, use the approval ledger
+([approvals.md](approvals.md)).
 
 | State           | Stage does                                                                                         | Gate out                                  |
 | --------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------- |

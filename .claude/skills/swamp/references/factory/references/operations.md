@@ -42,7 +42,11 @@ swamp access grant create --subject user:bot --allow run \
 
 - Keep `open`, `repin`, `break`, behavior delete and create for the factory's
   owner.
-- `service:lifecycle-trigger` needs `signal` on the stage workflows.
+- `service:lifecycle-trigger` needs `signal` on the stage workflows, and on
+  `outputs`.
+- Approvers need `run` on the workflow they answer with and nothing on the item
+  or its ledgers; an app they linked may run that one workflow only. See
+  [approvals.md](approvals.md).
 - With `--steps-require-explicit-grant`, whoever runs a workflow also needs
   grants for each step's method, and a signal-started run's steps act as
   `service:signal-trigger`. A decider then also needs `record` on
@@ -223,6 +227,8 @@ for workers in general: provisioning, token rotation and placement.
 | `runner_exists`                                                             | A lens's runner was made by someone else                                                    | Delete the runner, or check who made it                                                                                    |
 | `verify` says `attention`, `<checker> left no answer`                       | It crashed, or two runs wanted one checker: the second waits 60 s for its lock and gives up | Start each stage with `claim`; then look at the item and resume it                                                         |
 | `lease_lost` / `lease_held`                                                 | The lease expired and was taken, or another holder has it                                   | Wait for `until`, or the owner breaks it (if `breakWhen` allows)                                                           |
+| An answer is refused, or approved and still waiting                         | Not signed in, not in `people`, an older version, or its run was killed                     | See "When something goes wrong" in [approvals.md](approvals.md)                                                            |
+| A stage stays `interrupted` after serve was stopped                         | One of its steps, or of a workflow it called, has no guard                                  | Look at what it did, then `swamp workflow recover <workflow> --server <url>`; give the step a guard                        |
 | An output is `stuck`                                                        | A cut-off attempt under `person`, a lost permission, or a deleted webhook                   | Fix the cause, then `retry` with the object's `id` or `looked`                                                             |
 | "No behavior definition is named …"                                         | A first run killed before its definition was kept                                           | `swamp data prune --dry-run --json`; prune only if all it lists may go. Others' data is left out unless `--include-others` |
 | A verify run was cut off                                                    | serve or the CLI died mid-run                                                               | `swamp workflow recover @swamp/factory/verify --server <url>`                                                              |
