@@ -71,9 +71,10 @@ export const serveLocalUpCommand = new Command()
       const deps = createLocalUpDeps({
         repoDir,
         problems: () => localServeProblems(repoDir),
-        undo: async () => {
+        undo: async ({ installedService }) => {
           const down = runLocalDown(createLocalDownDeps(repoDir), {
             force: true,
+            leaveService: !installedService,
           });
           for await (const _event of down);
         },

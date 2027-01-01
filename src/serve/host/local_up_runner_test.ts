@@ -71,6 +71,8 @@ class World {
   otherServes: (DatastoreServe | null)[] = [null];
   /** the serve's state once resumed */
   startsAs: HostedWorkspaceStatus["state"] = "ready";
+  /** a host starts the workspaces that are wanted active by itself */
+  onHostStart = () => {};
   serviceManager = false;
   lingering: boolean | null = null;
   healthy = true;
@@ -124,6 +126,7 @@ class World {
 
   deps(): LocalUpDeps {
     const serviceManager = this.serviceManager;
+    const onHostStart = () => this.onHostStart();
     const startHost = () => {
       if (this.hostRuns) return false;
       this.#change("host");
@@ -158,8 +161,8 @@ class World {
             ? this.otherServes.shift()!
             : this.otherServes[0],
         ),
-      undo: () => {
-        this.#change("undo");
+      undo: ({ installedService }) => {
+        this.#change(installedService ? "undo with the service" : "undo");
         this.mark = null;
         return Promise.resolve();
       },
@@ -188,6 +191,7 @@ class World {
       findHost: async function* (claimService) {
         if (serviceManager) await claimService();
         if (startHost()) yield { kind: "host-started" };
+        onHostStart();
         return ADDRESS;
       },
       rootAnswers: () => Promise.resolve(this.rootSlowFor-- <= 0),
@@ -451,8 +455,54 @@ Deno.test("runLocalUp: a serve that already ran is left as it is when it cannot 
   await world.up();
   world.changes = [];
   world.report("backoff", "AccessDenied");
-  await assertRejects(() => world.up(), Error, "serve.env");
+  const error = await assertRejects(() => world.up(), Error, "serve.env");
   assertEquals(world.changes, ["renew", "mark"]);
+  assertStringIncludes(error.message, "the serve host keeps trying");
+  // the sign-in was renewed
+  assertEquals(error.message.includes("Nothing was changed"), false);
+});
+
+Deno.test("runLocalUp: a serve the host gave up on is not left retrying when its new start fails", async () => {
+  const world = new World().shared();
+  await world.up();
+  world.changes = [];
+  world.report("failed", "crashed");
+  world.startsAs = "backoff";
+  await assertRejects(() => world.up(), Error, "The repo is not served.");
+  assertEquals(world.changes, ["renew", "mark", "resume", "undo"]);
+});
+
+Deno.test("runLocalUp: an undo takes the login service only when this up installed it", async () => {
+  for (
+    const [installs, undo] of [
+      [true, "undo with the service"],
+      [false, "undo"],
+    ] as const
+  ) {
+    const world = new World().shared();
+    world.startsAs = "backoff";
+    world.serviceManager = installs;
+    // an earlier up's mark says it installed one
+    world.mark = { name: "shop", folder: REPO, installedService: true };
+    await assertRejects(() => world.up(), Error, "AccessDenied");
+    assertEquals(world.changes.at(-1), undo);
+  }
+});
+
+Deno.test("runLocalUp: a serve that its host brought up before the resume is ready", async () => {
+  const world = new World();
+  await world.up();
+  // the host was killed, and its files still say ready
+  world.hostRuns = false;
+  world.rootSlowFor = 2;
+  world.onHostStart = () => world.report("ready");
+  const deps = world.deps();
+  const events = await Array.fromAsync(
+    // a serve that runs is not started again, and no status is written
+    runLocalUp({ ...deps, resume: () => Promise.resolve() }),
+  );
+  assertEquals(events.at(-1)?.kind, "up");
+  assertEquals(world.clock < 10_000, true);
 });
 
 Deno.test("runLocalUp: starts a serve again that the host gave up on", async () => {

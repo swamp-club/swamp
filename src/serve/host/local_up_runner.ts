@@ -100,8 +100,10 @@ export interface LocalUpDeps {
   readonly mark: (name: string) => Promise<LocalServeMark | null>;
   readonly saveMark: (mark: LocalServeMark) => Promise<void>;
   readonly resume: (address: string, name: string) => Promise<void>;
-  /** leaves what swamp serve local down leaves */
-  readonly undo: () => Promise<void>;
+  /** as swamp serve local down --force, but keeps a login service this up did not install */
+  readonly undo: (
+    options: { readonly installedService: boolean },
+  ) => Promise<void>;
   readonly status: (name: string) => Promise<HostedWorkspaceStatus | null>;
   readonly checkHealth: (address: string) => Promise<void>;
   /** whether the user's services run while they are signed out; null off Linux or with no answer */
@@ -180,6 +182,10 @@ export async function* runLocalUp(
     );
   }
 
+  // read before a host is started, which may bring the serve up by itself: the resume then changes nothing
+  const before = repo.registeredName === null
+    ? null
+    : await deps.status(repo.registeredName);
   const name = repo.registeredName ?? await deps.register(repo.folder);
   if (repo.registeredName === null) {
     yield { kind: "registered", name, folder: repo.folder };
@@ -202,7 +208,9 @@ export async function* runLocalUp(
     folder: repo.folder,
     installedService: earlier?.installedService ?? false,
   };
+  let installed = false;
   const address = yield* deps.findHost(async () => {
+    installed = true;
     mark = { ...mark, installedService: true };
     await deps.saveMark(mark);
   });
@@ -211,7 +219,6 @@ export async function* runLocalUp(
 
   // before the resume: an unmarked served workspace would refuse this repo's own commands
   await deps.saveMark(mark);
-  const before = await deps.status(name);
   // the host gives up on a serve that failed too often, until it is resumed
   const resumes = !running || before?.state === "failed";
   if (resumes) {
@@ -226,7 +233,10 @@ export async function* runLocalUp(
     });
   } catch (error) {
     if (!shared || !(error instanceof ServeStartError)) throw error;
-    throw await sharedStartError(error, repo, running, deps);
+    throw await sharedStartError(error, repo, deps, {
+      undoes: resumes,
+      installedService: installed,
+    });
   }
   const served = workspaceAddress(address, name);
   await deps.checkHealth(served);
@@ -303,7 +313,9 @@ async function checkWorkspace(
   if (other !== null) {
     throw new UserError(
       repo.datastore?.shared === true
-        ? datastoreServedRefusal(other, LOCAL_UP_COMMAND)
+        ? `${
+          datastoreServedRefusal(other, LOCAL_UP_COMMAND)
+        }\nNothing was changed.`
         : `Another swamp serve already runs on this repo. Stop it, then run ${LOCAL_UP_COMMAND} again.`,
     );
   }
@@ -346,12 +358,12 @@ async function waitForRoot(address: string, deps: LocalUpDeps): Promise<void> {
 /** the serve said why it did not start */
 class ServeStartError extends UserError {}
 
-/** on a shared datastore a host would retry for good, so a new start is undone and the cause named */
+/** on a shared datastore a host would retry for good, so a start that up asked for is undone and the cause named */
 async function sharedStartError(
   failure: ServeStartError,
   repo: LocalRepoFacts,
-  running: boolean,
   deps: LocalUpDeps,
+  start: { readonly undoes: boolean; readonly installedService: boolean },
 ): Promise<UserError> {
   // the failed serve has ended, so a lease held now is another's
   const other = await deps.otherServe(repo.folder).catch(() => null);
@@ -359,9 +371,13 @@ async function sharedStartError(
     ? datastoreServedRefusal(other, LOCAL_UP_COMMAND)
     : [failure.message, datastoreSignInHint(repo.datastore, repo.folder)]
       .filter((line) => line !== null).join("\n");
-  if (running) return new UserError(cause);
+  if (!start.undoes) {
+    return new UserError(
+      `${cause}\nThe repo was up before, so the serve host keeps trying. To stop it, run ${LOCAL_DOWN_COMMAND}.`,
+    );
+  }
   try {
-    await deps.undo();
+    await deps.undo({ installedService: start.installedService });
     return new UserError(`${cause}\nThe repo is not served.`);
   } catch (error) {
     return new UserError(
@@ -376,7 +392,7 @@ async function waitReady(
   name: string,
   deps: LocalUpDeps,
   options: {
-    /** a status from before the resume says nothing of the new start */
+    /** a status from before this up says nothing of the new start */
     readonly staleStatusAt: string | undefined;
     /** the repo's, where its datastore is shared */
     readonly sharedFolder: string | undefined;

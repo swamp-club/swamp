@@ -193,6 +193,16 @@ Deno.test("runLocalDown: removes a service up installed only when no other repo 
   }
 });
 
+Deno.test("runLocalDown: told to leave the login service, it still unmarks the repo", async () => {
+  const world = new World();
+  world.mark = { ...world.mark!, installedService: true };
+  const events = await Array.fromAsync(
+    runLocalDown(world.deps(), { force: true, leaveService: true }),
+  );
+  assertEquals(events.at(-1), DOWN);
+  assertEquals(world.did, ["suspend", "unmark after 0 drains"]);
+});
+
 Deno.test("runLocalDown: a serve that never stops keeps its mark", async () => {
   const world = new World();
   world.drains = Infinity;

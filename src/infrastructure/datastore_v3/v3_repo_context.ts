@@ -1467,7 +1467,7 @@ export async function holdV3Writer(
   return role;
 }
 
-/** covers a serve that is just stopping */
+/** covers a serve that is just stopping, unless it drains for longer */
 const SERVE_HELD_GRACE_MS = 2_000;
 
 interface SectionedWriter {

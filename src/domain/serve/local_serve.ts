@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { escapeControlCharacters } from "../control_characters.ts";
 import type { HostRecordView } from "./attached_start.ts";
 import type { HostedWorkspace } from "./hosted_workspace.ts";
 import type { ObservedServeState } from "./managed_serve.ts";
@@ -169,7 +170,9 @@ export function datastoreServedRefusal(
   command: string,
 ): string {
   return [
-    `Another swamp serve already runs on this datastore: ${other.holder}, pid ${other.pid}. A datastore has one serve at a time, for all its namespaces. Nothing was changed.`,
+    `Another swamp serve already runs on this datastore: ${
+      escapeControlCharacters(other.holder)
+    }, pid ${other.pid}. A datastore has one serve at a time, for all its namespaces.`,
     other.address !== null
       ? `To work with it: send this repo's commands to it with --server ${other.address}.`
       : "To work with it: send this repo's commands to that serve with --server <address>, if this computer can reach it.",
@@ -274,7 +277,9 @@ export function localServeHealth(
     return {
       kind: "unhealthy",
       reasons: [
-        `waiting: ${other.holder} (pid ${other.pid}) serves this datastore. ${
+        `waiting: ${
+          escapeControlCharacters(other.holder)
+        } (pid ${other.pid}) serves this datastore. ${
           facts.state === "failed"
             ? "Once that serve has stopped, run swamp serve local up again"
             : "This repo's serve goes on once that one has stopped"

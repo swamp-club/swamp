@@ -45,6 +45,7 @@ import {
   acquireHostStateLock,
   HOST_LOCK_RETRY_MS,
 } from "../infrastructure/persistence/host_state_lock.ts";
+import { probeHostProcess } from "../infrastructure/persistence/host_record_file.ts";
 import { HostedWorkspaceFileRepository } from "../infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { readHostedWorkspaceStatus } from "../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { scanWorkspaces } from "../infrastructure/persistence/hosted_workspace_folder_scan.ts";
@@ -68,6 +69,7 @@ import { findCurrentWorkspace } from "../libswamp/workspace/current_workspace.ts
 import { realPathOrSelf } from "../libswamp/workspace/workspace_store.ts";
 import { loadedTriggerTypes } from "../serve/lifecycle_trigger_wiring.ts";
 import { hostChildEnv } from "../serve/host/child_env.ts";
+import { readHostStatusRecord } from "../serve/host/host_status.ts";
 import { startDetachedHost } from "../serve/host/detached_host_launcher.ts";
 import { findHost } from "../serve/host/host_finder.ts";
 import { HostConfig, isWithin } from "../serve/host/host_config.ts";
@@ -138,7 +140,7 @@ export const QUIET_REQUESTS: WorkspaceRequestDeps = {
 
 export interface LocalServeOptions {
   /** what swamp serve local down does, without waiting for work */
-  readonly undo: () => Promise<void>;
+  readonly undo: LocalUpDeps["undo"];
   /** what status would name once the serve is up */
   readonly problems: () => Promise<readonly string[]>;
   readonly repoDir: string;
@@ -309,28 +311,32 @@ export async function datastoreServe(
     pid: lease.record.pid,
     onThisComputer,
     address: onThisComputer
-      ? await ownServeAddress(folder, lease, stateDir, hostAddress)
+      ? await ownServeAddress(folder, lease.record.pid, stateDir, hostAddress)
       : null,
   };
 }
 
-/** the other repo this user's host serves under the same lease */
+/** the other repo whose serve, run by this user's host, holds the lease */
 async function ownServeAddress(
   folder: string,
-  lease: V3WriterLeaseHolder,
+  leasePid: number,
   stateDir: string,
   hostAddress: () => Promise<string>,
 ): Promise<string | null> {
+  const host = await readHostStatusRecord(stateDir, probeHostProcess);
+  if (host.kind !== "found" || host.liveness !== "live") return null;
   const marks = new LocalServeMarkFileRepository(stateDir);
   for (const name of (await scanWorkspaces(stateDir)).wantedFiles) {
     try {
       const read = await marks.find(name);
       if (read.kind !== "found" || read.mark.folder === folder) continue;
-      const theirs = await datastoreLease(read.mark.folder);
-      if (
-        theirs?.record !== undefined &&
-        theirs.record.nonce === lease.record?.nonce
-      ) return workspaceAddress(await hostAddress(), name);
+      // several repos can share the datastore, and only one of their serves leads it
+      const pidFile = swampPath(read.mark.folder, "serve.pid");
+      if (Number(await Deno.readTextFile(pidFile)) !== leasePid) continue;
+      const status = await readHostedWorkspaceStatus(stateDir, name);
+      if (status.kind === "found" && status.status.state === "ready") {
+        return workspaceAddress(await hostAddress(), name);
+      }
     } catch {
       // a repo that cannot be read is not named
     }

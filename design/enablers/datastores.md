@@ -6868,7 +6868,12 @@ soon as it has seen serve renew the lease, which serve does every 5 s. A renewal
 is the proof that serve stays, on this host or another; a serve that crashed or
 was stopped never renews, so its lease is waited for and taken over as before.
 Later sections keep the whole wait, since refusing one drops work the command
-has done, and so does a command with `SWAMP_LOCK_TIMEOUT_MS` set. An unqueued
+has done, and so does a command with `SWAMP_LOCK_TIMEOUT_MS` set. A command that
+queues for the whole-command hold, as on a bucket, is refused in the same way:
+2 to 20 s after it began to wait, since it has to see a renewal. A serve that
+drains after a stop still renews, so a command queued behind it is refused too
+and has to be run again. A serve that starts is never refused early, since it
+waits for the one it replaces. An unqueued
 wait logs who it waits for after 1 s, then every 10 s. How long a writer holds
 the lease depends on who it is:
 

@@ -333,6 +333,13 @@ Deno.test("datastoreServedRefusal: names the holder, and an address only when it
   assertStringIncludes(remote, "ann@laptop-1, pid 4121");
   assertStringIncludes(remote, "--server <address>");
   assertStringIncludes(remote, "half a minute");
+  // anyone who can write the datastore can name themselves
+  const odd = datastoreServedRefusal(
+    { ...ANN, holder: "ann\u001b[2J\nPASS" },
+    "swamp serve local up",
+  );
+  assertEquals(odd.includes("\u001b"), false);
+  assertEquals(odd.split("\n").length, remote.split("\n").length);
   const own = datastoreServedRefusal({
     ...ANN,
     onThisComputer: true,

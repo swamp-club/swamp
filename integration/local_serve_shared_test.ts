@@ -27,6 +27,9 @@ import "../src/domain/models/models.ts";
 import { initializeV3Datastore } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { HostRecord } from "../src/domain/serve/host_record.ts";
+import { writeHostRecord } from "../src/infrastructure/persistence/host_record_file.ts";
+import { writeHostedWorkspaceStatus } from "../src/infrastructure/persistence/hosted_workspace_status_file.ts";
 import { HostedWorkspace } from "../src/domain/serve/hosted_workspace.ts";
 import { HostedWorkspaceFileRepository } from "../src/infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { LocalServeMarkFileRepository } from "../src/infrastructure/persistence/local_serve_mark_file.ts";
@@ -88,10 +91,38 @@ Deno.test("local serve on a shared datastore: the serve that leads it is found b
       folder: other,
       installedService: false,
     });
+    const report = (state: "backoff" | "ready") =>
+      writeHostedWorkspaceStatus(stateDir, "other", {
+        state,
+        wanted: "active",
+        restarts: 0,
+        reason: null,
+        updatedAt: new Date().toISOString(),
+      });
+    const pidFile = join(other, ".swamp", "serve.pid");
+    await report("ready");
+    await Deno.writeTextFile(pidFile, String(Deno.ppid));
+    assertEquals(await look(), found, "no host runs it");
+    await writeHostRecord(
+      stateDir,
+      HostRecord.starting({
+        pid: Deno.pid,
+        version: "1",
+        capabilities: [],
+        address: "http://127.0.0.1:8080",
+        startedBy: "detached",
+      }),
+    );
     assertEquals(await look(), {
       ...found,
       address: "http://127.0.0.1:8080/w/other",
     });
+    // it shares the datastore and waits for the serve that leads it
+    await Deno.writeTextFile(pidFile, String(Deno.pid));
+    assertEquals(await look(), found);
+    await Deno.writeTextFile(pidFile, String(Deno.ppid));
+    await report("backoff");
+    assertEquals(await look(), found);
     await serve.release();
     assertEquals(await look(), null);
 
