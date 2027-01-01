@@ -184,6 +184,7 @@ class World implements AsyncDisposable {
       const real = createLocalUpDeps({
         repoDir,
         problems: () => Promise.resolve([]),
+        undo: () => Promise.reject(new Error("no start fails here")),
         swampHome: this.dataDir,
         configDir: this.configDir,
         noService: true,

@@ -2023,6 +2023,11 @@ async function takeV3WriterHold(
               ? { capMs: explicitLockTimeoutMs() }
               : {}),
           },
+          // a serve that starts waits for the one it replaces to stop
+          ...(explicitLockTimeoutMs() === undefined &&
+              ownerCheckOf(config, options.ownerCheck).as !== "serve"
+            ? { serveGraceMs: SERVE_HELD_GRACE_MS }
+            : {}),
           // records the lease's fence in commits.db, so a writer that loses the
           // lease can commit nothing; while replicating the copy opens only once
           // current and the first fence is raised then; a retake raises it here

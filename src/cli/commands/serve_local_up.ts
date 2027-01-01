@@ -25,6 +25,7 @@ import {
 } from "../../infrastructure/persistence/paths.ts";
 import { profileOptsOutOfTelemetry } from "../../infrastructure/profile/active_profile_state.ts";
 import { renderLocalUpEvent } from "../../presentation/output/serve_local_output.ts";
+import { runLocalDown } from "../../serve/host/local_down_runner.ts";
 import { runLocalUp } from "../../serve/host/local_up_runner.ts";
 import {
   createContext,
@@ -32,7 +33,10 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { createLocalUpDeps } from "../local_serve_deps.ts";
-import { localServeProblems } from "../local_serve_state.ts";
+import {
+  createLocalDownDeps,
+  localServeProblems,
+} from "../local_serve_state.ts";
 import { isTelemetryDisabled } from "../telemetry_integration.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -67,6 +71,12 @@ export const serveLocalUpCommand = new Command()
       const deps = createLocalUpDeps({
         repoDir,
         problems: () => localServeProblems(repoDir),
+        undo: async () => {
+          const down = runLocalDown(createLocalDownDeps(repoDir), {
+            force: true,
+          });
+          for await (const _event of down);
+        },
         swampHome: resolve(getSwampDataDir()),
         configDir: resolve(getSwampConfigDir()),
         noService: options.service === false,

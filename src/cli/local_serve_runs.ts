@@ -37,7 +37,12 @@ import type {
   LocalRunOutcome,
 } from "../serve/host/local_down_runner.ts";
 import { verdictFor } from "../serve/interrupted_run_continuation.ts";
-import { requireInitializedRepoReadOnly } from "./repo_context.ts";
+import {
+  requireInitializedRepoReadOnly,
+  resolveContinuationClaims,
+  resolveDatastoreForRepo,
+  v3LocationOf,
+} from "./repo_context.ts";
 
 function readTracker<T>(
   folder: string,
@@ -70,6 +75,14 @@ async function readContext(folder: string): Promise<RepositoryContext> {
     repoDir: folder,
     outputMode: "json",
   });
+  const resolution = await resolveDatastoreForRepo(folder);
+  // for reading a cancel recorded there, as the next serve does; no claim is taken
+  repoContext.continuationClaims ??= resolveContinuationClaims(
+    resolution.datastoreConfig,
+    folder,
+    undefined,
+    resolution.engine === "v3" ? { v3: await v3LocationOf(resolution) } : {},
+  );
   return repoContext;
 }
 
@@ -81,7 +94,15 @@ export function hasRunningWork(folder: string): boolean {
 export async function runningWork(folder: string): Promise<LocalRun[]> {
   const rows = runningRows(folder);
   if (rows.length === 0) return [];
-  const repoContext = await readContext(folder);
+  const repoContext = await readContext(folder).catch(() => null);
+  // the names come from the datastore, but what runs is known without it
+  if (repoContext === null) {
+    return rows.map((run) => ({
+      id: run.id,
+      what: run.workflowName ?? `a behavior's ${run.methodName}`,
+      steps: [],
+    }));
+  }
   const workflows = new Map(
     (await repoContext.workflowRunRepo.findGlobalByStatus("running"))
       .map(({ run }) => [String(run.id), run]),
@@ -187,8 +208,7 @@ async function judged(
   run: WorkflowRun,
   workflowId: WorkflowId,
 ): Promise<LocalInterruptedRun> {
-  // the serve up starts has a worker pool, this process has none; serve also asks its
-  // claim store, which only a shared datastore needs, and up refuses those
+  // the serve up starts has a worker pool, this process has none
   const verdict = await verdictFor({ repoContext }, run, workflowId, true);
   const refusal = verdict.kind === "refuse"
     ? verdict.refusal

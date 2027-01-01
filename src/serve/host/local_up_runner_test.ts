@@ -17,10 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import type { HostRecordView } from "../../domain/serve/attached_start.ts";
 import { HostedWorkspace } from "../../domain/serve/hosted_workspace.ts";
 import type {
+  DatastoreServe,
   LocalServeMark,
   ServeAuthFound,
 } from "../../domain/serve/local_serve.ts";
@@ -46,6 +52,7 @@ class World {
       type: "filesystem",
       path: "/repos/shop/.swamp",
       shared: false,
+      format: 3,
     },
     lifecycles: ["shop/order"],
   };
@@ -60,16 +67,33 @@ class World {
   status: HostedWorkspaceStatus | null = null;
   mark: LocalServeMark | null = null;
   owned = false;
-  servedElsewhere = false;
+  /** what each look at the lease finds, the last one for good */
+  otherServes: (DatastoreServe | null)[] = [null];
+  /** the serve's state once resumed */
+  startsAs: HostedWorkspaceStatus["state"] = "ready";
   serviceManager = false;
   lingering: boolean | null = null;
   healthy = true;
   /** how many looks a started host's root is still not answering */
   rootSlowFor = 2;
   clock = 0;
+  reports = 0;
   changes: string[] = [];
   /** the change with this number, from 1, never happens */
   crashAt = 0;
+
+  shared(): this {
+    this.repo = {
+      ...this.repo,
+      datastore: {
+        type: "@swamp/s3-datastore",
+        path: null,
+        shared: true,
+        format: 3,
+      },
+    };
+    return this;
+  }
 
   #change(what: string): void {
     if (this.changes.length + 1 === this.crashAt) throw new Error("crash");
@@ -82,7 +106,7 @@ class World {
       wanted: "active",
       restarts: 0,
       reason,
-      updatedAt: "",
+      updatedAt: String(++this.reports),
     };
   }
 
@@ -128,7 +152,17 @@ class World {
             : { kind: "found", workspace: this.workspace },
         ),
       terminalOwns: () => Promise.resolve(this.owned),
-      servedElsewhere: () => Promise.resolve(this.servedElsewhere),
+      otherServe: () =>
+        Promise.resolve(
+          this.otherServes.length > 1
+            ? this.otherServes.shift()!
+            : this.otherServes[0],
+        ),
+      undo: () => {
+        this.#change("undo");
+        this.mark = null;
+        return Promise.resolve();
+      },
       hostRecord: () => Promise.resolve(this.record()),
       hasSignIn: () => Promise.resolve(this.signedIn),
       register: () => {
@@ -167,7 +201,10 @@ class World {
         assert(this.rootSlowFor <= 0, "asked before the root answers");
         this.#change("resume");
         this.workspace = HostedWorkspace.active(name).withFolder(REPO);
-        this.report("ready");
+        this.report(
+          this.startsAs,
+          this.startsAs === "ready" ? null : "AccessDenied",
+        );
         return Promise.resolve();
       },
       status: () => Promise.resolve(this.status),
@@ -196,6 +233,13 @@ class World {
     assertEquals(this.changes, [], "a refusal comes before any change");
   }
 }
+
+const ANN: DatastoreServe = {
+  holder: "ann@laptop-1",
+  pid: 4121,
+  onThisComputer: false,
+  address: null,
+};
 
 const UP = {
   kind: "up",
@@ -258,7 +302,12 @@ Deno.test("runLocalUp: refuses what it must not touch, before any change", async
     ["type: @swamp/s3-datastore", (w) => {
       w.repo = {
         ...w.repo,
-        datastore: { type: "@swamp/s3-datastore", path: null, shared: true },
+        datastore: {
+          type: "@swamp/s3-datastore",
+          path: null,
+          shared: true,
+          format: 2,
+        },
       };
     }],
     ["has a lifecycle", (w) => {
@@ -270,8 +319,12 @@ Deno.test("runLocalUp: refuses what it must not touch, before any change", async
     ["host's own root", (w) => {
       w.rootFolder = REPO;
     }],
-    ["Another swamp serve", (w) => {
-      w.servedElsewhere = true;
+    ["already runs on this repo", (w) => {
+      w.otherServes = [{ ...ANN, onThisComputer: true }];
+    }],
+    ["already runs on this datastore: ann@laptop-1, pid 4121", (w) => {
+      w.shared();
+      w.otherServes = [ANN];
     }],
     ["The sign-in of this repo is off", (w) => {
       w.auth.set(REPO, { kind: "mode", mode: "none" });
@@ -350,6 +403,83 @@ Deno.test("runLocalUp: says why a serve did not start, and never calls an unheal
   const unhealthy = new World();
   unhealthy.healthy = false;
   await assertRejects(() => unhealthy.up(), Error, "unhealthy");
+});
+
+Deno.test("runLocalUp: serves a repo on a shared datastore in format 3", async () => {
+  const world = new World().shared();
+  assertEquals(await world.up(), { ...UP, alreadyRunning: false });
+});
+
+Deno.test("runLocalUp: a first failed start on a shared datastore is undone, with its reason and where a sign-in goes", async () => {
+  for (const state of ["backoff", "failed"] as const) {
+    const world = new World().shared();
+    world.startsAs = state;
+    const error = await assertRejects(() => world.up(), Error, "AccessDenied");
+    assertStringIncludes(error.message, `${REPO}/.swamp/serve.env`);
+    assertStringIncludes(error.message, "The repo is not served.");
+    assertEquals(world.changes.slice(-2), ["resume", "undo"]);
+    assert(world.clock < 10_000, "it does not wait for the host's retries");
+  }
+});
+
+Deno.test("runLocalUp: another serve that takes the datastore meanwhile is named, and the start undone", async () => {
+  const beaten = new World().shared();
+  beaten.startsAs = "backoff";
+  beaten.otherServes = [null, { ...ANN, onThisComputer: true }];
+  // one with an address is followed, so this start never ends by itself
+  const following = new World().shared();
+  following.startsAs = "starting";
+  following.otherServes = [null, ANN];
+  for (const world of [beaten, following]) {
+    const error = await assertRejects(() => world.up(), Error, "ann@laptop-1");
+    assertEquals(error.message.includes("serve.env"), false);
+    assertEquals(world.changes.at(-1), "undo");
+    assert(world.clock < 10_000);
+  }
+});
+
+Deno.test("runLocalUp: its own serve's lease is not taken for another's while it starts", async () => {
+  const world = new World().shared();
+  world.startsAs = "starting";
+  world.otherServes = [null, { ...ANN, onThisComputer: true }];
+  await assertRejects(() => world.up(), Error, "was not ready after 120 s");
+  assertEquals(world.changes.includes("undo"), false);
+});
+
+Deno.test("runLocalUp: a serve that already ran is left as it is when it cannot get ready", async () => {
+  const world = new World().shared();
+  await world.up();
+  world.changes = [];
+  world.report("backoff", "AccessDenied");
+  await assertRejects(() => world.up(), Error, "serve.env");
+  assertEquals(world.changes, ["renew", "mark"]);
+});
+
+Deno.test("runLocalUp: starts a serve again that the host gave up on", async () => {
+  const world = new World();
+  await world.up();
+  world.changes = [];
+  world.report("failed", "crashed");
+  assertEquals((await world.up()).kind, "up");
+  assertEquals(world.changes, ["renew", "mark", "resume"]);
+});
+
+Deno.test("runLocalUp: an undo that fails is told, and the cause still comes first", async () => {
+  const world = new World().shared();
+  world.startsAs = "backoff";
+  const error = await assertRejects(
+    async () => {
+      const events = runLocalUp({
+        ...world.deps(),
+        undo: () => Promise.reject(new Error("host gone")),
+      });
+      for await (const _ of events);
+    },
+    Error,
+    "AccessDenied",
+  );
+  assertStringIncludes(error.message, "host gone");
+  assertStringIncludes(error.message, "Run swamp serve local down.");
 });
 
 Deno.test("runLocalUp: a ready status left by a dead host is not believed", async () => {

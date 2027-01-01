@@ -22,9 +22,11 @@ import { stringify as stringifyYaml } from "@std/yaml";
 import type { Logger } from "@logtape/logtape";
 import { markErrorPaths, UserError, userErrorCode } from "../domain/errors.ts";
 import {
+  type DatastoreServe,
   type LocalDatastore,
   type ServeAuthFound,
   serveAuthVerdict,
+  workspaceAddress,
 } from "../domain/serve/local_serve.ts";
 import { isCustomDatastoreConfig } from "../domain/datastore/datastore_config.ts";
 import { type ModelRegistry, modelRegistry } from "../domain/models/model.ts";
@@ -34,7 +36,10 @@ import {
 } from "../infrastructure/daemon/service_scheduler_factory.ts";
 import { hasSystemctl } from "../infrastructure/daemon/has_systemctl.ts";
 import { readUserLingering } from "../infrastructure/daemon/user_lingering.ts";
-import { v3WriterLeaseHolder } from "../infrastructure/datastore_v3/v3_writer_lock.ts";
+import {
+  type V3WriterLeaseHolder,
+  v3WriterLeaseHolder,
+} from "../infrastructure/datastore_v3/v3_writer_lock.ts";
 import { AuthRepository } from "../infrastructure/persistence/auth_repository.ts";
 import {
   acquireHostStateLock,
@@ -42,6 +47,7 @@ import {
 } from "../infrastructure/persistence/host_state_lock.ts";
 import { HostedWorkspaceFileRepository } from "../infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { readHostedWorkspaceStatus } from "../infrastructure/persistence/hosted_workspace_status_file.ts";
+import { scanWorkspaces } from "../infrastructure/persistence/hosted_workspace_folder_scan.ts";
 import { LocalServeMarkFileRepository } from "../infrastructure/persistence/local_serve_mark_file.ts";
 import { RepoMarkerRepository } from "../infrastructure/persistence/repo_marker_repository.ts";
 import { FileServerCredentialRepository } from "../infrastructure/persistence/server_credential_repository.ts";
@@ -131,6 +137,8 @@ export const QUIET_REQUESTS: WorkspaceRequestDeps = {
 };
 
 export interface LocalServeOptions {
+  /** what swamp serve local down does, without waiting for work */
+  readonly undo: () => Promise<void>;
   /** what status would name once the serve is up */
   readonly problems: () => Promise<readonly string[]>;
   readonly repoDir: string;
@@ -217,7 +225,8 @@ export async function readLocalRepo(repoDir: string): Promise<LocalRepoFacts> {
     return { ...facts, datastore: null, lifecycles: [] };
   }
   const datastore = await localDatastoreOf(folder);
-  if (datastore.shared) {
+  // a format 2 one is refused before its types matter
+  if (datastore.shared && datastore.format === 2) {
     return { ...facts, datastore, lifecycles: [] };
   }
   return {
@@ -231,15 +240,17 @@ export async function readLocalRepo(repoDir: string): Promise<LocalRepoFacts> {
 export async function localDatastoreOf(
   folder: string,
 ): Promise<LocalDatastore> {
-  const { datastoreConfig } = await resolveDatastoreForRepo(folder);
+  const { datastoreConfig, engine } = await resolveDatastoreForRepo(folder);
+  const format = engine === "v3" ? 3 : 2;
   if (isCustomDatastoreConfig(datastoreConfig)) {
-    return { type: datastoreConfig.type, path: null, shared: true };
+    return { type: datastoreConfig.type, path: null, shared: true, format };
   }
   const path = await realPathOrSelf(resolve(datastoreConfig.path));
   return {
     type: datastoreConfig.type,
     path,
     shared: !isWithin(folder, path),
+    format,
   };
 }
 
@@ -270,14 +281,61 @@ export async function typesWithTriggers(): Promise<string[]> {
   return (await loadedTriggerTypes(modelRegistry)).sort();
 }
 
-/** the serve that holds the repo's datastore for its whole life, if one does */
-async function servedNow(folder: string): Promise<boolean> {
+/** undefined for a format 2 datastore, which has no lease */
+async function datastoreLease(
+  folder: string,
+): Promise<V3WriterLeaseHolder | null | undefined> {
   const resolution = await resolveDatastoreForRepo(folder);
-  if (resolution.engine !== "v3") return await servePidAlive(folder);
-  const holder = await v3WriterLeaseHolder(
-    (await v3LocationOf(resolution)).path,
-  );
-  return holder?.state === "held" && holder.record?.role === "serve";
+  if (resolution.engine !== "v3") return undefined;
+  return await v3WriterLeaseHolder((await v3LocationOf(resolution)).path);
+}
+
+/** the serve that holds the folder's datastore for its whole life, if one does */
+export async function datastoreServe(
+  folder: string,
+  stateDir: string,
+  hostAddress: () => Promise<string>,
+): Promise<DatastoreServe | null> {
+  const lease = await datastoreLease(folder);
+  if (lease === undefined) {
+    return await servePidAlive(folder)
+      ? { holder: "", pid: 0, onThisComputer: true, address: null }
+      : null;
+  }
+  if (lease?.state !== "held" || lease.record?.role !== "serve") return null;
+  const onThisComputer = lease.process === "alive";
+  return {
+    holder: lease.record.holder,
+    pid: lease.record.pid,
+    onThisComputer,
+    address: onThisComputer
+      ? await ownServeAddress(folder, lease, stateDir, hostAddress)
+      : null,
+  };
+}
+
+/** the other repo this user's host serves under the same lease */
+async function ownServeAddress(
+  folder: string,
+  lease: V3WriterLeaseHolder,
+  stateDir: string,
+  hostAddress: () => Promise<string>,
+): Promise<string | null> {
+  const marks = new LocalServeMarkFileRepository(stateDir);
+  for (const name of (await scanWorkspaces(stateDir)).wantedFiles) {
+    try {
+      const read = await marks.find(name);
+      if (read.kind !== "found" || read.mark.folder === folder) continue;
+      const theirs = await datastoreLease(read.mark.folder);
+      if (
+        theirs?.record !== undefined &&
+        theirs.record.nonce === lease.record?.nonce
+      ) return workspaceAddress(await hostAddress(), name);
+    } catch {
+      // a repo that cannot be read is not named
+    }
+  }
+  return null;
 }
 
 /** the workspace's own health report, as its admin */
@@ -427,7 +485,13 @@ export function createLocalUpDeps(options: LocalServeOptions): LocalUpDeps {
       lock?.release();
       return lock === null;
     },
-    servedElsewhere: servedNow,
+    otherServe: (folder) =>
+      datastoreServe(
+        folder,
+        stateDir,
+        async () => (await hostConfig()).address,
+      ),
+    undo: options.undo,
     problems: options.problems,
     lingering: () => readUserLingering(),
     hostRecord: finder.readHostRecord,

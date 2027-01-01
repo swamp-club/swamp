@@ -21,12 +21,15 @@ import { resolve } from "@std/path";
 import { UserError } from "../domain/errors.ts";
 import type { HostedWorkspace } from "../domain/serve/hosted_workspace.ts";
 import {
+  type DatastoreServe,
+  datastoreSignInHint,
   type LocalDatastore,
   type LocalInterruptedRun,
   type LocalServeFacts,
   localServeHealth,
   workspaceAddress,
 } from "../domain/serve/local_serve.ts";
+import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { createHostServiceScheduler } from "../infrastructure/daemon/service_scheduler_factory.ts";
 import { probeHostProcess } from "../infrastructure/persistence/host_record_file.ts";
 import { acquireHostStateLock } from "../infrastructure/persistence/host_state_lock.ts";
@@ -57,6 +60,7 @@ import {
   WorkspaceChangeReplySchema,
 } from "../serve/reply_schemas.ts";
 import {
+  datastoreServe,
   localDatastoreOf,
   QUIET_REQUESTS,
   readHealth,
@@ -76,6 +80,8 @@ import {
   namedWorkspaceRequest,
   sendWorkspaceRequest,
 } from "./serve_workspace_request.ts";
+
+const logger = getSwampLogger(["serve", "local"]);
 
 const NAME_LOCK_WAIT_MS = 30_000;
 
@@ -123,7 +129,16 @@ export function createLocalDownDeps(repoDir: string): LocalDownDeps {
     running: async () => hasRunningWork(await state.folder()),
     runs: async () => await runningWork(await state.folder()),
     outcomes: async (ids) => outcomesOf(await state.folder(), ids),
-    interrupted: async () => await interruptedRuns(await state.folder()),
+    interrupted: async () => {
+      try {
+        return await interruptedRuns(await state.folder());
+      } catch (error) {
+        // stopping must not need the datastore's sign-in
+        logger
+          .warn`Runs that were cut off are not listed, since the datastore could not be read: ${error}`;
+        return [];
+      }
+    },
     suspend: async (address, name) => {
       await sendWorkspaceRequest<WorkspaceChangeResponse>(
         { server: address },
@@ -215,17 +230,17 @@ export async function readLocalServe(
     ? await askServe(address)
     : { listening: null, unreachable: null, triggerProblems: [] };
   const root = await state.mark(ROOT_WORKSPACE_NAME);
-  const datastore = name === null ? null : await localDatastoreOf(folder);
+  const read = name === null ? null : await readDatastore(folder, {
+    stateDir: state.stateDir,
+    served: served !== null,
+    hostAddress: record.kind === "found" ? record.record.address : null,
+  });
+  const datastore = read?.datastore ?? null;
   return {
     folder,
     address,
     datastore: served === null ? null : datastore,
-    interrupted: datastore === null || datastore.shared
-      ? []
-      // a method that moves nothing leaves nothing to settle
-      : (await interruptedRuns(folder)).filter((run) =>
-        run.next !== "run-again"
-      ),
+    interrupted: read?.interrupted ?? [],
     facts: {
       name: served,
       wantedActive,
@@ -235,8 +250,60 @@ export async function readLocalServe(
       ...asked,
       declaredTypes: wantedActive ? await typesWithTriggers() : [],
       signIn: root?.signIn ?? null,
+      datastoreServe: read?.serve ?? null,
+      datastoreUnreadable: read?.unreadable ?? null,
+      signInHint: datastoreSignInHint(
+        // one that cannot be read at all may need a sign-in
+        read !== null && read.unreadable !== null
+          ? datastore ?? { path: null }
+          : datastore,
+        folder,
+      ),
     },
   };
+}
+
+interface DatastoreRead {
+  readonly datastore: LocalDatastore | null;
+  readonly serve: DatastoreServe | null;
+  readonly interrupted: readonly LocalInterruptedRun[];
+  readonly unreadable: string | null;
+}
+
+/** a shared datastore may refuse this shell while the serve runs well, so a failure is told, not thrown */
+async function readDatastore(
+  folder: string,
+  from: {
+    readonly stateDir: string;
+    readonly served: boolean;
+    readonly hostAddress: string | null;
+  },
+): Promise<DatastoreRead> {
+  let datastore: LocalDatastore | null = null;
+  let serve: DatastoreServe | null = null;
+  try {
+    datastore = await localDatastoreOf(folder);
+    // one this repo is not served on is others' to settle
+    if (datastore.shared && !from.served) {
+      return { datastore, serve, interrupted: [], unreadable: null };
+    }
+    if (datastore.shared) {
+      serve = await datastoreServe(
+        folder,
+        from.stateDir,
+        () => Promise.resolve(from.hostAddress ?? ""),
+      );
+    }
+    // a method that moves nothing leaves nothing to settle
+    const interrupted = (await interruptedRuns(folder)).filter((run) =>
+      run.next !== "run-again"
+    );
+    return { datastore, serve, interrupted, unreadable: null };
+  } catch (error) {
+    if (datastore !== null && !datastore.shared) throw error;
+    const unreadable = error instanceof Error ? error.message : String(error);
+    return { datastore, serve, interrupted: [], unreadable };
+  }
 }
 
 async function askServe(

@@ -28,6 +28,7 @@ import {
   type FenceRecord,
   heartbeatKey,
   judgeWriterLease,
+  LOCAL_QUEUE_CADENCE,
   parseWriterLeaseKey,
   readWriterLeaseRecords,
   releasedKey,
@@ -734,4 +735,30 @@ Deno.test("WriterLease.acquire: a wait tells who holds the lease after a second,
   );
   assertEquals(told.map(([, waited]) => waited), [1_000, 11_000, 21_000]);
   assertEquals(told[0][0].record?.holder, "test@host-a");
+});
+
+Deno.test("WriterLease queue: a serve seen renewing ends the wait, and one that never renews is waited for", async () => {
+  const queue = {
+    cadence: LOCAL_QUEUE_CADENCE,
+    stallMs: 60_000,
+    ceilingMs: 600_000,
+  };
+  const options = { maxWaitMs: 60_000, serveGraceMs: GRACE, queue };
+  const staying = waitingOn({ role: "serve" }, renewEvery(5_000));
+  const error = await assertRejects(
+    () => staying.lease.acquire(options),
+    WriterLeaseBusyError,
+  );
+  assertEquals(error.waitedMs, 5_000);
+
+  const gone = waitingOn({ role: "serve" }, () => {});
+  assertEquals((await gone.lease.acquire(options)).fence, 5);
+
+  // a command that renews its lease ends, so its waiters keep their place
+  const command = waitingOn({}, renewEvery(5_000));
+  const waited = await assertRejects(
+    () => command.lease.acquire(options),
+    WriterLeaseBusyError,
+  );
+  assertEquals(waited.waitedMs, 60_000);
 });

@@ -131,6 +131,7 @@ import {
   withCapturedSpans,
 } from "../tracing/span_test_helpers.ts";
 import { SpanStatusCode } from "../tracing/tracer.ts";
+import { ProcessRuntime } from "../runtime/process_runtime.ts";
 import { withMockedEnv } from "../persistence/path_test_helpers.ts";
 import { LOCK_TIMEOUT_ENV_VAR } from "../../domain/datastore/datastore_config.ts";
 import {
@@ -2817,4 +2818,41 @@ Deno.test("V3MaintenanceTimer.compactNow: refused on a node that only follows (s
   } finally {
     await timer.stop();
   }
+});
+
+Deno.test("holdV3Writer: a queued command is refused soon while a serve stays, and a timeout the user set still counts", async () => {
+  // the whole-command hold a bucket writer takes, which waits in the queue
+  using _wholeCommand = wholeCommandHoldForTesting();
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const at = { type: "filesystem" as const, path: datastorePath };
+    const release = await acquireV3WriterLock(datastorePath, {
+      role: "serve",
+      ttlMs: 900,
+    });
+    const refusedAfter = async () => {
+      const started = performance.now();
+      const other = new ProcessRuntime(`other-${crypto.randomUUID()}`);
+      const error = await other.run(() =>
+        assertRejects(
+          () => holdV3Writer(at, join(dir, "repo")),
+          V3WriterBusyError,
+        )
+      );
+      assertStringIncludes(error.message, "swamp serve");
+      return performance.now() - started;
+    };
+    try {
+      const unset = await refusedAfter();
+      assert(unset >= 1_900 && unset < 15_000, `refused after ${unset} ms`);
+      await withMockedEnv({ SWAMP_LOCK_TIMEOUT_MS: "3500" }, async () => {
+        const set = await refusedAfter();
+        assert(set >= 3_400, `refused after ${set} ms`);
+      });
+    } finally {
+      await release();
+      await closeV3Datastores();
+    }
+  });
 });

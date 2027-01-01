@@ -93,8 +93,17 @@ swamp serve local down     # wait for running work, then stop; --force cuts it o
 - With no `.swamp/serve.yaml`, `up` writes token sign-in with you as the only
   admin. It never edits an existing one, and refuses auth mode `none`. The host
   renews your sign-in while it runs.
-- It uses the repo's own datastore. A shared one (S3, GCS, a folder outside the
-  repo) is refused for now, as is a set `SWAMP_DATASTORE`: unset it.
+- It uses the datastore the repo is set to. A shared one (S3, GCS, a folder
+  outside the repo) must be in format 3 (`swamp datastore migrate-v3`), and has
+  one serve at a time for all its namespaces: if another leads it, `up` changes
+  nothing and names who holds it. A set `SWAMP_DATASTORE` is refused: unset it.
+- The serve never gets your shell's variables. Before the first `up` on a
+  bucket, put the ones it needs in `.swamp/serve.env` (ignored by git), one
+  `NAME=value` a line, such as `AWS_PROFILE=team` or
+  `GOOGLE_APPLICATION_CREDENTIALS=/path/key.json`. A default profile in `~/.aws`
+  or a gcloud login in the home folder needs no line.
+- It serves this computer only. Other clones here can use it with `--server`;
+  people on other computers need a team's serve.
 - It needs a behavior type with a lifecycle (no item has to exist yet), and a
   `host.yaml` that stays on this computer: loopback, no proxy, no `root:`.
 - `up` prints what `status` would complain of. The usual one is a missing grant:

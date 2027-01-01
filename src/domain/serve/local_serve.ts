@@ -150,17 +150,54 @@ export interface LocalDatastore {
   readonly path: string | null;
   /** other checkouts can reach it, so another serve may too */
   readonly shared: boolean;
+  /** only format 3 has a writer lease, which keeps a second serve out */
+  readonly format: 2 | 3;
+}
+
+/** the serve that leads a datastore, by its writer lease */
+export interface DatastoreServe {
+  readonly holder: string;
+  readonly pid: number;
+  readonly onThisComputer: boolean;
+  /** known only for a workspace of this user's own host: an address read from a shared datastore could be anyone's */
+  readonly address: string | null;
+}
+
+/** what a user is told when another serve leads the datastore */
+export function datastoreServedRefusal(
+  other: DatastoreServe,
+  command: string,
+): string {
+  return [
+    `Another swamp serve already runs on this datastore: ${other.holder}, pid ${other.pid}. A datastore has one serve at a time, for all its namespaces. Nothing was changed.`,
+    other.address !== null
+      ? `To work with it: send this repo's commands to it with --server ${other.address}.`
+      : "To work with it: send this repo's commands to that serve with --server <address>, if this computer can reach it.",
+    "To run a serve of your own: give this repo its own datastore, such as another prefix in the same bucket.",
+    ...(other.onThisComputer ? [] : [
+      `If that serve is gone: run ${command} again in half a minute, when its lease has run out.`,
+    ]),
+  ].join("\n");
+}
+
+/** null for a datastore that is a folder, which needs no sign-in */
+export function datastoreSignInHint(
+  datastore: Pick<LocalDatastore, "path"> | null,
+  folder: string,
+): string | null {
+  if (datastore === null || datastore.path !== null) return null;
+  return `The serve does not get your shell's variables. Put the ones this datastore needs in ${folder}/.swamp/serve.env, one NAME=value a line, for example AWS_PROFILE or GOOGLE_APPLICATION_CREDENTIALS, then run swamp serve local up again.`;
 }
 
 /** why up does not serve a repo on this datastore, or null when it does */
 export function localDatastoreRefusal(
   datastore: LocalDatastore,
 ): string | null {
-  if (!datastore.shared) return null;
+  if (!datastore.shared || datastore.format === 3) return null;
   const setting = datastore.path === null
     ? `datastore: type: ${datastore.type}`
     : `datastore: path: ${datastore.path}`;
-  return `This repo's .swamp.yaml sets ${setting}, a datastore other checkouts can share, and a local serve does not support one yet: two computers could each serve it. Support for it is planned, with one computer serving at a time. Until then, run swamp serve here yourself.`;
+  return `This repo's .swamp.yaml sets ${setting}, a datastore other checkouts can share, in format 2. That format cannot keep a second serve out, so a local serve does not run on it. Move it to format 3 with swamp datastore migrate-v3, or run swamp serve here yourself.`;
 }
 
 /** what becomes of a run that was cut off */
@@ -207,6 +244,12 @@ export interface LocalServeFacts {
   readonly triggerProblems: readonly string[];
   /** null for a sign-in up did not make */
   readonly signIn: LocalSignInDates | null;
+  /** the serve that leads a shared datastore; this repo's own once it is ready */
+  readonly datastoreServe: DatastoreServe | null;
+  /** why this process could not read a shared datastore */
+  readonly datastoreUnreadable: string | null;
+  /** how the serve is given the datastore's sign-in, where it needs one */
+  readonly signInHint: string | null;
 }
 
 export type LocalServeHealth =
@@ -224,6 +267,21 @@ export function localServeHealth(
   if (!facts.hostLive) {
     return { kind: "unhealthy", reasons: ["the serve host is not running"] };
   }
+  const other = facts.datastoreServe;
+  // one on this computer is not ours while ours is down, and may be ours otherwise
+  const down = facts.state === "backoff" || facts.state === "failed";
+  if (other !== null && (down || !other.onThisComputer)) {
+    return {
+      kind: "unhealthy",
+      reasons: [
+        `waiting: ${other.holder} (pid ${other.pid}) serves this datastore. ${
+          facts.state === "failed"
+            ? "Once that serve has stopped, run swamp serve local up again"
+            : "This repo's serve goes on once that one has stopped"
+        }`,
+      ],
+    };
+  }
   if (facts.state === null || facts.state === "starting") {
     return { kind: "starting", reason: "its serve has not finished starting" };
   }
@@ -234,6 +292,7 @@ export function localServeHealth(
         `its serve is ${facts.state}${
           facts.stateReason === null ? "" : `: ${facts.stateReason}`
         }`,
+        ...(down && facts.signInHint !== null ? [facts.signInHint] : []),
       ],
     };
   }
@@ -264,6 +323,11 @@ export function localServeHealth(
     }
   }
   for (const problem of facts.triggerProblems) reasons.push(problem);
+  if (facts.datastoreUnreadable !== null) {
+    reasons.push(
+      `this command could not read the datastore itself: ${facts.datastoreUnreadable}`,
+    );
+  }
   if (reasons.length > 0) return { kind: "unhealthy", reasons };
   return looking
     ? {

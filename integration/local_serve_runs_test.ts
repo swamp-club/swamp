@@ -79,6 +79,13 @@ Deno.test("interruptedRuns: a cut-off run goes on by itself when its step has a 
     };
     const guarded = await cut(workflow("guarded", "${{ false }}"));
     const plain = await cut(workflow("plain"));
+    // a cancel is recorded in the datastore's control plane, where the next serve looks
+    const cancelled = await cut(workflow("cancelled", "${{ false }}"));
+    await repoContext.continuationClaims!.store.recordCancel({
+      runId: cancelled.id,
+      requestedAt: new Date().toISOString(),
+      reason: "no longer wanted",
+    });
     await cut(workflow("nested", "${{ false }}"), (run) => {
       run.recordParentRun({
         workflowId: guarded.workflowId,
@@ -97,6 +104,12 @@ Deno.test("interruptedRuns: a cut-off run goes on by itself when its step has a 
         { id, name, next, unguarded },
       ) => ({ id, name, next, unguarded })),
       [
+        {
+          id: cancelled.id,
+          name: "cancelled",
+          next: "recover",
+          unguarded: [],
+        },
         { id: guarded.id, name: "guarded", next: "continues", unguarded: [] },
         { id: plain.id, name: "plain", next: "recover", unguarded: ["charge"] },
       ],

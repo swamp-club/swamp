@@ -197,7 +197,7 @@ export interface AcquireV3WriterLockOptions {
    * an acquire that may wait (maxWaitMs above 0) queues
    */
   readonly queue?: V3LeaseQueue;
-  /** refuses this soon once serve is seen to stay; an unqueued acquire only */
+  /** refuses this soon once serve is seen to stay */
   readonly serveGraceMs?: number;
 }
 
