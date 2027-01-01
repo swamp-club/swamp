@@ -404,7 +404,7 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
   "src/cli/commands/access_helpers.ts: buildModelMethodRunDeps: YamlDefinitionRepository",
   "src/cli/commands/audit.ts: recordHookEntry: JsonlAuditRepository",
   "src/cli/commands/doctor_datastores.ts: createDoctorDatastoresDeps: YamlVaultConfigRepository",
-  "src/cli/commands/model_method_run.ts: createModelMethodRunCommand: YamlDefinitionRepository",
+  "src/cli/commands/model_method_run.ts: runMethodInCheckout: YamlDefinitionRepository",
   "src/cli/commands/serve.ts: serveCommand: YamlDefinitionRepository",
   "src/cli/commands/serve.ts: serveCommand: YamlVaultConfigRepository",
   // looks workflows up by name and writes nothing
@@ -799,7 +799,7 @@ const PINNED_CLI_ROOT_UNIT_COMMANDS: readonly string[] = [
   "src/cli/commands/model_edit.ts: createModelEditCommand",
   "src/cli/commands/model_evaluate.ts: createModelEvaluateCommand (x2)",
   "src/cli/commands/model_lifecycle.ts: lifecycleSetAction",
-  "src/cli/commands/model_method_run.ts: createModelMethodRunCommand",
+  "src/cli/commands/model_method_run.ts: runMethodInCheckout",
   "src/cli/commands/model_reconnect.ts: createModelReconnectCommand",
   "src/cli/commands/model_validate.ts: createModelValidateCommand",
   "src/cli/commands/run_gc.ts: runGcCommand",

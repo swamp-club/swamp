@@ -451,876 +451,13 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           );
           return;
         }
-        const ctx = createContext(options as GlobalOptions, [
-          "model",
-          "method",
-          "run",
-        ]);
-        const {
-          repoDir,
-          repoContext,
-          datastoreConfig,
-          datastoreResolver,
-          syncService,
-          vaultsDir,
-        } = await requireInitializedRepoUnlocked({
-          repoDir: resolveRepoDir(options.repoDir),
-          outputMode: ctx.outputMode,
-          // in team mode a changing run's lock answers with the catch-up;
-          // --last-evaluated judges what it evaluated before any lock
-          catchUpAtLock: options.lastEvaluated !== true,
-        });
-
-        // a run against a serve-mode checkout sees what other callers commit
-        // while it runs.
-        watchV3ServeFeeds();
-        const evaluationCheck = options.lastEvaluated === true
-          ? await checkLastEvaluation(
-            repoDir,
-            repoContext,
-            ctx.outputMode === "json" ? "json" : "log",
-            (trust) =>
-              lastEvaluatedDefinition(
-                trust,
-                repoContext.definitionRepo,
-                modelIdOrName,
-                { typeArg, definitionName },
-              ),
-          )
-          : undefined;
-        const lastEvaluated = evaluationCheck?.stands === true;
-        const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
-        try {
-          runTracker.reapStaleRuns(DEFAULT_STALE_TTL_MS);
-
-          const marker = await new RepoMarkerRepository().read(
-            RepoPath.create(repoDir),
-          );
-          const autoGc = marker?.autoGc === true;
-
-          ctx.logger
-            .debug`Running method ${methodName} on model: ${modelIdOrName}`;
-
-          const stdinContent = options.stdin ? await readStdin() : null;
-          let stdinItems: Record<string, unknown>[] | null = null;
-          if (stdinContent !== null) {
-            if (options.inputFile) {
-              throw new UserError(
-                "Cannot combine --stdin with --input-file.",
-              );
-            }
-            stdinItems = parseStdinContent(stdinContent);
-          }
-
-          const { inputs: cliInputs } = await parseInputs({
-            input: mergeInputArgs(options),
-            inputFile: stdinItems
-              ? undefined
-              : options.inputFile as string | undefined,
-            literal: options.literalInputs === true,
-          });
-          const dataInputs = await parseDataInputs(
-            options.inputData as string[] | undefined,
-          );
-          assertNoDataInputOverlap(cliInputs, dataInputs);
-
-          const runtimeTags = options.tag
-            ? parseTags(options.tag as string[])
-            : undefined;
-
-          await Promise.all([
-            modelRegistry.ensureLoaded(),
-            vaultTypeRegistry.ensureLoaded(),
-            reportRegistry.ensureLoaded(),
-          ]);
-
-          let createsDefinition = false;
-          let datastoreUnchecked = false;
-          let created: { modelType: string; modelId: string } | undefined;
-          const deps: ModelMethodRunDeps = {
-            repoDir,
-            lookupDefinition: (idOrName) =>
-              findDefinitionByIdOrName(repoContext.definitionRepo, idOrName),
-            getModelDef: (type) => resolveModelType(type, getAutoResolver()),
-            createEvaluationService: () => {
-              const dqs = new DataQueryService(
-                repoContext.catalogStore,
-                repoContext.unifiedDataRepo,
-              );
-              return new ExpressionEvaluationService(
-                repoContext.definitionRepo,
-                repoDir,
-                {
-                  dataRepo: repoContext.unifiedDataRepo,
-                  dataQueryService: dqs,
-                },
-              );
-            },
-            // What was checked is what runs: a commit landing while this waits
-            // for the lock never replaces it.
-            loadEvaluatedDefinition: (type, name, id) =>
-              evaluationCheck?.stands === true && evaluationCheck.vetted
-                ? Promise.resolve(evaluationCheck.cache)
-                : repoContext.evaluatedDefinitionRepo.findForReplay(
-                  type,
-                  name,
-                  id,
-                ),
-            saveEvaluatedDefinition: (
-              type,
-              definition,
-              provenance,
-              authoredExpressions,
-              writtenReferences,
-              maskedPaths,
-              persistedProvenance,
-            ) =>
-              repoContext.evaluatedDefinitionRepo.save(
-                type,
-                definition,
-                provenance,
-                authoredExpressions,
-                undefined,
-                writtenReferences,
-                maskedPaths,
-                persistedProvenance,
-              ),
-            createExecutionService: () => new DefaultMethodExecutionService(),
-            createVaultService: () =>
-              VaultService.fromRepository(repoDir, {
-                vaultsDir,
-                defaultVaultName: marker?.defaultVault,
-              }),
-            dataRepo: repoContext.unifiedDataRepo,
-            catalogStore: repoContext.catalogStore,
-            definitionRepo: repoContext.definitionRepo,
-            outputRepo: repoContext.outputRepo,
-            dataQueryService: new DataQueryService(
-              repoContext.catalogStore,
-              repoContext.unifiedDataRepo,
-            ),
-            createRunLog: async (modelType, method, definitionId) => {
-              const redactor = new SecretRedactor();
-              const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-              const logFilePath = join(
-                swampPath(repoDir, SWAMP_SUBDIRS.outputs),
-                modelType.normalized,
-                method,
-                `${definitionId}-${timestamp}.log`,
-              );
-              const logHandle = await runFileSink.register(
-                [],
-                logFilePath,
-                redactor,
-                swampPath(repoDir),
-              );
-              return {
-                logFilePath,
-                redactor,
-                cleanup: () => runFileSink.unregister(logHandle),
-              };
-            },
-            createAndSaveDefinition: isDirectExecution
-              ? async (type, definition, creates) => {
-                const autoDefRepo = new YamlDefinitionRepository(
-                  repoDir,
-                  undefined,
-                  repoContext.autoDefinitionsDir,
-                  false,
-                  repoContext.markDirty,
-                );
-                await (creates
-                  ? autoDefRepo.saveCreated(type, definition)
-                  : autoDefRepo.save(type, definition));
-                if (createsDefinition) {
-                  created = {
-                    modelType: type.normalized,
-                    modelId: definition.id,
-                  };
-                }
-              }
-              : undefined,
-            getDefinitionPath: isDirectExecution
-              ? (type, id, authored) => {
-                if (authored) {
-                  return repoContext.definitionRepo.getPath(
-                    type,
-                    createDefinitionId(id),
-                  );
-                }
-                return join(
-                  repoContext.autoDefinitionsDir,
-                  type.toDirectoryPath(),
-                  `${id}.yaml`,
-                );
-              }
-              : undefined,
-            authorizeRunOnlyArgs: refuseRunOnlyArgs,
-            autoDefinitionsDir: isDirectExecution
-              ? repoContext.autoDefinitionsDir
-              : undefined,
-            orphansReconnectable: repoContext.commitLog === undefined,
-            datastoreUnchecked: () => datastoreUnchecked,
-            unreadableDefinitions: unreadableDefinitionsLookup(
-              repoContext.definitionRepo,
-              repoDir,
-            ),
-            refusedCreates: repoContext.refusedCreates,
-            findOrphanedOwners: isDirectExecution
-              ? orphanedOwnersFinder(
-                repoContext.definitionRepo,
-                repoContext.dataQueryService,
-              )
-              : undefined,
-            runTracker,
-            workflowRepo: repoContext.workflowRepo,
-            workflowRunRepo: repoContext.workflowRunRepo,
-          };
-
-          const timeoutMs = options.timeout
-            ? parseTimerDuration(options.timeout as string)
-            : undefined;
-          const abort = new AbortController();
-          const exitSuppress = suppressSyncExitOnSignal();
-          const shutdownHandle = registerShutdownHandler({
-            handler: () => abort.abort(),
-            forceExitOnRepeat: true,
-            stopsCatchUps: true,
-            dataWrites: processDataWrites,
-            beforeForceExit: releaseRegisteredLocks,
-          });
-          const baseLibCtx = libSwampContextForRepo(repoContext, {
-            signal: abort.signal,
-          });
-          const libCtx = timeoutMs !== undefined
-            ? baseLibCtx.withTimeout(timeoutMs)
-            : baseLibCtx;
-
-          // Pre-lookup for per-model lock acquisition (reads YAML — no lock needed)
-          let preResult = await findDefinitionByIdOrName(
-            repoContext.definitionRepo,
-            modelIdOrName,
-          );
-          // not in a copy whose catch-up waits for the lock: it may be new
-          if (!preResult) {
-            await catchUpDeferred(datastoreConfig);
-            preResult = await findDefinitionByIdOrName(
-              repoContext.definitionRepo,
-              modelIdOrName,
-            );
-          }
-          // a v2 cache that lacks the definition fetches it before the run
-          // would create one under a new id
-          if (!preResult && repoContext.recoverAutoDefinition) {
-            const directType = typeArg === undefined
-              ? undefined
-              : (await resolveDirectExecutionType(typeArg))?.modelDef.type;
-            preResult = await findDefinitionByIdOrNameRecovering(
-              repoContext.definitionRepo,
-              modelIdOrName,
-              repoContext.recoverAutoDefinition,
-              directType,
-              () => {
-                datastoreUnchecked = true;
-              },
-            );
-          }
-          // a v2 synced checkout publishes the definition a run creates, so
-          // another checkout finds it under the same id
-          createsDefinition = !preResult &&
-            repoContext.recoverAutoDefinition !== undefined;
-          let modelLocks: ModelLockResult | undefined;
-          // the definition the lock was taken for, which the run must execute
-          let lockedDefinitionId: string | undefined;
-          // set when a read or list run takes its model's lock only to publish
-          // what it wrote.
-          let publishModel: { modelType: string; modelId: string } | undefined;
-          const lockForRun = async (
-            run: Parameters<typeof assertOfflineRunAllowed>[1],
-          ): Promise<ModelLockResult> => {
-            const { modelType, modelId, behaviorName: name } = run;
-            const lockResult = await acquireModelLocks(
-              datastoreConfig,
-              [{ modelType, modelId, name }],
-              repoDir,
-              syncService,
-              repoContext.catalogStore,
-              undefined,
-              { repoContext },
-            );
-            // a lock that found serve unreachable may have put the checkout
-            // offline: judged again, as an offline command is from the start
-            try {
-              await assertOfflineRunAllowed(datastoreConfig, run);
-            } catch (error) {
-              await lockResult.release();
-              throw error;
-            }
-            if (lockResult.synced) repoContext.catalogStore.invalidate();
-            modelLocks = lockResult;
-            lockedDefinitionId = modelId;
-            // a lapsed lease at serve cancels the run, as a signal would; its
-            // cause names the lapse.
-            cancelOnLeaseLost(lockResult.leaseLost, abort);
-            return lockResult;
-          };
-          const lockResolved: ModelMethodRunDeps["lockResolved"] = async (
-            { modelType, modelId, name },
-          ) => {
-            if (modelLocks) return undefined;
-            const lockMode = await methodRunLockMode({
-              modelType,
-              methodName,
-              config: datastoreConfig,
-              syncService,
-              repoContext,
-              teamMode: writesThroughServe(datastoreConfig),
-            });
-            if (lockMode !== "run") return undefined;
-            const locks = await lockForRun({
-              modelType,
-              modelId,
-              behaviorName: name,
-              methodName,
-              methodKind: await methodKindOf(modelType, methodName),
-            });
-            return (fn) => runUnderModelLocks(locks, fn);
-          };
-          if (preResult) {
-            const model = {
-              modelType: preResult.type.normalized,
-              modelId: preResult.definition.id,
-            };
-            const offlineRun = {
-              ...model,
-              behaviorName: preResult.definition.name,
-              methodName,
-              methodKind: await methodKindOf(model.modelType, methodName),
-            };
-            const lockMode = await methodRunLockMode({
-              modelType: model.modelType,
-              methodName,
-              config: datastoreConfig,
-              syncService,
-              repoContext,
-              teamMode: writesThroughServe(datastoreConfig),
-            });
-            // only a lock answers with the catch-up; a run taking none reads
-            // a copy caught up first
-            if (lockMode !== "run") await catchUpDeferred(datastoreConfig);
-            // a serve-mode checkout working offline judges the run before it
-            // starts: one that changes things needs the behavior's lease.
-            await assertOfflineRunAllowed(datastoreConfig, offlineRun);
-            if (lockMode === "run") {
-              await lockForRun(offlineRun);
-            } else if (lockMode === "publish") {
-              if (
-                await pullModelsUnlocked(
-                  datastoreConfig,
-                  [model],
-                  repoDir,
-                  syncService,
-                )
-              ) {
-                repoContext.catalogStore.invalidate();
-              }
-              publishModel = model;
-            }
-          } else if (
-            typeArg !== undefined && writesThroughServe(datastoreConfig)
-          ) {
-            const directType = (await resolveDirectExecutionType(typeArg))
-              ?.modelDef.type.normalized;
-            if (directType !== undefined) {
-              await assertOfflineFirstRunAllowed(datastoreConfig, {
-                behaviorName: modelIdOrName,
-                methodName,
-                methodKind: await methodKindOf(directType, methodName),
-              });
-            }
-          }
-
-          const initiatedBy = await resolveCliInitiatedBy(
-            datastoreRootOf(datastoreConfig),
-          );
-
-          const inputSets: Record<string, unknown>[] = withDataInputs(
-            stdinItems
-              ? stdinItems.map((item) =>
-                Object.keys(cliInputs).length > 0
-                  ? deepMerge(item, cliInputs)
-                  : item
-              )
-              : [cliInputs],
-            dataInputs,
-          );
-
-          // what each run wrote, for the locks' push to publish.
-          const written: WrittenVersion[] = [];
-          const writtenByRun: WrittenVersion[][] = inputSets.map(() => []);
-          let runIndex = 0;
-          let methodFailed = false;
-          const runDeps: typeof deps = {
-            ...deps,
-            lockResolved: preResult ? undefined : lockResolved,
-            // a context.runModel target is locked as a workflow step's is
-            nestedRunLock: workflowStepLockHook(
-              repoDir,
-              repoContext,
-              datastoreConfig,
-              syncService,
-            ),
-            onWrittenVersions: (versions, outcome) => {
-              for (const version of versions) {
-                written.push(version);
-                writtenByRun[runIndex]?.push(version);
-              }
-              if (outcome === "failed") methodFailed = true;
-            },
-          };
-          // the versions a read or list run's publish left on this host, which
-          // do not fail the run.
-          const unpublished: {
-            written: WrittenVersion;
-            reason: UnpublishedVersionView["reason"];
-          }[] = [];
-          const versionKey = (w: WrittenVersion) =>
-            JSON.stringify([w.modelType, w.modelId, w.dataName, w.version]);
-          const leaveUnpublished = (
-            model: { modelType: string; modelId: string },
-            reason: UnpublishedVersionView["reason"],
-          ) => {
-            const listed = new Set(
-              unpublished.map((u) => versionKey(u.written)),
-            );
-            for (const version of written) {
-              if (
-                version.modelType === model.modelType &&
-                version.modelId === model.modelId &&
-                !listed.has(versionKey(version))
-              ) {
-                unpublished.push({ written: version, reason });
-              }
-            }
-          };
-          const pushWritten = async (locks: ModelLockResult) => {
-            try {
-              await locks.pushWritten(written);
-            } catch (error) {
-              // A failed method run keeps its own error; the version it
-              // could not publish is logged instead.
-              if (
-                !methodFailed ||
-                !isUnpublishedDataError(error)
-              ) {
-                throw error;
-              }
-              if (error instanceof DataVersionConflictError) {
-                for (const version of error.versions) {
-                  unpublished.push({ written: version, reason: "conflict" });
-                }
-              }
-              publishLogger.error("{message}", { message: error.message });
-            }
-          };
-          const publishTo = publishModel;
-          // Set once every input set ran and succeeded: only then does a
-          // failed publish fail the command; otherwise it is logged.
-          let runSucceeded = false;
-          const publishFailed = (error: unknown): UserError | undefined => {
-            if (!runSucceeded) {
-              publishLogger.error(
-                "This run's data was not published to the datastore: {error}",
-                {
-                  error: error instanceof Error ? error.message : String(error),
-                },
-              );
-              return undefined;
-            }
-            // A typed error (a lock timeout, an unpublished version) keeps
-            // its own code and exit status, as on a mutating run's push.
-            if (error instanceof UserError) {
-              publishLogger.error(
-                "This run's data was not published to the datastore",
-              );
-              return error;
-            }
-            const message = error instanceof Error
-              ? error.message
-              : String(error);
-            return new UserError(
-              `This run's data was not published to the datastore ` +
-                `(${message.replace(/\.$/, "")}). It is on this host only; ` +
-                `run the method again to write and publish it.`,
-              "datastore_publish_failed",
-            );
-          };
-          // in JSON mode a read or list run's result waits for its publish, so
-          // it can name the versions left unpublished.
-          const holdResults = ctx.outputMode === "json" &&
-            publishTo !== undefined;
-          const heldResults: {
-            render: (run: ModelMethodRunView) => void | Promise<void>;
-            run: ModelMethodRunView;
-            runIndex: number;
-          }[] = [];
-          const renderHeldResults = async () => {
-            for (const held of heldResults.splice(0)) {
-              const own = new Set(writtenByRun[held.runIndex].map(versionKey));
-              const versions: UnpublishedVersionView[] = unpublished
-                .filter((u) => own.has(versionKey(u.written)))
-                .map((u) => ({
-                  dataName: u.written.dataName,
-                  version: u.written.version,
-                  reason: u.reason,
-                }));
-              await held.render(
-                versions.length > 0
-                  ? { ...held.run, unpublishedVersions: versions }
-                  : held.run,
-              );
-            }
-          };
-          const warnCreatedUnpublished = (
-            target: { modelType: string; modelId: string },
-            error: unknown,
-          ) =>
-            publishLogger.warn(
-              "The definition this run created ({model}) and its data were not published to the datastore, so they stay on this host until the next run of it publishes them: {error}",
-              {
-                model: `${target.modelType}/${target.modelId}`,
-                error: error instanceof Error ? error.message : String(error),
-              },
-            );
-          const pushUnderLock = async (locks: ModelLockResult) => {
-            try {
-              await pushWritten(locks);
-            } catch (error) {
-              if (created && !(error instanceof ModelLockLostError)) {
-                return warnCreatedUnpublished(created, error);
-              }
-              // a run that failed keeps its own exit, and a lease lapse
-              // that stopped it is thrown once the root has ended
-              if (runSucceeded || isUnpublishedDataError(error)) throw error;
-              publishLogger.error(
-                "This run's data was not published to the datastore: {error}",
-                {
-                  error: error instanceof Error ? error.message : String(error),
-                },
-              );
-            }
-          };
-          const lockedAtStart = modelLocks;
-          const finished = await runCommandInRootUnit(
-            repoContext,
-            {
-              // progress streams in log mode; the result waits for the commit.
-              output: ctx.outputMode === "log" ? "live-until-outcome" : "held",
-              push: lockedAtStart
-                ? () => pushUnderLock(lockedAtStart)
-                : publishTo || preResult === null
-                ? async () => {
-                  if (modelLocks) return await pushUnderLock(modelLocks);
-                  const target = publishTo ?? created;
-                  if (target === undefined) return;
-                  if (written.length === 0 && target !== created) return;
-                  try {
-                    // never waits on a writer: when another run holds the lock,
-                    // the next run that takes it on this host publishes what
-                    // this one wrote.
-                    const publishLocks = await acquirePublishLocksOrDefer(
-                      datastoreConfig,
-                      target,
-                      written,
-                      repoDir,
-                      syncService,
-                      repoContext.catalogStore,
-                      { repoContext },
-                    );
-                    if (publishLocks === undefined) {
-                      publishLogger.info(
-                        "Behavior {model} is locked by another run, so this run's data will be published by the next run that locks it on this host",
-                        {
-                          model: `${target.modelType}/${target.modelId}`,
-                        },
-                      );
-                      leaveUnpublished(target, "deferred");
-                      return;
-                    }
-                    try {
-                      await pushWritten(publishLocks);
-                    } finally {
-                      try {
-                        await publishLocks.release();
-                      } catch (releaseError) {
-                        publishLogger.warn("Failed to release locks: {error}", {
-                          error: releaseError instanceof Error
-                            ? releaseError.message
-                            : String(releaseError),
-                        });
-                      }
-                    }
-                  } catch (error) {
-                    // a run that changed things must not be told to run again:
-                    // the next run of the behavior takes its lock and pushes
-                    if (publishTo === undefined) {
-                      warnCreatedUnpublished(target, error);
-                      return;
-                    }
-                    // Another clone wrote the same version while this run was
-                    // unlocked; the work is done, so a read or list run does
-                    // not fail over it.
-                    let cause: unknown = error;
-                    if (error instanceof DataVersionConflictError) {
-                      publishLogger.warn(
-                        "Another swamp process wrote {versions} of behavior {model} while this run was running: the datastore keeps that copy, and this host now holds it in place of this run's",
-                        {
-                          versions: error.versions.map((v) =>
-                            `${v.dataName} version ${v.version}`
-                          ).join(", "),
-                          model: `${target.modelType}/${target.modelId}`,
-                        },
-                      );
-                      for (const version of error.versions) {
-                        unpublished.push({
-                          written: version,
-                          reason: "conflict",
-                        });
-                      }
-                      if (error.publishFailure === undefined) return;
-                      // The rest was not published either: that failure
-                      // decides the run, as it would without the conflict.
-                      cause = error.publishFailure;
-                    }
-                    // A refusal of the credentials degrades: data stays on this
-                    // host and no version is recorded for a later lock. An
-                    // unreachable datastore still fails.
-                    if (isDatastoreAuthorizationError(cause)) {
-                      publishLogger.warn(
-                        "The datastore refused this host's credentials, so this run's data was not published to it and stays on this host only; a read or list run publishes what it writes, so its credentials must be able to read and write the behavior's data on the datastore: {error}",
-                        {
-                          error: cause instanceof Error
-                            ? cause.message
-                            : String(cause),
-                        },
-                      );
-                      leaveUnpublished(target, "unauthorized");
-                      return;
-                    }
-                    const failure = publishFailed(cause);
-                    if (failure !== undefined) throw failure;
-                  }
-                }
-                : undefined,
-              release: async () => await modelLocks?.release(),
-              releaseWithEnd: () => modelLocks?.releasableLease(),
-              onCleanupError: (releaseError) => {
-                publishLogger.warn(
-                  "Failed to release locks during cleanup: {error}",
-                  {
-                    error: releaseError instanceof Error
-                      ? releaseError.message
-                      : String(releaseError),
-                  },
-                );
-              },
-            },
-            async () => {
-              try {
-                for (let i = 0; i < inputSets.length; i++) {
-                  runIndex = i;
-                  if (inputSets.length > 1) {
-                    ctx.logger
-                      .info`Running method ${methodName} [${
-                      i + 1
-                    }/${inputSets.length}]`;
-                  }
-
-                  const renderer = createModelMethodRunRenderer(
-                    ctx.outputMode,
-                    {
-                      modelName: modelIdOrName,
-                      methodName,
-                      localOutput: true,
-                      quiet: ctx.verbosity === "quiet",
-                      verbose: ctx.verbosity === "verbose",
-                      surface: syntax.surface,
-                      inputsReplayed: evaluationCheck?.stands,
-                    },
-                  );
-
-                  const rendered = renderer.handlers();
-                  const handlers = holdFromOutcome({
-                    ...rendered,
-                    model_resolved: (
-                      e: Extract<
-                        ModelMethodRunEvent,
-                        { kind: "model_resolved" }
-                      >,
-                    ) => {
-                      noteInvocationModelType(e.modelType);
-                      return rendered.model_resolved(e);
-                    },
-                  });
-                  let heldFailed = false;
-                  await runAsLocalCaller(
-                    {
-                      repoDir,
-                      repoContext,
-                      datastoreConfig,
-                      datastoreResolver,
-                    },
-                    () =>
-                      runUnderModelLocks(modelLocks, () =>
-                        consumeStream(
-                          modelMethodRun(libCtx, runDeps, {
-                            modelIdOrName,
-                            ...(lockedDefinitionId === undefined
-                              ? {}
-                              : { lockedDefinitionId }),
-                            methodName,
-                            inputs: inputSets[i],
-                            literalInputs: options.literalInputs === true,
-                            ...(dataInputs.keys.length > 0
-                              ? {
-                                dataInputPaths: dataInputs.keys.map(
-                                  dottedKeyPath,
-                                ),
-                              }
-                              : {}),
-                            lastEvaluated,
-                            typeArg,
-                            definitionName,
-                            definitionTags,
-                            runtimeTags,
-                            skipCheckNames: options.skipCheck as
-                              | string[]
-                              | undefined,
-                            skipCheckLabels: options.skipCheckLabel as
-                              | string[]
-                              | undefined,
-                            skipAllChecks: options.skipChecks as
-                              | boolean
-                              | undefined,
-                            skipReportNames: options.skipReport as
-                              | string[]
-                              | undefined,
-                            skipReportLabels: options.skipReportLabel as
-                              | string[]
-                              | undefined,
-                            skipAllReports: options.skipReports as
-                              | boolean
-                              | undefined,
-                            reportNames: options.report as string[] | undefined,
-                            reportLabels: options.reportLabel as
-                              | string[]
-                              | undefined,
-                            swampSha: GIT_SHA || undefined,
-                            autoGc,
-                            traceparent: resolveTraceparent(
-                              options.traceparent as string | undefined,
-                            ),
-                            tracestate: resolveTracestate(
-                              options.tracestate as string | undefined,
-                            ),
-                            initiatedBy,
-                          }),
-                          holdResults
-                            ? {
-                              ...handlers,
-                              completed: (e) => {
-                                if (e.run.status === "failed") {
-                                  heldFailed = true;
-                                }
-                                heldResults.push({
-                                  render: (run) =>
-                                    handlers.completed({ ...e, run }),
-                                  run: e.run,
-                                  runIndex: i,
-                                });
-                              },
-                            }
-                            : handlers,
-                        )),
-                  );
-
-                  if (abort.signal.aborted) {
-                    Deno.exitCode = 1;
-                    return false;
-                  }
-
-                  if (renderer.runFailed() || heldFailed) {
-                    Deno.exitCode = 1;
-                    return false;
-                  }
-                }
-                runSucceeded = true;
-                return true;
-              } catch (error) {
-                if (error instanceof UserError) {
-                  throw error;
-                }
-                const message = error instanceof Error
-                  ? messageFor(error, syntax.surface)
-                  : String(error);
-                throw new UserError(`Method execution failed: ${message}`);
-              } finally {
-                shutdownHandle.dispose();
-                exitSuppress.dispose();
-              }
-            },
-          ).catch((error) => {
-            // the method ran before its commit failed.
-            throw error instanceof CommitUnreachableError
-              ? error.afterStepsRan()
-              : error;
-          })
-            // a held JSON result names what the publish left unpublished;
-            // rendered whichever way the root ended, and a render failure never
-            // replaces the error the command is already failing with.
-            .then(
-              async (value) => {
-                await renderHeldResults();
-                return value;
-              },
-              async (error) => {
-                try {
-                  await renderHeldResults();
-                } catch (renderError) {
-                  publishLogger.warn(
-                    "Failed to render the run's result: {error}",
-                    {
-                      error: renderError instanceof Error
-                        ? renderError.message
-                        : String(renderError),
-                    },
-                  );
-                }
-                throw error;
-              },
-            );
-          // a run the lapse stopped exits as the lapse, once its root committed;
-          // one that finished first keeps its own exit
-          const lapsed = modelLocks?.leaseLost?.reason;
-          if (isLockLapse(lapsed) && Deno.exitCode === 1) {
-            throw lapsed;
-          }
-          if (!finished) return;
-          if (
-            !Deno.exitCode &&
-            isGuidedFlowEnabled((name) => Deno.env.get(name))
-          ) {
-            await showNextStepOnce("behavior_run", {
-              interactive: Deno.stdout.isTerminal(),
-              logMode: ctx.outputMode === "log",
-              quiet: ctx.verbosity === "quiet",
-            });
-          }
-
-          ctx.logger.debug("Method run command completed");
-        } finally {
-          runTracker.close();
-        }
+        await runMethodInCheckout(
+          options,
+          modelIdOrName,
+          methodName,
+          { typeArg, definitionName, definitionTags },
+          syntax.surface,
+        );
       },
     );
   return recordDefiningModule(built, import.meta.url);
@@ -1329,6 +466,888 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
 export const modelMethodRunCommand = createModelMethodRunCommand(
   MODEL_METHOD_RUN_SYNTAX,
 );
+
+export async function runMethodInCheckout(
+  options: AnyOptions,
+  modelIdOrName: string,
+  methodName: string,
+  direct: {
+    typeArg?: string;
+    definitionName?: string;
+    definitionTags?: Record<string, string>;
+  },
+  surface: CommandSurface,
+  createRenderer: typeof createModelMethodRunRenderer =
+    createModelMethodRunRenderer,
+): Promise<void> {
+  const { typeArg, definitionName, definitionTags } = direct;
+  const isDirectExecution = typeArg !== undefined;
+  const ctx = createContext(options as GlobalOptions, [
+    "model",
+    "method",
+    "run",
+  ]);
+  const {
+    repoDir,
+    repoContext,
+    datastoreConfig,
+    datastoreResolver,
+    syncService,
+    vaultsDir,
+  } = await requireInitializedRepoUnlocked({
+    repoDir: resolveRepoDir(options.repoDir),
+    outputMode: ctx.outputMode,
+    // in team mode a changing run's lock answers with the catch-up;
+    // --last-evaluated judges what it evaluated before any lock
+    catchUpAtLock: options.lastEvaluated !== true,
+  });
+
+  // a run against a serve-mode checkout sees what other callers commit
+  // while it runs.
+  watchV3ServeFeeds();
+  const evaluationCheck = options.lastEvaluated === true
+    ? await checkLastEvaluation(
+      repoDir,
+      repoContext,
+      ctx.outputMode === "json" ? "json" : "log",
+      (trust) =>
+        lastEvaluatedDefinition(
+          trust,
+          repoContext.definitionRepo,
+          modelIdOrName,
+          { typeArg, definitionName },
+        ),
+    )
+    : undefined;
+  const lastEvaluated = evaluationCheck?.stands === true;
+  const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
+  try {
+    runTracker.reapStaleRuns(DEFAULT_STALE_TTL_MS);
+
+    const marker = await new RepoMarkerRepository().read(
+      RepoPath.create(repoDir),
+    );
+    const autoGc = marker?.autoGc === true;
+
+    ctx.logger
+      .debug`Running method ${methodName} on model: ${modelIdOrName}`;
+
+    const stdinContent = options.stdin ? await readStdin() : null;
+    let stdinItems: Record<string, unknown>[] | null = null;
+    if (stdinContent !== null) {
+      if (options.inputFile) {
+        throw new UserError(
+          "Cannot combine --stdin with --input-file.",
+        );
+      }
+      stdinItems = parseStdinContent(stdinContent);
+    }
+
+    const { inputs: cliInputs } = await parseInputs({
+      input: mergeInputArgs(options),
+      inputFile: stdinItems
+        ? undefined
+        : options.inputFile as string | undefined,
+      literal: options.literalInputs === true,
+    });
+    const dataInputs = await parseDataInputs(
+      options.inputData as string[] | undefined,
+    );
+    assertNoDataInputOverlap(cliInputs, dataInputs);
+
+    const runtimeTags = options.tag
+      ? parseTags(options.tag as string[])
+      : undefined;
+
+    await Promise.all([
+      modelRegistry.ensureLoaded(),
+      vaultTypeRegistry.ensureLoaded(),
+      reportRegistry.ensureLoaded(),
+    ]);
+
+    let createsDefinition = false;
+    let datastoreUnchecked = false;
+    let created: { modelType: string; modelId: string } | undefined;
+    const deps: ModelMethodRunDeps = {
+      repoDir,
+      lookupDefinition: (idOrName) =>
+        findDefinitionByIdOrName(repoContext.definitionRepo, idOrName),
+      getModelDef: (type) => resolveModelType(type, getAutoResolver()),
+      createEvaluationService: () => {
+        const dqs = new DataQueryService(
+          repoContext.catalogStore,
+          repoContext.unifiedDataRepo,
+        );
+        return new ExpressionEvaluationService(
+          repoContext.definitionRepo,
+          repoDir,
+          {
+            dataRepo: repoContext.unifiedDataRepo,
+            dataQueryService: dqs,
+          },
+        );
+      },
+      // What was checked is what runs: a commit landing while this waits
+      // for the lock never replaces it.
+      loadEvaluatedDefinition: (type, name, id) =>
+        evaluationCheck?.stands === true && evaluationCheck.vetted
+          ? Promise.resolve(evaluationCheck.cache)
+          : repoContext.evaluatedDefinitionRepo.findForReplay(
+            type,
+            name,
+            id,
+          ),
+      saveEvaluatedDefinition: (
+        type,
+        definition,
+        provenance,
+        authoredExpressions,
+        writtenReferences,
+        maskedPaths,
+        persistedProvenance,
+      ) =>
+        repoContext.evaluatedDefinitionRepo.save(
+          type,
+          definition,
+          provenance,
+          authoredExpressions,
+          undefined,
+          writtenReferences,
+          maskedPaths,
+          persistedProvenance,
+        ),
+      createExecutionService: () => new DefaultMethodExecutionService(),
+      createVaultService: () =>
+        VaultService.fromRepository(repoDir, {
+          vaultsDir,
+          defaultVaultName: marker?.defaultVault,
+        }),
+      dataRepo: repoContext.unifiedDataRepo,
+      catalogStore: repoContext.catalogStore,
+      definitionRepo: repoContext.definitionRepo,
+      outputRepo: repoContext.outputRepo,
+      dataQueryService: new DataQueryService(
+        repoContext.catalogStore,
+        repoContext.unifiedDataRepo,
+      ),
+      createRunLog: async (modelType, method, definitionId) => {
+        const redactor = new SecretRedactor();
+        const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const logFilePath = join(
+          swampPath(repoDir, SWAMP_SUBDIRS.outputs),
+          modelType.normalized,
+          method,
+          `${definitionId}-${timestamp}.log`,
+        );
+        const logHandle = await runFileSink.register(
+          [],
+          logFilePath,
+          redactor,
+          swampPath(repoDir),
+        );
+        return {
+          logFilePath,
+          redactor,
+          cleanup: () => runFileSink.unregister(logHandle),
+        };
+      },
+      createAndSaveDefinition: isDirectExecution
+        ? async (type, definition, creates) => {
+          const autoDefRepo = new YamlDefinitionRepository(
+            repoDir,
+            undefined,
+            repoContext.autoDefinitionsDir,
+            false,
+            repoContext.markDirty,
+          );
+          await (creates
+            ? autoDefRepo.saveCreated(type, definition)
+            : autoDefRepo.save(type, definition));
+          if (createsDefinition) {
+            created = {
+              modelType: type.normalized,
+              modelId: definition.id,
+            };
+          }
+        }
+        : undefined,
+      getDefinitionPath: isDirectExecution
+        ? (type, id, authored) => {
+          if (authored) {
+            return repoContext.definitionRepo.getPath(
+              type,
+              createDefinitionId(id),
+            );
+          }
+          return join(
+            repoContext.autoDefinitionsDir,
+            type.toDirectoryPath(),
+            `${id}.yaml`,
+          );
+        }
+        : undefined,
+      authorizeRunOnlyArgs: refuseRunOnlyArgs,
+      autoDefinitionsDir: isDirectExecution
+        ? repoContext.autoDefinitionsDir
+        : undefined,
+      orphansReconnectable: repoContext.commitLog === undefined,
+      datastoreUnchecked: () => datastoreUnchecked,
+      unreadableDefinitions: unreadableDefinitionsLookup(
+        repoContext.definitionRepo,
+        repoDir,
+      ),
+      refusedCreates: repoContext.refusedCreates,
+      findOrphanedOwners: isDirectExecution
+        ? orphanedOwnersFinder(
+          repoContext.definitionRepo,
+          repoContext.dataQueryService,
+        )
+        : undefined,
+      runTracker,
+      workflowRepo: repoContext.workflowRepo,
+      workflowRunRepo: repoContext.workflowRunRepo,
+    };
+
+    const timeoutMs = options.timeout
+      ? parseTimerDuration(options.timeout as string)
+      : undefined;
+    const abort = new AbortController();
+    const exitSuppress = suppressSyncExitOnSignal();
+    const shutdownHandle = registerShutdownHandler({
+      handler: () => abort.abort(),
+      forceExitOnRepeat: true,
+      stopsCatchUps: true,
+      dataWrites: processDataWrites,
+      beforeForceExit: releaseRegisteredLocks,
+    });
+    const baseLibCtx = libSwampContextForRepo(repoContext, {
+      signal: abort.signal,
+    });
+    const libCtx = timeoutMs !== undefined
+      ? baseLibCtx.withTimeout(timeoutMs)
+      : baseLibCtx;
+
+    // Pre-lookup for per-model lock acquisition (reads YAML — no lock needed)
+    let preResult = await findDefinitionByIdOrName(
+      repoContext.definitionRepo,
+      modelIdOrName,
+    );
+    // not in a copy whose catch-up waits for the lock: it may be new
+    if (!preResult) {
+      await catchUpDeferred(datastoreConfig);
+      preResult = await findDefinitionByIdOrName(
+        repoContext.definitionRepo,
+        modelIdOrName,
+      );
+    }
+    // a v2 cache that lacks the definition fetches it before the run
+    // would create one under a new id
+    if (!preResult && repoContext.recoverAutoDefinition) {
+      const directType = typeArg === undefined
+        ? undefined
+        : (await resolveDirectExecutionType(typeArg))?.modelDef.type;
+      preResult = await findDefinitionByIdOrNameRecovering(
+        repoContext.definitionRepo,
+        modelIdOrName,
+        repoContext.recoverAutoDefinition,
+        directType,
+        () => {
+          datastoreUnchecked = true;
+        },
+      );
+    }
+    // a v2 synced checkout publishes the definition a run creates, so
+    // another checkout finds it under the same id
+    createsDefinition = !preResult &&
+      repoContext.recoverAutoDefinition !== undefined;
+    let modelLocks: ModelLockResult | undefined;
+    // the definition the lock was taken for, which the run must execute
+    let lockedDefinitionId: string | undefined;
+    // set when a read or list run takes its model's lock only to publish
+    // what it wrote.
+    let publishModel: { modelType: string; modelId: string } | undefined;
+    const lockForRun = async (
+      run: Parameters<typeof assertOfflineRunAllowed>[1],
+    ): Promise<ModelLockResult> => {
+      const { modelType, modelId, behaviorName: name } = run;
+      const lockResult = await acquireModelLocks(
+        datastoreConfig,
+        [{ modelType, modelId, name }],
+        repoDir,
+        syncService,
+        repoContext.catalogStore,
+        undefined,
+        { repoContext },
+      );
+      // a lock that found serve unreachable may have put the checkout
+      // offline: judged again, as an offline command is from the start
+      try {
+        await assertOfflineRunAllowed(datastoreConfig, run);
+      } catch (error) {
+        await lockResult.release();
+        throw error;
+      }
+      if (lockResult.synced) repoContext.catalogStore.invalidate();
+      modelLocks = lockResult;
+      lockedDefinitionId = modelId;
+      // a lapsed lease at serve cancels the run, as a signal would; its
+      // cause names the lapse.
+      cancelOnLeaseLost(lockResult.leaseLost, abort);
+      return lockResult;
+    };
+    const lockResolved: ModelMethodRunDeps["lockResolved"] = async (
+      { modelType, modelId, name },
+    ) => {
+      if (modelLocks) return undefined;
+      const lockMode = await methodRunLockMode({
+        modelType,
+        methodName,
+        config: datastoreConfig,
+        syncService,
+        repoContext,
+        teamMode: writesThroughServe(datastoreConfig),
+      });
+      if (lockMode !== "run") return undefined;
+      const locks = await lockForRun({
+        modelType,
+        modelId,
+        behaviorName: name,
+        methodName,
+        methodKind: await methodKindOf(modelType, methodName),
+      });
+      return (fn) => runUnderModelLocks(locks, fn);
+    };
+    if (preResult) {
+      const model = {
+        modelType: preResult.type.normalized,
+        modelId: preResult.definition.id,
+      };
+      const offlineRun = {
+        ...model,
+        behaviorName: preResult.definition.name,
+        methodName,
+        methodKind: await methodKindOf(model.modelType, methodName),
+      };
+      const lockMode = await methodRunLockMode({
+        modelType: model.modelType,
+        methodName,
+        config: datastoreConfig,
+        syncService,
+        repoContext,
+        teamMode: writesThroughServe(datastoreConfig),
+      });
+      // only a lock answers with the catch-up; a run taking none reads
+      // a copy caught up first
+      if (lockMode !== "run") await catchUpDeferred(datastoreConfig);
+      // a serve-mode checkout working offline judges the run before it
+      // starts: one that changes things needs the behavior's lease.
+      await assertOfflineRunAllowed(datastoreConfig, offlineRun);
+      if (lockMode === "run") {
+        await lockForRun(offlineRun);
+      } else if (lockMode === "publish") {
+        if (
+          await pullModelsUnlocked(
+            datastoreConfig,
+            [model],
+            repoDir,
+            syncService,
+          )
+        ) {
+          repoContext.catalogStore.invalidate();
+        }
+        publishModel = model;
+      }
+    } else if (
+      typeArg !== undefined && writesThroughServe(datastoreConfig)
+    ) {
+      const directType = (await resolveDirectExecutionType(typeArg))
+        ?.modelDef.type.normalized;
+      if (directType !== undefined) {
+        await assertOfflineFirstRunAllowed(datastoreConfig, {
+          behaviorName: modelIdOrName,
+          methodName,
+          methodKind: await methodKindOf(directType, methodName),
+        });
+      }
+    }
+
+    const initiatedBy = await resolveCliInitiatedBy(
+      datastoreRootOf(datastoreConfig),
+    );
+
+    const inputSets: Record<string, unknown>[] = withDataInputs(
+      stdinItems
+        ? stdinItems.map((item) =>
+          Object.keys(cliInputs).length > 0 ? deepMerge(item, cliInputs) : item
+        )
+        : [cliInputs],
+      dataInputs,
+    );
+
+    // what each run wrote, for the locks' push to publish.
+    const written: WrittenVersion[] = [];
+    const writtenByRun: WrittenVersion[][] = inputSets.map(() => []);
+    let runIndex = 0;
+    let methodFailed = false;
+    const runDeps: typeof deps = {
+      ...deps,
+      lockResolved: preResult ? undefined : lockResolved,
+      // a context.runModel target is locked as a workflow step's is
+      nestedRunLock: workflowStepLockHook(
+        repoDir,
+        repoContext,
+        datastoreConfig,
+        syncService,
+      ),
+      onWrittenVersions: (versions, outcome) => {
+        for (const version of versions) {
+          written.push(version);
+          writtenByRun[runIndex]?.push(version);
+        }
+        if (outcome === "failed") methodFailed = true;
+      },
+    };
+    // the versions a read or list run's publish left on this host, which
+    // do not fail the run.
+    const unpublished: {
+      written: WrittenVersion;
+      reason: UnpublishedVersionView["reason"];
+    }[] = [];
+    const versionKey = (w: WrittenVersion) =>
+      JSON.stringify([w.modelType, w.modelId, w.dataName, w.version]);
+    const leaveUnpublished = (
+      model: { modelType: string; modelId: string },
+      reason: UnpublishedVersionView["reason"],
+    ) => {
+      const listed = new Set(
+        unpublished.map((u) => versionKey(u.written)),
+      );
+      for (const version of written) {
+        if (
+          version.modelType === model.modelType &&
+          version.modelId === model.modelId &&
+          !listed.has(versionKey(version))
+        ) {
+          unpublished.push({ written: version, reason });
+        }
+      }
+    };
+    const pushWritten = async (locks: ModelLockResult) => {
+      try {
+        await locks.pushWritten(written);
+      } catch (error) {
+        // A failed method run keeps its own error; the version it
+        // could not publish is logged instead.
+        if (
+          !methodFailed ||
+          !isUnpublishedDataError(error)
+        ) {
+          throw error;
+        }
+        if (error instanceof DataVersionConflictError) {
+          for (const version of error.versions) {
+            unpublished.push({ written: version, reason: "conflict" });
+          }
+        }
+        publishLogger.error("{message}", { message: error.message });
+      }
+    };
+    const publishTo = publishModel;
+    // Set once every input set ran and succeeded: only then does a
+    // failed publish fail the command; otherwise it is logged.
+    let runSucceeded = false;
+    const publishFailed = (error: unknown): UserError | undefined => {
+      if (!runSucceeded) {
+        publishLogger.error(
+          "This run's data was not published to the datastore: {error}",
+          {
+            error: error instanceof Error ? error.message : String(error),
+          },
+        );
+        return undefined;
+      }
+      // A typed error (a lock timeout, an unpublished version) keeps
+      // its own code and exit status, as on a mutating run's push.
+      if (error instanceof UserError) {
+        publishLogger.error(
+          "This run's data was not published to the datastore",
+        );
+        return error;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return new UserError(
+        `This run's data was not published to the datastore ` +
+          `(${message.replace(/\.$/, "")}). It is on this host only; ` +
+          `run the method again to write and publish it.`,
+        "datastore_publish_failed",
+      );
+    };
+    // in JSON mode a read or list run's result waits for its publish, so
+    // it can name the versions left unpublished.
+    const holdResults = ctx.outputMode === "json" &&
+      publishTo !== undefined;
+    const heldResults: {
+      render: (run: ModelMethodRunView) => void | Promise<void>;
+      run: ModelMethodRunView;
+      runIndex: number;
+    }[] = [];
+    const renderHeldResults = async () => {
+      for (const held of heldResults.splice(0)) {
+        const own = new Set(writtenByRun[held.runIndex].map(versionKey));
+        const versions: UnpublishedVersionView[] = unpublished
+          .filter((u) => own.has(versionKey(u.written)))
+          .map((u) => ({
+            dataName: u.written.dataName,
+            version: u.written.version,
+            reason: u.reason,
+          }));
+        await held.render(
+          versions.length > 0
+            ? { ...held.run, unpublishedVersions: versions }
+            : held.run,
+        );
+      }
+    };
+    const warnCreatedUnpublished = (
+      target: { modelType: string; modelId: string },
+      error: unknown,
+    ) =>
+      publishLogger.warn(
+        "The definition this run created ({model}) and its data were not published to the datastore, so they stay on this host until the next run of it publishes them: {error}",
+        {
+          model: `${target.modelType}/${target.modelId}`,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+    const pushUnderLock = async (locks: ModelLockResult) => {
+      try {
+        await pushWritten(locks);
+      } catch (error) {
+        if (created && !(error instanceof ModelLockLostError)) {
+          return warnCreatedUnpublished(created, error);
+        }
+        // a run that failed keeps its own exit, and a lease lapse
+        // that stopped it is thrown once the root has ended
+        if (runSucceeded || isUnpublishedDataError(error)) throw error;
+        publishLogger.error(
+          "This run's data was not published to the datastore: {error}",
+          {
+            error: error instanceof Error ? error.message : String(error),
+          },
+        );
+      }
+    };
+    const lockedAtStart = modelLocks;
+    const finished = await runCommandInRootUnit(
+      repoContext,
+      {
+        // progress streams in log mode; the result waits for the commit.
+        output: ctx.outputMode === "log" ? "live-until-outcome" : "held",
+        push: lockedAtStart
+          ? () => pushUnderLock(lockedAtStart)
+          : publishTo || preResult === null
+          ? async () => {
+            if (modelLocks) return await pushUnderLock(modelLocks);
+            const target = publishTo ?? created;
+            if (target === undefined) return;
+            if (written.length === 0 && target !== created) return;
+            try {
+              // never waits on a writer: when another run holds the lock,
+              // the next run that takes it on this host publishes what
+              // this one wrote.
+              const publishLocks = await acquirePublishLocksOrDefer(
+                datastoreConfig,
+                target,
+                written,
+                repoDir,
+                syncService,
+                repoContext.catalogStore,
+                { repoContext },
+              );
+              if (publishLocks === undefined) {
+                publishLogger.info(
+                  "Behavior {model} is locked by another run, so this run's data will be published by the next run that locks it on this host",
+                  {
+                    model: `${target.modelType}/${target.modelId}`,
+                  },
+                );
+                leaveUnpublished(target, "deferred");
+                return;
+              }
+              try {
+                await pushWritten(publishLocks);
+              } finally {
+                try {
+                  await publishLocks.release();
+                } catch (releaseError) {
+                  publishLogger.warn("Failed to release locks: {error}", {
+                    error: releaseError instanceof Error
+                      ? releaseError.message
+                      : String(releaseError),
+                  });
+                }
+              }
+            } catch (error) {
+              // a run that changed things must not be told to run again:
+              // the next run of the behavior takes its lock and pushes
+              if (publishTo === undefined) {
+                warnCreatedUnpublished(target, error);
+                return;
+              }
+              // Another clone wrote the same version while this run was
+              // unlocked; the work is done, so a read or list run does
+              // not fail over it.
+              let cause: unknown = error;
+              if (error instanceof DataVersionConflictError) {
+                publishLogger.warn(
+                  "Another swamp process wrote {versions} of behavior {model} while this run was running: the datastore keeps that copy, and this host now holds it in place of this run's",
+                  {
+                    versions: error.versions.map((v) =>
+                      `${v.dataName} version ${v.version}`
+                    ).join(", "),
+                    model: `${target.modelType}/${target.modelId}`,
+                  },
+                );
+                for (const version of error.versions) {
+                  unpublished.push({
+                    written: version,
+                    reason: "conflict",
+                  });
+                }
+                if (error.publishFailure === undefined) return;
+                // The rest was not published either: that failure
+                // decides the run, as it would without the conflict.
+                cause = error.publishFailure;
+              }
+              // A refusal of the credentials degrades: data stays on this
+              // host and no version is recorded for a later lock. An
+              // unreachable datastore still fails.
+              if (isDatastoreAuthorizationError(cause)) {
+                publishLogger.warn(
+                  "The datastore refused this host's credentials, so this run's data was not published to it and stays on this host only; a read or list run publishes what it writes, so its credentials must be able to read and write the behavior's data on the datastore: {error}",
+                  {
+                    error: cause instanceof Error
+                      ? cause.message
+                      : String(cause),
+                  },
+                );
+                leaveUnpublished(target, "unauthorized");
+                return;
+              }
+              const failure = publishFailed(cause);
+              if (failure !== undefined) throw failure;
+            }
+          }
+          : undefined,
+        release: async () => await modelLocks?.release(),
+        releaseWithEnd: () => modelLocks?.releasableLease(),
+        onCleanupError: (releaseError) => {
+          publishLogger.warn(
+            "Failed to release locks during cleanup: {error}",
+            {
+              error: releaseError instanceof Error
+                ? releaseError.message
+                : String(releaseError),
+            },
+          );
+        },
+      },
+      async () => {
+        try {
+          for (let i = 0; i < inputSets.length; i++) {
+            runIndex = i;
+            if (inputSets.length > 1) {
+              ctx.logger
+                .info`Running method ${methodName} [${
+                i + 1
+              }/${inputSets.length}]`;
+            }
+
+            const renderer = createRenderer(
+              ctx.outputMode,
+              {
+                modelName: modelIdOrName,
+                methodName,
+                localOutput: true,
+                quiet: ctx.verbosity === "quiet",
+                verbose: ctx.verbosity === "verbose",
+                surface,
+                inputsReplayed: evaluationCheck?.stands,
+              },
+            );
+
+            const rendered = renderer.handlers();
+            const handlers = holdFromOutcome({
+              ...rendered,
+              model_resolved: (
+                e: Extract<
+                  ModelMethodRunEvent,
+                  { kind: "model_resolved" }
+                >,
+              ) => {
+                noteInvocationModelType(e.modelType);
+                return rendered.model_resolved(e);
+              },
+            });
+            let heldFailed = false;
+            await runAsLocalCaller(
+              {
+                repoDir,
+                repoContext,
+                datastoreConfig,
+                datastoreResolver,
+              },
+              () =>
+                runUnderModelLocks(modelLocks, () =>
+                  consumeStream(
+                    modelMethodRun(libCtx, runDeps, {
+                      modelIdOrName,
+                      ...(lockedDefinitionId === undefined
+                        ? {}
+                        : { lockedDefinitionId }),
+                      methodName,
+                      inputs: inputSets[i],
+                      literalInputs: options.literalInputs === true,
+                      ...(dataInputs.keys.length > 0
+                        ? {
+                          dataInputPaths: dataInputs.keys.map(
+                            dottedKeyPath,
+                          ),
+                        }
+                        : {}),
+                      lastEvaluated,
+                      typeArg,
+                      definitionName,
+                      definitionTags,
+                      runtimeTags,
+                      skipCheckNames: options.skipCheck as
+                        | string[]
+                        | undefined,
+                      skipCheckLabels: options.skipCheckLabel as
+                        | string[]
+                        | undefined,
+                      skipAllChecks: options.skipChecks as
+                        | boolean
+                        | undefined,
+                      skipReportNames: options.skipReport as
+                        | string[]
+                        | undefined,
+                      skipReportLabels: options.skipReportLabel as
+                        | string[]
+                        | undefined,
+                      skipAllReports: options.skipReports as
+                        | boolean
+                        | undefined,
+                      reportNames: options.report as string[] | undefined,
+                      reportLabels: options.reportLabel as
+                        | string[]
+                        | undefined,
+                      swampSha: GIT_SHA || undefined,
+                      autoGc,
+                      traceparent: resolveTraceparent(
+                        options.traceparent as string | undefined,
+                      ),
+                      tracestate: resolveTracestate(
+                        options.tracestate as string | undefined,
+                      ),
+                      initiatedBy,
+                    }),
+                    holdResults
+                      ? {
+                        ...handlers,
+                        completed: (e) => {
+                          if (e.run.status === "failed") {
+                            heldFailed = true;
+                          }
+                          heldResults.push({
+                            render: (run) => handlers.completed({ ...e, run }),
+                            run: e.run,
+                            runIndex: i,
+                          });
+                        },
+                      }
+                      : handlers,
+                  )),
+            );
+
+            if (abort.signal.aborted) {
+              Deno.exitCode = 1;
+              return false;
+            }
+
+            if (renderer.runFailed() || heldFailed) {
+              Deno.exitCode = 1;
+              return false;
+            }
+          }
+          runSucceeded = true;
+          return true;
+        } catch (error) {
+          if (error instanceof UserError) {
+            throw error;
+          }
+          const message = error instanceof Error
+            ? messageFor(error, surface)
+            : String(error);
+          throw new UserError(`Method execution failed: ${message}`);
+        } finally {
+          shutdownHandle.dispose();
+          exitSuppress.dispose();
+        }
+      },
+    ).catch((error) => {
+      // the method ran before its commit failed.
+      throw error instanceof CommitUnreachableError
+        ? error.afterStepsRan()
+        : error;
+    })
+      // a held JSON result names what the publish left unpublished;
+      // rendered whichever way the root ended, and a render failure never
+      // replaces the error the command is already failing with.
+      .then(
+        async (value) => {
+          await renderHeldResults();
+          return value;
+        },
+        async (error) => {
+          try {
+            await renderHeldResults();
+          } catch (renderError) {
+            publishLogger.warn(
+              "Failed to render the run's result: {error}",
+              {
+                error: renderError instanceof Error
+                  ? renderError.message
+                  : String(renderError),
+              },
+            );
+          }
+          throw error;
+        },
+      );
+    // a run the lapse stopped exits as the lapse, once its root committed;
+    // one that finished first keeps its own exit
+    const lapsed = modelLocks?.leaseLost?.reason;
+    if (isLockLapse(lapsed) && Deno.exitCode === 1) {
+      throw lapsed;
+    }
+    if (!finished) return;
+    if (
+      !Deno.exitCode &&
+      isGuidedFlowEnabled((name) => Deno.env.get(name))
+    ) {
+      await showNextStepOnce("behavior_run", {
+        interactive: Deno.stdout.isTerminal(),
+        logMode: ctx.outputMode === "log",
+        quiet: ctx.verbosity === "quiet",
+      });
+    }
+
+    ctx.logger.debug("Method run command completed");
+  } finally {
+    runTracker.close();
+  }
+}
 
 async function runMethodViaServer(
   server: string,
