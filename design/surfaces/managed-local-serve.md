@@ -228,7 +228,9 @@ fires.
   needs a serve of its own.
 - A factory stage that is cut off on one computer and goes on from another can
   end at `needs_attention`. Its lease cannot tell from there whether the first
-  computer still works on it, and would rather ask a person than pay twice.
+  computer still works on it, and would rather ask a person than pay twice. The
+  stage starts again once the claim's `minutes` are over, or after a person
+  releases it.
 - A serve that leads a shared datastore next starts stages for moves of the last
   15 minutes only.
 - A secret in a `local_encryption` vault stays on the computer that wrote it, so

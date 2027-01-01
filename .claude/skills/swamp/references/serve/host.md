@@ -104,7 +104,9 @@ swamp serve local down     # wait for running work, then stop; --force cuts it o
   or a gcloud login in the home folder needs no line.
 - To move the work to another computer, use plain `down` there first. A factory
   stage that was cut off may wait for a person on the next computer, since
-  nobody can tell from there whether it still runs.
+  nobody can tell from there whether it still runs. Once the user is sure it
+  does not, run the stage lease's `release` (its `subject` and `turn` are in
+  `lease-main`), then send the item on.
 - It serves this computer only. Other clones here can use it with `--server`;
   people on other computers need a team's serve.
 - It needs a behavior type with a lifecycle (no item has to exist yet), and a
