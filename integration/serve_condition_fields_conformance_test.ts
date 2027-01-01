@@ -244,6 +244,7 @@ const CATEGORIES: Record<string, Category> = {
 
   "model.create": "create",
   "workflow.create": "create",
+  "workflow.create_from_draft": "create",
 };
 
 Deno.test("serve condition-fields conformance: every request type is classified", () => {
@@ -450,6 +451,18 @@ Deno.test("serve condition-fields conformance: kind-level checks and creates are
         ["vault.type.search", {}],
         ["vault.search", {}],
         ["workflow.create", { name: "new-flow" }],
+        ["workflow.create_from_draft", {
+          name: "drafted-flow",
+          workflow: {
+            jobs: [{
+              name: "main",
+              steps: [{
+                name: "ask",
+                task: { type: "manual_approval", prompt: "Go on?" },
+              }],
+            }],
+          },
+        }],
         ["model.create", {
           typeArg: f.repo.modelType.normalized,
           name: "new-model",
@@ -484,6 +497,18 @@ Deno.test("serve condition-fields conformance: an unguarded tag deny fails close
     for (
       const [type, payload] of [
         ["workflow.create", { name: "new-flow" }],
+        ["workflow.create_from_draft", {
+          name: "drafted-flow",
+          workflow: {
+            jobs: [{
+              name: "main",
+              steps: [{
+                name: "ask",
+                task: { type: "manual_approval", prompt: "Go on?" },
+              }],
+            }],
+          },
+        }],
         ["model.create", {
           typeArg: f.repo.modelType.normalized,
           name: "new-model",

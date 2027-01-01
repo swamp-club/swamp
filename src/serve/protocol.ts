@@ -103,6 +103,9 @@ export const SERVE_CAPABILITY_DATA_MODEL_TYPE = "data-model-type";
 /** sets tags on a behavior that model.create or a direct run creates */
 export const SERVE_CAPABILITY_DEFINITION_TAGS = "definition-tags";
 
+/** answers workflow.create_from_draft */
+export const SERVE_CAPABILITY_WORKFLOW_DRAFTS = "workflow-drafts";
+
 /** the HTTP route for client reads too large for a WebSocket frame */
 export const SERVE_REQUEST_PATH = "/api/v1/request";
 
@@ -1155,6 +1158,16 @@ export interface WorkflowCreatePayload {
   name: string;
 }
 
+/**
+ * a request of its own: an older serve would drop a field of workflow.create
+ * and save the example workflow
+ */
+export interface WorkflowCreateFromDraftPayload {
+  /** wins over the name in the workflow */
+  name: string;
+  workflow: Record<string, unknown>;
+}
+
 export interface WorkflowDeletePayload {
   workflowIdOrName: string;
 }
@@ -1666,6 +1679,11 @@ export type ServerRequest =
     payload?: ModelTypeSearchPayload;
   }
   | { type: "workflow.create"; id: string; payload: WorkflowCreatePayload }
+  | {
+    type: "workflow.create_from_draft";
+    id: string;
+    payload: WorkflowCreateFromDraftPayload;
+  }
   | { type: "workflow.delete"; id: string; payload: WorkflowDeletePayload }
   | { type: "workflow.edit"; id: string; payload: WorkflowEditPayload }
   | {
@@ -3426,6 +3444,11 @@ export type ServerMessage =
     payload: ModelTypeSearchResponse;
   }
   | { type: "workflow.create"; id: string; payload: WorkflowCreateResponse }
+  | {
+    type: "workflow.create_from_draft";
+    id: string;
+    payload: WorkflowCreateResponse;
+  }
   | { type: "workflow.delete"; id: string; payload: WorkflowDeleteResponse }
   | {
     type: "workflow.delete.part";

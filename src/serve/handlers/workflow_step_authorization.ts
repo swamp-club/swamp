@@ -27,7 +27,7 @@ import type { AccessResource } from "../../domain/access/access_decision_service
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { expressionsAddedByEdit } from "../../domain/expressions/expression_references.ts";
-import type { Workflow } from "../../domain/workflows/workflow.ts";
+import { Workflow } from "../../domain/workflows/workflow.ts";
 import {
   analyzeWorkflowExpressions,
   changedStepTargets,
@@ -307,6 +307,16 @@ function normalizedType(typeArg: string): string {
   } catch {
     return typeArg;
   }
+}
+
+/** an edit from a workflow with no steps: every step and expression is added */
+export function authorizeNewWorkflow(
+  authority: RequestAuthority,
+  ctx: ConnectionContext,
+  workflow: Workflow,
+): Promise<string | undefined> {
+  const empty = Workflow.create({ id: workflow.id, name: workflow.name });
+  return authorizeWorkflowEdit(authority, ctx, empty, workflow);
 }
 
 /**

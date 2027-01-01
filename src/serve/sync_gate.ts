@@ -116,6 +116,7 @@ export const SYNC_GATED_REQUESTS: ReadonlySet<string> = new Set([
   "worker.token.rotate",
   "workflow.approve",
   "workflow.create",
+  "workflow.create_from_draft",
   "workflow.delete",
   "workflow.edit",
   "workflow.recover",

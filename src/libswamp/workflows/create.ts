@@ -33,7 +33,7 @@ import { listBrokenWorkflows, workflowsDirFor } from "./broken_workflow.ts";
 import type { LibSwampContext } from "../context.ts";
 import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
-import { alreadyExists, validationFailed } from "../errors.ts";
+import { alreadyExists, forbidden, validationFailed } from "../errors.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 export interface WorkflowCreateStepData {
@@ -62,6 +62,10 @@ export type WorkflowCreateEvent =
 
 export interface WorkflowCreateInput {
   name: string;
+  /** saved as it is, in place of the example; from workflowOfDraft */
+  drafted?: Workflow;
+  /** asked once the name is known to be free; false saves nothing */
+  authorizeDrafted?: (workflow: Workflow) => Promise<boolean>;
   /**
    * The principal that sent the request, as `kind:id`. It is recorded on the
    * span as `auth.principal.id` and is never used to authorize the create.
@@ -95,6 +99,22 @@ export function createWorkflowCreateDeps(
   };
 }
 
+function exampleWorkflow(name: string): Workflow {
+  // Create workflow with a default job (schema requires at least one job)
+  const defaultJob = Job.create({
+    name: "main",
+    description: "Main job (edit or replace)",
+    steps: [
+      Step.create({
+        name: "example",
+        description: "Example step (edit or replace)",
+        task: StepTask.model("example-behavior", "run"),
+      }),
+    ],
+  });
+  return Workflow.create({ name, jobs: [defaultJob] });
+}
+
 function nameTaken(name: string): SwampError {
   return {
     ...alreadyExists("Workflow", name),
@@ -120,6 +140,17 @@ export async function* workflowCreate(
         yield { kind: "creating" };
 
         ctx.logger.debug`Creating workflow: name=${input.name}`;
+
+        const { drafted } = input;
+        if (drafted !== undefined && drafted.name !== input.name) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              `The drafted workflow is named '${drafted.name}', not '${input.name}'`,
+            ),
+          };
+          return;
+        }
 
         const nameViolation = workflowNameViolation(input.name);
         if (nameViolation) {
@@ -147,23 +178,18 @@ export async function* workflowCreate(
           return;
         }
 
-        // Create workflow with a default job (schema requires at least one job)
-        const defaultJob = Job.create({
-          name: "main",
-          description: "Main job (edit or replace)",
-          steps: [
-            Step.create({
-              name: "example",
-              description: "Example step (edit or replace)",
-              task: StepTask.model("example-behavior", "run"),
-            }),
-          ],
-        });
+        if (
+          drafted !== undefined && input.authorizeDrafted !== undefined &&
+          !await input.authorizeDrafted(drafted)
+        ) {
+          yield {
+            kind: "error",
+            error: forbidden(`Not allowed to create workflow '${input.name}'`),
+          };
+          return;
+        }
 
-        const workflow = Workflow.create({
-          name: input.name,
-          jobs: [defaultJob],
-        });
+        const workflow = drafted ?? exampleWorkflow(input.name);
 
         try {
           await deps.save(workflow);

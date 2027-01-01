@@ -100,7 +100,10 @@ import {
   retagResources,
   vaultAccessResource,
 } from "./handlers/shared.ts";
-import { authorizeWorkflowEdit } from "./handlers/workflow_step_authorization.ts";
+import {
+  authorizeNewWorkflow,
+  authorizeWorkflowEdit,
+} from "./handlers/workflow_step_authorization.ts";
 import {
   checkRunRecord,
   checkRunSnapshot,
@@ -959,15 +962,10 @@ async function checkWorkflowDefinition(
       return refused(op, `not authorized to tag workflow:${tagged.name}`);
     }
   }
-  // a new workflow is an edit from one with no steps: every step and expression
-  // it holds is added
-  const base = before ?? Workflow.create({ id: after.id, name: after.name });
-  const steps = await authorizeWorkflowEdit(
-    authority,
-    context.deps.ctx,
-    base,
-    after,
-  );
+  const steps =
+    await (before === undefined
+      ? authorizeNewWorkflow(authority, context.deps.ctx, after)
+      : authorizeWorkflowEdit(authority, context.deps.ctx, before, after));
   return steps === undefined ? undefined : refused(op, steps);
 }
 
