@@ -51,6 +51,8 @@ class World {
   runs: LocalRun[] = [];
   /** how many looks a suspended serve is still draining */
   drains = 2;
+  /** what the host leaves a suspended serve in */
+  endsAs: "stopped" | "failed" = "stopped";
   /** when the running work ends, and when more begins */
   endsAt = 2_000;
   moreAt = Infinity;
@@ -87,7 +89,7 @@ class World {
       suspendOffline: () => suspend("suspend-offline"),
       status: () =>
         Promise.resolve({
-          state: this.drains-- > 0 ? "ready" : "stopped",
+          state: this.drains-- > 0 ? "ready" : this.endsAs,
           wanted: "suspended",
           restarts: 0,
           reason: null,
@@ -191,6 +193,14 @@ Deno.test("runLocalDown: removes a service up installed only when no other repo 
     });
     assertEquals(world.did.includes("remove-service"), !otherRepoServed);
   }
+});
+
+Deno.test("runLocalDown: a serve its host gave up on is down at once", async () => {
+  const world = new World();
+  world.endsAs = "failed";
+  world.drains = 0;
+  assertEquals(await world.down(), DOWN);
+  assertEquals(world.clock, 0);
 });
 
 Deno.test("runLocalDown: told to leave the login service, it still unmarks the repo", async () => {

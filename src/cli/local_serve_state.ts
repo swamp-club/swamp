@@ -135,7 +135,9 @@ export function createLocalDownDeps(repoDir: string): LocalDownDeps {
       } catch (error) {
         // stopping must not need the datastore's sign-in
         logger
-          .warn`Runs that were cut off are not listed, since the datastore could not be read: ${error}`;
+          .warn`Runs that were cut off are not listed, since the datastore could not be read: ${
+          error instanceof Error ? error.message : String(error)
+        }`;
         return [];
       }
     },
