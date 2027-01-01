@@ -124,3 +124,12 @@ Deno.test("reviewWorkflowDraft: notices a schedule, a signal, guidance and a tar
   assertEquals(codes(chosen), ["computed_run"]);
   assertEquals(chosen.runs[0].computed, true);
 });
+
+Deno.test("reviewWorkflowDraft: a notice names the job and step, whatever is in their names", () => {
+  const { notices } = review([{
+    ...reads,
+    name: 'a "b"]].x',
+    task: { ...reads.task, inputs: { key: '${{ vault.get("v", "k") }}' } },
+  }]);
+  assertEquals(notices[0].at, ['main / a "b"]].x: task.inputs.key']);
+});

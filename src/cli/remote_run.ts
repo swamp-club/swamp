@@ -56,6 +56,7 @@ import {
   SERVE_CAPABILITY_GATE_ATTEMPT,
   SERVE_CAPABILITY_RUN_GC_WORKFLOW,
   SERVE_CAPABILITY_SIGNAL_SCOPE,
+  SERVE_CAPABILITY_WORKFLOW_DRAFTS,
   SERVE_REQUEST_PATH,
   type ServerMessage,
   USE_WEBSOCKET_CODE,
@@ -742,6 +743,25 @@ export async function requireDefinitionTags(
     throw new UserError(
       `The server (swamp ${version.version}) can't set tags on a behavior it creates, so it would create an untagged one. Nothing was sent. Upgrade swamp serve, or create it without tags and add them with swamp behavior edit.`,
       "definition_tags_unsupported",
+    );
+  }
+}
+
+/** asked of the leader, which saves it, before the method that drafts it runs */
+export async function requireWorkflowDrafts(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_WORKFLOW_DRAFTS)) {
+    throw new UserError(
+      `The server (swamp ${version.version}) can't create a workflow from a draft. Nothing was run. Upgrade swamp serve.`,
+      "unsupported_by_server",
     );
   }
 }

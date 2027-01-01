@@ -59,7 +59,10 @@ export interface WorkflowDraftReview {
 
 /** swamp's own reading of a draft, which the method that wrote it can't change */
 export function reviewWorkflowDraft(workflow: Workflow): WorkflowDraftReview {
-  const expressions = analyzeWorkflowExpressions(workflow);
+  const expressions = analyzeWorkflowExpressions(workflow).map((e) => ({
+    ...e,
+    paths: e.paths.map(readablePath),
+  }));
   const runs: WorkflowDraftRun[] = [
     ...stepRuns(workflow),
     ...expressions.flatMap(({ paths, references }) =>
@@ -123,6 +126,19 @@ export function reviewWorkflowDraft(workflow: Workflow): WorkflowDraftReview {
     pathsOf(expressions.filter((e) => e.references.unanalyzable)),
   );
   return { runs, notices };
+}
+
+const NAMED = String.raw`\[(\["(?:[^"\\]|\\.)*",\d+\])\]`;
+const JOB_PATH = new RegExp(`^jobs${NAMED}(?:\\.steps${NAMED})?\\.?`);
+
+/** `main / look: task.inputs.key`, from jobs and steps by name and position */
+function readablePath(path: string): string {
+  const match = JOB_PATH.exec(path);
+  if (!match) return path;
+  const names = match.slice(1).filter((named) => named !== undefined)
+    .map((named) => String(JSON.parse(named)[0]));
+  return [names.join(" / "), path.slice(match[0].length)]
+    .filter((part) => part !== "").join(": ");
 }
 
 /** an assert's raw text is the bare expression */

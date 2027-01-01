@@ -64,6 +64,30 @@ export function escapeControlCharactersInText(value: string): string {
   );
 }
 
+// controls, and what prints nothing, reorders text or ends a line
+const EVERY_HIDDEN_CHARACTER =
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
+
+/** for text that a person approves: whatever they can't see is shown escaped */
+export function escapeHiddenCharacters(value: string): string {
+  return value.replace(EVERY_HIDDEN_CHARACTER, escapeHiddenCharacter);
+}
+
+/** the same for text across lines, where newline and tab stay */
+export function escapeHiddenCharactersInText(value: string): string {
+  return value.replace(
+    EVERY_HIDDEN_CHARACTER,
+    (c) => c === "\n" || c === "\t" ? c : escapeHiddenCharacter(c),
+  );
+}
+
+function escapeHiddenCharacter(character: string): string {
+  const code = character.codePointAt(0) ?? 0;
+  return code <= 0xff
+    ? escapeControlCharacter(character)
+    : `\\u{${code.toString(16)}}`;
+}
+
 // whole CSI and string sequences, then two-byte escapes and lone controls
 const NOT_TEXT = new RegExp(
   "(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]" +
