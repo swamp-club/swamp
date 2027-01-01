@@ -127,6 +127,8 @@ const logger = getLogger(["swamp", "cli", "remote-run"]);
 
 const remoteRunState = processRuntimeSlot<{
   cachedMarkerServerAddress: string | undefined;
+  /** the serve swamp serve local up runs for this repo; never a datastore upstream */
+  localServeAddress: string | undefined;
   /**
    * off for a command that runs locally with serve as its v3 datastore's
    * upstream: only an explicit --server then runs it remotely
@@ -142,6 +144,7 @@ const remoteRunState = processRuntimeSlot<{
   reattachBudgetMsForTesting: number | undefined;
 }>(() => ({
   cachedMarkerServerAddress: undefined,
+  localServeAddress: undefined,
   implicitServeRouting: true,
   remoteIndicatorSilent: false,
   jsonOutput: false,
@@ -164,6 +167,11 @@ export function resetMarkerServerAddress(): void {
   remoteRunState().cachedMarkerServerAddress = undefined;
 }
 
+/** set only for a command nothing else names a server for */
+export function setLocalServeAddress(value: string | undefined): void {
+  remoteRunState().localServeAddress = value;
+}
+
 export function setImplicitServeRouting(on: boolean): void {
   remoteRunState().implicitServeRouting = on;
 }
@@ -172,11 +180,7 @@ export function resetImplicitServeRouting(): void {
   remoteRunState().implicitServeRouting = true;
 }
 
-/**
- * precedence: flag > --profile > SWAMP_SERVE_URL > SWAMP_SERVER_URL >
- * SWAMP_PROFILE > .swamp.yaml serverAddress; only the flag counts for a
- * command running locally with serve as its datastore upstream
- */
+/** the first set of: flag, --profile, SWAMP_SERVE_URL, SWAMP_SERVER_URL, SWAMP_PROFILE, serverAddress, local serve */
 export function resolveServeUrl(
   flagValue: string | undefined,
   markerValue?: string,
@@ -184,12 +188,13 @@ export function resolveServeUrl(
   if (flagValue !== undefined) return flagValue;
   return remoteRunState().implicitServeRouting
     ? implicitServeUrl(markerValue)
-    : undefined;
+    : remoteRunState().localServeAddress;
 }
 
 export function implicitServeUrl(markerValue?: string): string | undefined {
   return routedServeAddress() ?? markerValue ??
-    remoteRunState().cachedMarkerServerAddress;
+    remoteRunState().cachedMarkerServerAddress ??
+    remoteRunState().localServeAddress;
 }
 
 /**

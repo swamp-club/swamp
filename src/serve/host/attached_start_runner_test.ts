@@ -165,6 +165,7 @@ class World {
       remove: () => Promise.resolve(),
     };
     return {
+      command: "swamp serve --via-host",
       stateDir: "/state",
       version: this.version,
       readHostRecord: () => Promise.resolve(this.host),

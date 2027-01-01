@@ -289,6 +289,11 @@ export class LifecycleTriggerService {
     await this.tick();
   }
 
+  /** the types with triggers at its last look; null until the first one after taking the lead */
+  get watchedTypes(): ReadonlySet<string> | null {
+    return this.#built ? this.#declarations.types : null;
+  }
+
   /** a transition this serve recorded: the behavior is observed on the next tick */
   noteTransition({ type, modelId }: RecordedTransition): void {
     if (this.#marked.has(modelId)) return;

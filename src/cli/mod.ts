@@ -98,10 +98,13 @@ import {
 } from "./context.ts";
 import { registerCompletionTypes } from "./completion_types.ts";
 import { isTransientError } from "../infrastructure/persistence/io_errors.ts";
+import { localServeCommandRule } from "./local_serve_commands.ts";
 import {
+  implicitServeUrl,
   profileRoutesPastUpstream,
   setCheckoutNamespace,
   setImplicitServeRouting,
+  setLocalServeAddress,
   setMarkerServerAddress,
   setRemoteIndicatorMode,
 } from "./remote_run.ts";
@@ -3020,6 +3023,28 @@ async function runInvocation(
   // a v3 checkout written through serve runs its data-plane commands here with
   // serve as upstream: only an explicit --server sends them to serve
   setImplicitServeRouting(!runsLocallyWithServeUpstream(marker, commandInfo));
+  // a repo at another datastore than its own .swamp.yaml names is not the one served
+  if (
+    !hookMode && marker !== null && startupRepoDir !== undefined &&
+    startupRepo.kind === "current" &&
+    !commandInfo.optionKeys.includes("--server") &&
+    !isCrossWorkspaceSearch(commandInfo) &&
+    !Deno.env.get("SWAMP_DATASTORE") && implicitServeUrl() === undefined
+  ) {
+    const rule =
+      localServeCommandRule(noticeCommandPath, commandInfo.optionKeys) ??
+        "here";
+    if (rule !== "here") {
+      const routing = await import("./local_serve_routing.ts");
+      setLocalServeAddress(
+        await routing.localServeAddress(
+          startupRepoDir,
+          rule,
+          routing.createLocalServeRoutingDeps(),
+        ),
+      );
+    }
+  }
 
   // see resolveSourceBaseDirs and expandSourcePaths for where sources resolve
   let resolvedSources: ResolvedSourceDirs[] = [];

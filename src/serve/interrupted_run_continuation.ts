@@ -235,10 +235,11 @@ async function candidatesOf(
   return found;
 }
 
-async function verdictFor(
-  ctx: ConnectionContext,
+export async function verdictFor(
+  ctx: Pick<ConnectionContext, "repoContext">,
   run: WorkflowRun,
   workflowId: WorkflowId,
+  fanOutPoolAvailable = getWorkerPoolReader() !== null,
 ): Promise<AutoContinuationVerdict> {
   const workflowRepo = ctx.repoContext.workflowRepo;
   const workflow = await workflowRepo.findById(workflowId);
@@ -246,7 +247,7 @@ async function verdictFor(
     workflow?.name === run.workflowName ? workflow : null,
     run,
     {
-      fanOutPoolAvailable: getWorkerPoolReader() !== null,
+      fanOutPoolAvailable,
       cancelRequestedAt: async (subject) => {
         const intent = await ctx.repoContext.continuationClaims?.store
           .findCancel(subject.id);

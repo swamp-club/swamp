@@ -22,6 +22,7 @@ import { detachedHostEnv } from "../../serve/host/detached_host_env.ts";
 import { Command } from "@cliffy/command";
 import type { Logger } from "@logtape/logtape";
 import { join, resolve } from "@std/path";
+import { hostSignIns } from "../host_sign_ins.ts";
 import { createContext, type GlobalOptions } from "../context.ts";
 import {
   getSwampConfigDir,
@@ -144,14 +145,20 @@ export async function runServeHost(
     configDir,
   });
   const configuredParent = hostConfiguredParent(configDir);
+  const signIns = hostSignIns({
+    config,
+    childEnv,
+    cwd: swampHome,
+    logger,
+  });
   const host = await startServeHost({
     config,
     processPort: DENO_SERVE_PROCESS_PORT,
     childEnv,
     workspaceStore,
     configuredParent,
-    rootWorkspace: () =>
-      resolveRootWorkspace({
+    rootWorkspace: async () => {
+      const root = await resolveRootWorkspace({
         stateDir: config.stateDir,
         store: workspaceStore,
         configSource: config.source,
@@ -160,7 +167,11 @@ export async function runServeHost(
           configuredParent,
         }),
         creator: childRootWorkspaceCreator({ env: childEnv, cwd: swampHome }),
-      }),
+      });
+      // before the root's serve holds its data, where even an ended sign-in can be made anew
+      await signIns.repair(root.folder);
+      return root;
+    },
     onWorkspaceChange: (change) => renderer.workspacesChanged(change),
     pinnedDirs,
     startedBy,
@@ -190,11 +201,17 @@ export async function runServeHost(
     rootWorkspace: host.rootWorkspace?.name ?? null,
     workspaces: host.workspaces.length,
   });
-  const reason = await serveUntilStopped(
-    host,
-    PROCESS_STOP_SIGNALS,
-    startedBy === "detached" ? relayGone() : undefined,
-  );
+  const stopRenewal = signIns.start(host.rootWorkspace?.folder ?? null);
+  let reason: HostShutdownReason;
+  try {
+    reason = await serveUntilStopped(
+      host,
+      PROCESS_STOP_SIGNALS,
+      startedBy === "detached" ? relayGone() : undefined,
+    );
+  } finally {
+    await stopRenewal();
+  }
   if (reason === "lost") {
     throw new UserError(
       "The log relay of this detached serve host exited, so the host stopped its workspaces and exits without recording a stop.",

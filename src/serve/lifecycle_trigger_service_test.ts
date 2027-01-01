@@ -324,6 +324,13 @@ function harness(options: {
 const skips = (audits: LifecycleTriggerAuditEvent[]) =>
   audits.flatMap((a) => a.kind === "trigger_skipped" ? [a.reason] : []);
 
+Deno.test("LifecycleTriggerService: names the types it watches only once it has looked", async () => {
+  const { service } = harness({});
+  assertEquals(service.watchedTypes, null);
+  await service.atLead();
+  assertEquals([...service.watchedTypes ?? []], ["@test/change"]);
+});
+
 Deno.test("LifecycleTriggerService: a schedule slot that comes due while leading fires once, for a behavior in an allowed state", async () => {
   const { service, state, records } = harness({});
   records.set("b2", read("draft", 1));

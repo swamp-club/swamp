@@ -210,6 +210,7 @@ export async function healthSnapshotFor(
     webhookSkippedRoutes: _webhookSkippedRoutes,
     memory: _memory,
     eventSources: _eventSources,
+    lifecycleTriggers: _lifecycleTriggers,
     ...shared
   } = snapshot;
   return {

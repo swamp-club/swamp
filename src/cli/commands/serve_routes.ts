@@ -76,6 +76,15 @@ export const SERVE_ROUTES: readonly CommandRoute[] = [
       (await import("./serve_workspace.ts")).createServeWorkspaceCommand(rest),
   },
   {
+    name: "local",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_local.ts",
+    needsFullTree: false,
+    load: async (rest) =>
+      (await import("./serve_local.ts")).createServeLocalCommand(rest),
+  },
+  {
     name: "fingerprint",
     aliases: [],
     hidden: false,
@@ -129,6 +138,35 @@ export const SERVE_HOST_ROUTES: readonly CommandRoute[] = [
     needsFullTree: false,
     load: async () =>
       (await import("./serve_host_stop.ts")).serveHostStopCommand,
+  },
+];
+
+export const SERVE_LOCAL_ROUTES: readonly CommandRoute[] = [
+  {
+    name: "up",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_local_up.ts",
+    needsFullTree: false,
+    load: async () => (await import("./serve_local_up.ts")).serveLocalUpCommand,
+  },
+  {
+    name: "status",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_local_status.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_local_status.ts")).serveLocalStatusCommand,
+  },
+  {
+    name: "down",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_local_down.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_local_down.ts")).serveLocalDownCommand,
   },
 ];
 

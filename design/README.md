@@ -123,6 +123,7 @@ Write in plain English:
 | [workspace](./surfaces/workspace.md)             | The workspace registry and `swamp workspace`      |
 | [serve-workspaces](./surfaces/serve-workspaces.md) | Partly built: one host, a serve per workspace   |
 | [workspace-promotion](./surfaces/workspace-promotion.md) | Partly built: sending a workspace to a host |
+| [managed-local-serve](./surfaces/managed-local-serve.md) | `swamp serve local up`, `status` and `down`: a repo served as a workspace of the user's host, and its commands sent there |
 | [serve-via-host](./surfaces/serve-via-host.md) | Preview: `swamp serve --via-host` runs its repo as a workspace of one persistent host per user, whose root is `host-root` |
 | [host-console](./surfaces/host-console.md) | Planned: the root page of a gated serve host, one screen for the host and its workspaces |
 | [mcp](./surfaces/mcp.md)                         | Serve's `/mcp`: opt-in, serve tokens or OAuth sign-in, workflow tools |

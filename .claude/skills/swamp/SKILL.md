@@ -75,7 +75,7 @@ Route to the right guide based on what the user needs.
 | Sharing — promote solo repo to team, datastore + vault setup                                            | [references/share/guide.md](references/share/guide.md)                                               |
 | Serve — auth, grants, access control, tokens, OAuth                                                     | [references/serve/guide.md](references/serve/guide.md)                                               |
 | Serve federation — hub, members, `serve hub join`, serve-hub app; serve.yaml version 2                  | [references/serve/federation.md](references/serve/federation.md)                                     |
-| Serve workspaces — `serve host`, `host.yaml`, `serve workspace`: many repos, one address                | [references/serve/host.md](references/serve/host.md)                                                 |
+| Serve workspaces — `serve local up`, `serve host`, `host.yaml`, `serve workspace`                       | [references/serve/host.md](references/serve/host.md)                                                 |
 | Team mode — members' checkouts through serve, Kubernetes, failover, run control, limits                 | [references/serve/team-mode.md](references/serve/team-mode.md)                                       |
 | Dashboard theme — white-label colours, logo, name, fonts for serve, dashboard and apps                  | [references/serve/dashboard-theme.md](references/serve/dashboard-theme.md)                           |
 | swamp start from another machine — HTTPS (Tailscale, Caddy, certificates), browser sign-in              | [references/start/guide.md](references/start/guide.md)                                               |

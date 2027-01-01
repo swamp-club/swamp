@@ -31,7 +31,9 @@ under a service manager or as a container's entrypoint. `swamp serve --via-host`
 attaches to such a host the same way it attaches to one it started.
 
 Without the flag `swamp serve` does not change: direct serve stays the default.
-`swamp serve host` and its commands take no such flag.
+`swamp serve host` and its commands take no such flag. A serve that outlives the
+terminal, and that the repo's own commands go to, is a
+[managed local serve](./managed-local-serve.md).
 
 ## Why the root is never a user repo
 
