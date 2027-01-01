@@ -62,6 +62,7 @@ class World {
   owned = false;
   servedElsewhere = false;
   serviceManager = false;
+  lingering: boolean | null = null;
   healthy = true;
   /** how many looks a started host's root is still not answering */
   rootSlowFor = 2;
@@ -89,7 +90,11 @@ class World {
     return {
       kind: "found",
       liveness: this.hostRuns ? "live" : "stale",
-      record: { address: ADDRESS, state: "listening" },
+      record: {
+        address: ADDRESS,
+        state: "listening",
+        startedBy: this.serviceManager ? "daemon" : "detached",
+      },
     } as unknown as HostRecordView;
   }
 
@@ -167,6 +172,7 @@ class World {
       },
       status: () => Promise.resolve(this.status),
       problems: () => Promise.resolve(["no grant"]),
+      lingering: () => Promise.resolve(this.lingering),
       checkHealth: () =>
         this.healthy
           ? Promise.resolve()
@@ -197,6 +203,7 @@ const UP = {
   folder: REPO,
   address: `${ADDRESS}/w/shop`,
   installedService: false,
+  hostLasts: "until-restart",
   signInExpiresAt: EXPIRES,
   problems: ["no grant"],
 } as const;
@@ -215,6 +222,20 @@ Deno.test("runLocalUp: sets up a new repo, and a second run only renews", async 
   world.changes = [];
   assertEquals(await world.up(), { ...UP, alreadyRunning: true });
   assertEquals(world.changes, ["renew", "mark"]);
+});
+
+Deno.test("runLocalUp: says how long the host lasts, also on a second run", async () => {
+  const world = new World();
+  world.serviceManager = true;
+  world.lingering = false;
+  for (const alreadyRunning of [false, true]) {
+    assertEquals(await world.up(), {
+      ...UP,
+      alreadyRunning,
+      installedService: true,
+      hostLasts: "while-signed-in",
+    });
+  }
 });
 
 Deno.test("runLocalUp: a run cut short at any change is finished by the next", async () => {
@@ -368,5 +389,6 @@ Deno.test("runLocalUp: a crash while the login service is installed still leaves
     ...UP,
     alreadyRunning: false,
     installedService: true,
+    hostLasts: null,
   });
 });

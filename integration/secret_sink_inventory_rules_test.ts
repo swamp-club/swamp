@@ -326,6 +326,7 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       TOOLING,
     "src/domain/models/bundle.ts: bundleExtension": TOOLING,
     "src/infrastructure/daemon/has_systemctl.ts: hasSystemctl": TOOLING,
+    "src/infrastructure/daemon/user_lingering.ts: readUserLingering": TOOLING,
     "src/infrastructure/daemon/launchd_job.ts: launchctl": TOOLING,
     "src/infrastructure/daemon/schtasks.ts: runCommand": TOOLING,
     "src/infrastructure/daemon/windows_daemon_supervisor.ts: fileSupervisorDeps":

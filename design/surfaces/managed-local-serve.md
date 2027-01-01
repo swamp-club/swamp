@@ -47,6 +47,11 @@ has none (no `systemctl`, or no `XDG_RUNTIME_DIR`, as for root through `su` and
 in most containers), `up` starts a detached host, which does not come back after
 a restart.
 
+`up` ends by saying how long the host lasts, from what the host's record says
+started it. Without lingering, a Linux login service starts when the user signs
+in and stops when they sign out, so `up` names `loginctl enable-linger`. It says
+nothing of a host in a terminal or of a service the user installed.
+
 The service is claimed in the mark before it is installed, so a crash between
 the two still lets `down` remove it. One the user installed is never claimed.
 
