@@ -17,13 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * the draft half of `workflow create --from`, loaded only with that option: it
- * runs the method, and its run has ended and let go of its locks before the
- * question is asked
- */
-
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { escapeHiddenCharactersInText } from "../../domain/control_characters.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
 import {
@@ -108,6 +103,7 @@ export async function draftWorkflow(
       () => capture,
     );
   }
+  // the run has ended and let go of its locks before anyone is asked
   const draft = await readWorkflowDraft(name, capture.attributes(from));
 
   const digest = options.digest as string | undefined;
@@ -280,7 +276,9 @@ class DraftRunCapture implements ModelMethodRunRenderer {
       },
       method_event: (e) => {
         if ("message" in e.event && typeof e.event.message === "string") {
-          this.cliCtx.logger.warn("{message}", { message: e.event.message });
+          this.cliCtx.logger.warn("{message}", {
+            message: escapeHiddenCharactersInText(e.event.message),
+          });
         }
       },
       data_artifact_saved: () => {},

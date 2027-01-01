@@ -48,7 +48,6 @@ export type WorkflowDraftNoticeCode =
 export interface WorkflowDraftNotice {
   readonly code: WorkflowDraftNoticeCode;
   readonly message: string;
-  /** where in the workflow */
   readonly at: readonly string[];
 }
 

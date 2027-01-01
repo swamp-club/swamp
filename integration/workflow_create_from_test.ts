@@ -182,7 +182,6 @@ async function withDrafterType(
   }
 }
 
-/** a repository with the behavior `helper` */
 async function withDrafter(
   fn: (drafter: Drafter) => Promise<void>,
 ): Promise<void> {

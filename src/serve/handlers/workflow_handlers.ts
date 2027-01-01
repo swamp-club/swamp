@@ -3628,8 +3628,7 @@ export async function handleWorkflowCreateFromDraft(
     {
       drafted,
       authorizeDrafted: async (workflow) => {
-        // as for an edit: a short retention lets a forwarded record replace a
-        // finished run sooner
+        // the same check as handleWorkflowEdit's
         if (
           ctx.repoContext.takesForwardedRunRecords === true &&
           shortensRunRetention(
@@ -3941,8 +3940,7 @@ export async function handleWorkflowEdit(
             // writer; those already stored are not
             authorizeContent: async (before, after) => {
               // A shorter retention lets a forwarded first record replace a
-              // finished run sooner, so it needs admin; creating from a draft
-              // makes the same check.
+              // finished run sooner, so it needs admin.
               if (
                 ctx.repoContext.takesForwardedRunRecords === true &&
                 shortensRunRetention(

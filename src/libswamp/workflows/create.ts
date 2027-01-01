@@ -100,7 +100,7 @@ export function createWorkflowCreateDeps(
 }
 
 function exampleWorkflow(name: string): Workflow {
-  // Create workflow with a default job (schema requires at least one job)
+  // the schema requires at least one job
   const defaultJob = Job.create({
     name: "main",
     description: "Main job (edit or replace)",
