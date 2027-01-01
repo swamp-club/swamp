@@ -226,6 +226,9 @@ fires.
 - `status` does not say when a sign-in it did not make ends.
 - A local serve listens on its own computer only, so a team on several computers
   needs a serve of its own.
+- A factory stage that is cut off on one computer and goes on from another can
+  end at `needs_attention`. Its lease cannot tell from there whether the first
+  computer still works on it, and would rather ask a person than pay twice.
 - A serve that leads a shared datastore next starts stages for moves of the last
   15 minutes only.
 - A secret in a `local_encryption` vault stays on the computer that wrote it, so
