@@ -518,8 +518,8 @@ approving. How to use it in a process: [approvals.md](approvals.md).
 swamp extension pull @swamp/factory/approval
 swamp behavior create @swamp/factory/approval acme-42-approval
 swamp behavior run acme-42-approval open --input 'settings:json={
-  "people": {"ann": ["user:ann"], "sam": ["user:sam"]},
-  "approvals": {"plan": {"owner": {"from": ["ann", "sam"], "need": 2}}},
+  "people": {"ann": ["user:ann"], "bob": ["user:bob"], "sam": ["user:sam"]},
+  "approvals": {"plan": {"owner": {"from": ["ann", "bob", "sam"], "need": 2}}},
   "author": "item.createdBy.initiatedBy"}'
 ```
 

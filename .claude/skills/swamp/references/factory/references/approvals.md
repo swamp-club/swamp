@@ -282,12 +282,13 @@ for the output and for the outputs ledger, with its workflow `outputs`. It needs
 - **Show nothing that changes during the wait,** such as how many have answered.
   A render that makes something else is refused until the item leaves the state.
 - **Give each of its four steps** (`prepare`, `open`, `render`, `deliver`)
-  `guard: ${{ false }}`. A guard that is true skips its step, so this one never
-  skips. Having it tells swamp that the step may run again after it was cut off.
-  Without it, a stage that was in `tell` when serve was stopped doesn't go on by
-  itself. It is safe: `open` with the same settings changes nothing, `render`
-  works out the same content, and `deliver` asks the ledger whether there is
-  anything to send.
+  `guard: ${{ false }}`. If the README's copy has none yet, add them. A guard
+  that is true skips its step, so this one never skips. Having it tells swamp
+  that the step may run again after it was cut off. Without it, a stage that was
+  in `tell` when serve was stopped doesn't go on by itself. It is safe:
+  `prepare` saves nothing, `open` with the same settings changes nothing,
+  `render` works out the same content, and `deliver` asks the ledger whether
+  there is anything to send.
 - A chat that is down holds nothing up. With `whenUnsure: resend`, serve ending
   in the middle of a post can leave two messages. Both ask about the same
   version, so that does no harm.
