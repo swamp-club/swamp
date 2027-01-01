@@ -389,14 +389,14 @@ async function waitForRoot(address: string, deps: LocalUpDeps): Promise<void> {
 /** the serve said why it did not start */
 class ServeStartError extends UserError {}
 
-/** on a shared datastore a host would retry for good, so a start that up asked for is undone and the cause named */
+/** a host would retry for good, so a start that up asked for is undone */
 async function sharedStartError(
   failure: ServeStartError,
   repo: LocalRepoFacts,
   deps: LocalUpDeps,
   undoes: boolean,
 ): Promise<UserError> {
-  // the failed serve has ended, so a lease held now is another's
+  // the failed serve no longer runs, so a lease still held is taken for another's
   const other = await deps.otherServe(repo.folder).catch(() => null);
   const cause = other !== null
     ? datastoreServedRefusal(other, LOCAL_UP_COMMAND)

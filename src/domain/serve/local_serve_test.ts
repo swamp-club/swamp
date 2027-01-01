@@ -323,7 +323,6 @@ Deno.test("localServeHealth: a serve that is down names who leads the datastore,
   for (const onThisComputer of [true, false]) {
     const waiting = reasons({ datastoreServe: { ...ANN, onThisComputer } });
     assertStringIncludes(waiting, "waiting: ann@laptop-1 (pid 4121)");
-    // the sign-in is not what is wrong
     assertEquals(waiting.includes("serve.env"), false);
   }
 });

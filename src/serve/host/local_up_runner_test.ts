@@ -450,7 +450,6 @@ Deno.test("runLocalUp: another serve that takes the datastore meanwhile is named
   const beaten = new World().shared();
   beaten.startsAs = "backoff";
   beaten.otherServes = [null, { ...ANN, onThisComputer: true }];
-  // one with an address is followed, so this start never ends by itself
   const following = new World().shared();
   following.startsAs = "starting";
   following.otherServes = [null, ANN];

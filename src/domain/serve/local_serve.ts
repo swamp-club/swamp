@@ -164,7 +164,6 @@ export interface DatastoreServe {
   readonly address: string | null;
 }
 
-/** what a user is told when another serve leads the datastore */
 export function datastoreServedRefusal(
   other: DatastoreServe,
   command: string,
