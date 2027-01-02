@@ -111,6 +111,7 @@ import {
   pushChangedToRemote,
   recordAuditedResource,
   resourceDecider,
+  resourceReadability,
   sanitizeErrorForClient,
   send,
   sendError,
@@ -1095,12 +1096,34 @@ export async function handleDataSearch(
       ctx,
     )
   ) return;
+  // a named behavior is authorized before it is looked up, as report.search does
+  if (payload?.model) {
+    const target = await resolveModelTarget(
+      ctx.repoContext.definitionRepo,
+      payload.model,
+      "data",
+    );
+    if (
+      !authorizeResolved(
+        socket,
+        requestId,
+        principal,
+        "read",
+        target,
+        payload.model,
+        "data",
+        ctx,
+        "data_search_failed",
+      )
+    ) return;
+  }
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
     const definitionRepo = ctx.repoContext.definitionRepo;
     const dataQueryService = ctx.repoContext.dataQueryService;
     const catalogStore = ctx.repoContext.catalogStore;
+    const canonical = canonicalResources(ctx);
 
     const deps: DataSearchDeps = {
       findLatestItems: () =>
@@ -1126,6 +1149,15 @@ export async function handleDataSearch(
         streaming: payload?.streaming,
         tags: payload?.tags,
         limit: payload?.limit ?? 50,
+        ...(ctx.authConfig.mode === "none" ? {} : {
+          include: resourceReadability(
+            (item: RecordedOwner) => canonical.dataOwners(item),
+            socket,
+            principal,
+            "read",
+            ctx,
+          ),
+        }),
       }),
       {
         resolving: () => {},
@@ -1143,22 +1175,7 @@ export async function handleDataSearch(
       return;
     }
 
-    const data = (result ?? { results: [], total: 0 }) as {
-      results?: RecordedOwner[];
-      total?: number;
-    };
-    if (data.results) {
-      const canonical = canonicalResources(ctx);
-      data.results = await filterByResources(
-        data.results,
-        (item) => canonical.dataOwners(item),
-        socket,
-        principal,
-        "read",
-        ctx,
-      );
-      data.total = data.results.length;
-    }
+    const data = result ?? { results: [], total: 0 };
 
     send(socket, {
       type: "data.search",

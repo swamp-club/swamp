@@ -176,6 +176,31 @@ Deno.test("serve /mcp data: data_search lists only the data the grants let the t
   });
 });
 
+Deno.test("serve /mcp data: data_search's limit and limited count only readable items", async () => {
+  await withData(async (repo, { secret }) => {
+    for (let i = 0; i < 3; i++) await saveData(repo, secret, `later-${i}`);
+
+    const page = await callTool(repo, READS_OPEN_DATA, "data_search", {
+      limit: 2,
+    });
+    assertEquals(namesOf(page), ["open", "open"]);
+    assertEquals(page.structuredContent?.limited, false);
+
+    const cut = await callTool(repo, READS_OPEN_DATA, "data_search", {
+      limit: 1,
+    });
+    assertEquals(namesOf(cut), ["open"]);
+    assertEquals(cut.structuredContent?.limited, true);
+
+    const search = async (query: string) =>
+      (await callTool(repo, READS_OPEN_DATA, "data_search", {
+        query,
+        limit: 1,
+      })).structuredContent;
+    assertEquals(await search("later"), await search("no-such-text"));
+  });
+});
+
 Deno.test("serve /mcp data: data_query matches only readable data, and never another behavior's", async () => {
   await withData(async (repo) => {
     const all = await callTool(repo, READS_OPEN_DATA, "data_query", {
