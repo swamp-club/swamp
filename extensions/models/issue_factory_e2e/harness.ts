@@ -172,6 +172,20 @@ export class Repo implements AsyncDisposable {
     return JSON.parse(out).results[0] ?? null;
   }
 
+  /** Every version of everything a behavior has stored. */
+  async history(behavior: string): Promise<unknown[]> {
+    const out = await this.#must(
+      "data",
+      "query",
+      `modelName == "${behavior}" && version >= 0`,
+      "--select",
+      '{"name": name, "version": version, "attributes": attributes}',
+      "--json",
+    );
+    return JSON.parse(out).results.map((row: unknown) => JSON.stringify(row))
+      .toSorted();
+  }
+
   /** A number no other issue in this repo has. */
   next(): number {
     return ++this.#serial;
@@ -240,6 +254,10 @@ export class Factory {
 
   async subject(kind: "plan" | "conformance"): Promise<string> {
     return String((await this.data(`subject-${kind}`))?.subject);
+  }
+
+  ledger(ledger: "plan" | "findings") {
+    return this.repo.history(`${this.name}-${ledger}`);
   }
 
   /** Writes to a ledger without the process, as anybody with the repo can. */

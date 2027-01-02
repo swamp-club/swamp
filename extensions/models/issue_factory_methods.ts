@@ -305,9 +305,7 @@ async function begin(context: Context): Promise<void> {
       `@swamp/factory/${ledger}`,
     );
   }
-  if (context.lifecycle?.state === "created") {
-    await run(context, item, "open", { title: item });
-  }
+  await run(context, item, "open", { title: item });
 }
 
 async function verifiedCommit(context: Context): Promise<string> {
@@ -401,7 +399,8 @@ export const methods = {
     "Begin the issue, or go back to triage",
     nothing,
     async (_args, context) => {
-      await begin(context);
+      // Once the item is open its ledgers are too, maybe with newer settings.
+      if (context.lifecycle?.state === "created") await begin(context);
       return [];
     },
   ),

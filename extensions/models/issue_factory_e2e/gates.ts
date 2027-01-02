@@ -431,6 +431,25 @@ Deno.test("issue factory: after a restart the old review does not count for a ne
   assertEquals((await factory.step("approve")).ok, false);
 });
 
+Deno.test("issue factory: going back to triage leaves the ledgers and their settings as they are", async () => {
+  await using repo = await Repo.create();
+  const factory = await repo.factory();
+  await walk(factory, [...planned, ok("adversarial_review", clean)]);
+  // As a later version of the factory may have done.
+  await factory.direct("findings", "repin", {
+    settings: {
+      requiredVerifiers: { plan: ["adversarial"] },
+      blocking: ["critical"],
+    },
+  });
+  const ledgers = () =>
+    Promise.all([factory.ledger("plan"), factory.ledger("findings")]);
+  const before = await ledgers();
+  assert(before.every((ledger) => ledger.length > 0));
+  await walk(factory, [ok("start")]);
+  assertEquals(await ledgers(), before);
+});
+
 /** Stops a method before or after the call to a ledger that STOP_AT names. */
 const withStops = (path: string, source: string) =>
   path === "issue_factory_methods.ts"
