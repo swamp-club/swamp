@@ -8,15 +8,19 @@ resuming an issue in the `triaging` phase.
 Check whether the model instance already exists and is past triage:
 
 ```
-swamp data query 'modelName == "issue-<N>" && name == "state-main"' --select content --json
+swamp data query 'modelName == "issue-<N>" && name in ["_lifecycle", "state-main"]' --select content --json
 ```
 
-- If `results` **has an entry** and `results[0].phase` is anything other than
+- If the entry has a `phase` and no `state`, the issue is on the older
+  lifecycle. **Do NOT call `start`** — see "An Issue on the Older Lifecycle" in
+  SKILL.md.
+- If `results` **has an entry** and `results[0].state` is anything other than
   `created` or `triaging`, the issue is already in flight. **Do NOT call
   `start`** — go to the "Resuming a Session" section in SKILL.md and use the
   phase-to-action table to pick up where the issue left off.
 - If `results` is **empty** (no data found), the model instance hasn't been
-  created yet — proceed with step 1 below.
+  created yet — install the kit ("Install the kit yourself" in SKILL.md), then
+  proceed with step 1 below.
 
 ## 1. Start the Lifecycle
 
@@ -24,21 +28,25 @@ The swamp-club issue must already exist — create it in the swamp-club UI first
 then note its sequential number (e.g. `42`).
 
 ```
-swamp behavior run @swamp/issue-lifecycle start issue-<N> --input issueNumber=<N>
+swamp behavior run @swamp/factory/item swamp_start issue-<N>
 ```
 
 This uses direct type execution to auto-create the model definition and run
 `start` in a single command. The definition is stored in
 `.swamp/auto-definitions/` (not `models/`).
 
+If swamp answers that the definition exists with another type, the issue began
+on the older lifecycle. **Never delete the definition** — finish the issue
+there, as "An Issue on the Older Lifecycle" in SKILL.md says.
+
 > **Warning:** `start` unconditionally resets the phase to `triaging`. Only call
 > it once when beginning a new lifecycle. Never use it to resume an in-progress
 > issue — it will destroy all progress (classification, plan, approvals).
 
 `start` fetches the issue from swamp-club via `GET /api/v1/lab/issues/<N>` and
-writes the title, body, type, status, and comments to the `context` resource. If
-the issue doesn't exist in swamp-club, `start` fails loudly — create the issue
-there first.
+writes the title, body, type, status, and comments to `swampContext`. If the
+issue doesn't exist in swamp-club, `start` fails loudly — create the issue there
+first.
 
 **Worktree note:** If you are in a Claude Code worktree (`.claude/worktrees/`),
 the worktree is not an initialized swamp repository. Add
@@ -68,7 +76,7 @@ on affected files to see if they were recently changed.
 ## 3. Classify the Issue
 
 ```
-swamp behavior run @swamp/issue-lifecycle triage issue-<N> \
+swamp behavior run @swamp/factory/item swamp_triage issue-<N> \
   --input type=<bug|feature|platform|security> \
   --input confidence=<high|medium|low> \
   --input reasoning="<your analysis>"

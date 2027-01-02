@@ -1,8 +1,89 @@
 {
+  "@swamp/factory/findings": {
+    "version": "2026.12.30.4",
+    "pulledAt": "2027-01-02T01:16:57.430Z",
+    "files": [
+      ".swamp/pulled-extensions/@swamp/factory/findings/dependency-audit.json",
+      ".swamp/pulled-extensions/@swamp/factory/findings/files/LICENSE.txt",
+      ".swamp/pulled-extensions/@swamp/factory/findings/files/README.md",
+      ".swamp/pulled-extensions/@swamp/factory/findings/manifest.yaml",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/answer.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/by.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/context.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/errors.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/ledger.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/note.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/own_records.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/receipt.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/rules.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/settings.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/subject.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/factory/team_data.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/_lib/finding_id.ts",
+      ".swamp/pulled-extensions/@swamp/factory/findings/models/findings.ts"
+    ],
+    "checksum": "b26d1a70e74ca14b91c5a81b7d6875dd61b31398608436902c6a2284a2a9014f",
+    "filesChecksum": "2271c892d6cd0b2a151d140b555ac247a889f8603a5e6c7d5bbe174475d5f15d",
+    "serverUrl": "https://swamp-club.com",
+    "publishedChannel": "stable",
+    "dependencies": []
+  },
+  "@swamp/factory/item": {
+    "version": "2027.01.01.1",
+    "pulledAt": "2027-01-02T01:16:54.554Z",
+    "files": [
+      ".swamp/pulled-extensions/@swamp/factory/item/dependency-audit.json",
+      ".swamp/pulled-extensions/@swamp/factory/item/files/LICENSE.txt",
+      ".swamp/pulled-extensions/@swamp/factory/item/files/README.md",
+      ".swamp/pulled-extensions/@swamp/factory/item/manifest.yaml",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/answer.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/by.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/context.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/errors.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/ledger.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/lifecycle.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/note.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/settings.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/subject.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/_lib/factory/team_data.ts",
+      ".swamp/pulled-extensions/@swamp/factory/item/models/item.ts"
+    ],
+    "checksum": "fd8ca4c5cf46a4c9b1c596acbc12c43995aa4d4bb72f17915f0ee4befc07cd67",
+    "filesChecksum": "7cc9fc0cc7d0cceccd4b8c4fe6a99033470c5d3497c37329c35f1012b6cbd1fb",
+    "serverUrl": "https://swamp-club.com",
+    "publishedChannel": "stable",
+    "dependencies": []
+  },
+  "@swamp/factory/plan": {
+    "version": "2026.12.30.4",
+    "pulledAt": "2027-01-02T01:16:55.997Z",
+    "files": [
+      ".swamp/pulled-extensions/@swamp/factory/plan/dependency-audit.json",
+      ".swamp/pulled-extensions/@swamp/factory/plan/files/LICENSE.txt",
+      ".swamp/pulled-extensions/@swamp/factory/plan/files/README.md",
+      ".swamp/pulled-extensions/@swamp/factory/plan/manifest.yaml",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/_lib/factory/answer.ts",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/_lib/factory/by.ts",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/_lib/factory/context.ts",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/_lib/factory/errors.ts",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/_lib/factory/ledger.ts",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/_lib/factory/note.ts",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/_lib/factory/place.ts",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/_lib/factory/settings.ts",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/_lib/factory/subject.ts",
+      ".swamp/pulled-extensions/@swamp/factory/plan/models/plan.ts"
+    ],
+    "checksum": "dbadb77d16912872430af9cc8ddc34a9aeca23d9f1ac9ef6fce6c0530a3f8d49",
+    "filesChecksum": "05a462d4b3331d003bdbfd55ad33de4e6b2fda9ff8c3afab10f5c79f0376d712",
+    "serverUrl": "https://swamp-club.com",
+    "publishedChannel": "stable",
+    "dependencies": []
+  },
   "@swamp/git": {
     "version": "2026.10.23.1",
     "pulledAt": "2026-11-11T23:48:57.992Z",
     "files": [
+      ".swamp/pulled-extensions/@swamp/git/dependency-audit.json",
       ".swamp/pulled-extensions/@swamp/git/files/LICENSE.txt",
       ".swamp/pulled-extensions/@swamp/git/files/README.md",
       ".swamp/pulled-extensions/@swamp/git/manifest.yaml",
@@ -16,7 +97,7 @@
       ".swamp/pulled-extensions/@swamp/git/models/git.ts"
     ],
     "checksum": "fd44d5ec6409fc61f8e97d113274a62dcee4624c787eedcbbb436ea485e0b530",
-    "filesChecksum": "53ae4f9901996f0a9c8b3078c935929970ef01f76e80d835659f96ba019787ef",
+    "filesChecksum": "4327be5f16817b0d97755fbe60776b215edb9e3906084bf849a9721e5b656934",
     "serverUrl": "https://swamp-club.com",
     "publishedChannel": "stable"
   }

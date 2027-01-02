@@ -67,7 +67,7 @@ findings:
 Then record them:
 
 ```
-swamp behavior run @swamp/issue-lifecycle adversarial_review issue-<N> \
+swamp behavior run @swamp/factory/item swamp_adversarial_review issue-<N> \
   --input-file /tmp/findings-issue-<N>.yaml
 ```
 
@@ -111,7 +111,7 @@ When the human gives feedback OR adversarial findings need addressing:
    if you want to diff between iterations), then run:
 
    ```
-   swamp behavior run @swamp/issue-lifecycle iterate issue-<N> \
+   swamp behavior run @swamp/factory/item swamp_iterate issue-<N> \
      --input feedback="<human's feedback or adversarial findings>" \
      --input summary="..." \
      --input dddAnalysis="..." \
@@ -132,7 +132,7 @@ When the human gives feedback OR adversarial findings need addressing:
    ```
 
    ```
-   swamp behavior run @swamp/issue-lifecycle resolve_findings issue-<N> \
+   swamp behavior run @swamp/factory/item swamp_resolve_findings issue-<N> \
      --input-file /tmp/resolutions-issue-<N>.yaml
    ```
 
@@ -151,12 +151,12 @@ When the human gives feedback OR adversarial findings need addressing:
 
 6. Only then call `approve`:
    ```
-   swamp behavior run @swamp/issue-lifecycle approve issue-<N>
+   swamp behavior run @swamp/factory/item swamp_approve issue-<N>
    ```
 
 **The `approve` method will fail** if critical/high findings are unresolved or
 if the adversarial review is stale (wrong plan version). This is enforced by the
-`adversarial-review-clear` pre-flight check.
+step's own gate.
 
 ## Reopening an Approved Plan
 

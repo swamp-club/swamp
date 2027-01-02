@@ -16,7 +16,7 @@ and review the new commit.
 ## Step 1: Retrieve the Approved Plan
 
 ```
-swamp data query 'modelName == "issue-<N>" && name == "plan-main"' --select content --json
+swamp data query 'modelName == "issue-<N>" && name == "swampPlan"' --select content --json
 ```
 
 The plan is `results[0]`. Parse it to get the step list, DDD analysis, testing
@@ -90,7 +90,7 @@ steps:
 Then record it:
 
 ```
-swamp behavior run @swamp/issue-lifecycle code_conformance_review issue-<N> \
+swamp behavior run @swamp/factory/item swamp_code_conformance_review issue-<N> \
   --input-file /tmp/conformance-issue-<N>.yaml
 ```
 
@@ -129,7 +129,7 @@ justifications:
 ```
 
 ```
-swamp behavior run @swamp/issue-lifecycle justify_deviations issue-<N> \
+swamp behavior run @swamp/factory/item swamp_justify_deviations issue-<N> \
   --input-file /tmp/justifications-issue-<N>.yaml
 ```
 

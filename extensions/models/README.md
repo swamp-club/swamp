@@ -1,4 +1,25 @@
-# Issue Lifecycle Extension Model
+# Issue Lifecycle
+
+New issues run on the **issue factory**: this repository's own steps
+(`issue_factory_process.ts` and `issue_factory_methods.ts`) on three published
+extensions of the swamp factory kit, `@swamp/factory/item`, `plan` and
+`findings`. Their versions are pinned in `upstream_extensions.json`, and
+`swamp extension install` brings a checkout to them. The `issue-lifecycle` skill
+runs that by itself.
+
+- **Commands:** `swamp behavior run @swamp/factory/item swamp_<step> issue-42`,
+  with the steps and inputs of the table below. `swamp_start` needs no input.
+- **Records:** the phase is `state` in `_lifecycle`. The others are named
+  `swampPlan`, `swampPullRequest` and so on. What the plan and the reviews are
+  judged by is kept in `issue-42-plan` and `issue-42-findings`.
+- **Changing the kit:** pull the new version, commit the list, and run the tests
+  in `issue_factory_e2e/`, which use the pinned versions.
+
+An issue that began on the model below is finished there. Everything that
+follows describes that model, `@swamp/issue-lifecycle`. The phases, rules and
+Lab entries are the same on both.
+
+## The Older Model
 
 The `@swamp/issue-lifecycle` extension model drives interactive issue triage and
 implementation planning against swamp-club lab issues. Every plan revision,
