@@ -19,7 +19,11 @@
 
 import { copy } from "@std/fs";
 import { dirname, fromFileUrl, join } from "@std/path";
-import { FakeSwampClub } from "../_lib/fake_swamp_club_test_helper.ts";
+import {
+  type FakeCall,
+  type FakeIssue,
+  FakeSwampClub,
+} from "../_lib/fake_swamp_club_test_helper.ts";
 
 const MODELS = dirname(dirname(fromFileUrl(import.meta.url)));
 const KIT = ["item", "plan", "findings"];
@@ -37,14 +41,31 @@ export interface Answer {
   error?: string;
 }
 
-/** An open issue that nobody works on, to link to. */
-export const OTHER = 9000;
+/** Each issue has one of its own beside it, to link to. */
+export const other = (number: number) => 9000 + number;
 
-/** Today's model talks to this instead of the Lab. */
+/** What goes wrong in the Lab: it refuses entries, or changes, or is down. */
+export type Trouble = "entries" | "changes" | "down";
+
+/** One side talks to this instead of the Lab. */
 function fakeLab() {
   const real = globalThis.fetch;
   const lab = new FakeSwampClub();
-  lab.addIssue({ number: OTHER });
+  lab.roster = [
+    { userId: "user-tester", username: "tester" },
+    { userId: "user-team", username: "team" },
+  ];
+  const trouble = new Map<number, Trouble>();
+  lab.failWhen = ({ method, path }) => {
+    const no = () => Response.json({ error: "no" }, { status: 400 });
+    if (path === "/healthz") {
+      const down = [...trouble.values()].includes("down");
+      return down ? new Response("down", { status: 503 }) : undefined;
+    }
+    const kind = trouble.get(issueIn(path) ?? 0);
+    if (kind === "entries" && path.endsWith("/lifecycle")) return no();
+    if (kind === "changes" && method === "PATCH") return no();
+  };
   lab.install();
   const answer = globalThis.fetch;
   globalThis.fetch = real;
@@ -52,22 +73,79 @@ function fakeLab() {
     { hostname: "127.0.0.1", port: 0, onListen: () => {} },
     async (request) => {
       const body = request.method === "GET" ? undefined : await request.text();
-      if (new URL(request.url).pathname.endsWith("/admin/attestations")) {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith("/admin/attestations")) {
+        lab.calls.push({
+          method: request.method,
+          path,
+          body: JSON.parse(body!),
+        });
         return Response.json({ id: "a", postedBy: "p", postedAt: "t" });
       }
       return await answer(request.url, { method: request.method, body });
     },
   );
-  return { url: `http://127.0.0.1:${server.addr.port}`, server, lab };
+  const url = `http://127.0.0.1:${server.addr.port}`;
+  /** What was asked about an issue and the one beside it, in order. */
+  const callsAbout = (number: number) =>
+    lab.calls.filter(({ path, body }) => {
+      const about = issueIn(path) ??
+        Number((body?.subject as Input | undefined)?.branch);
+      return about === number || about === other(number);
+    });
+  return { url, server, lab, trouble, callsAbout };
 }
+type Lab = ReturnType<typeof fakeLab>;
+
+const issueIn = (path: string) => {
+  const found = /\/issues\/(\d+)/.exec(path);
+  return found ? Number(found[1]) : undefined;
+};
+
+/** Answers for a pull request by its number. */
+const GH = `#!/bin/sh
+case "$3" in
+  */1) state=MERGED labels="" checks="[]";;
+  */2) state=OPEN labels="" checks='[{"name":"test","bucket":"fail"}]';;
+  */3) state=OPEN labels='{"name":"hold"}' checks="[]";;
+  *) state=OPEN labels="" checks="[]";;
+esac
+if [ "$2" = checks ]; then echo "$checks"; else
+  echo '{"state":"'$state'","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN",'
+  echo '"reviewDecision":"","labels":['"$labels"'],"mergedAt":"2027-01-01T00:00:00Z"}'
+fi
+`;
 
 /** A scratch repo with the published kit, the factory and today's model. */
 export class Repo implements AsyncDisposable {
   #serial = 0;
   private constructor(
     readonly dir: string,
-    readonly lab: ReturnType<typeof fakeLab>,
+    readonly todayLab: Lab,
+    readonly factoryLab: Lab,
   ) {}
+
+  /** The sign-in and the gh that a step's own code sees. Neither is the real one. */
+  #pretend() {
+    return {
+      FAKE_CONFIG_HOME: join(this.dir, "config"),
+      PATH: `${join(this.dir, "bin")}:${Deno.env.get("PATH")}`,
+    };
+  }
+
+  async #setUpPretence() {
+    await Deno.mkdir(join(this.dir, "bin"));
+    await Deno.writeTextFile(join(this.dir, "bin", "gh"), GH, { mode: 0o755 });
+    await Deno.mkdir(join(this.dir, "config", "swamp"), { recursive: true });
+    await Deno.writeTextFile(
+      join(this.dir, "config", "swamp", "auth.json"),
+      JSON.stringify({
+        serverUrl: this.factoryLab.url,
+        apiKey: "fake",
+        username: "tester",
+      }),
+    );
+  }
 
   /** `change` edits the copied sources, to see what a missing rule lets through. */
   static async create(
@@ -76,8 +154,10 @@ export class Repo implements AsyncDisposable {
     const repo = new Repo(
       await Deno.makeTempDir({ prefix: "issue-factory-" }),
       fakeLab(),
+      fakeLab(),
     );
     try {
+      await repo.#setUpPretence();
       await repo.#must("repo", "init", "--tool", "none");
       for (const name of KIT) {
         await repo.#must("extension", "pull", `@swamp/factory/${name}`);
@@ -86,6 +166,17 @@ export class Repo implements AsyncDisposable {
       await copy(join(MODELS, "_lib"), join(models, "_lib"), {
         overwrite: true,
       });
+      // `swamp` itself needs the real sign-in, so only this code gets another.
+      const client = join(models, "_lib", "swamp_club.ts");
+      const source = await Deno.readTextFile(client);
+      const pretended = source.replace(
+        '"XDG_CONFIG_HOME"',
+        '"FAKE_CONFIG_HOME"',
+      );
+      if (pretended === source) {
+        throw new Error("the sign-in is read elsewhere");
+      }
+      await Deno.writeTextFile(client, pretended);
       for (const file of SOURCES) {
         const source = await Deno.readTextFile(join(MODELS, file));
         await Deno.writeTextFile(join(models, file), change(file, source));
@@ -107,7 +198,10 @@ export class Repo implements AsyncDisposable {
   }
 
   async [Symbol.asyncDispose]() {
-    await this.lab.server.shutdown();
+    await Promise.all([
+      this.todayLab.server.shutdown(),
+      this.factoryLab.server.shutdown(),
+    ]);
     await Deno.remove(this.dir, { recursive: true });
   }
 
@@ -156,7 +250,7 @@ export class Repo implements AsyncDisposable {
           ? `${name}=${value}`
           : `${name}:json=${JSON.stringify(value)}`,
       ]),
-    ], env);
+    ], { ...this.#pretend(), ...env });
   }
 
   /** The newest data of a name, or null. */
@@ -193,12 +287,13 @@ export class Repo implements AsyncDisposable {
 
   /** An issue that does not exist yet: `start` creates all of it. */
   factory(number = this.next()): Promise<Factory> {
-    return Promise.resolve(new Factory(this, `issue-${number}`));
+    addIssues(this.factoryLab, number);
+    return Promise.resolve(new Factory(this, number));
   }
 
   async today(number = this.next()): Promise<Today> {
     const name = `today-${number}`;
-    this.lab.lab.addIssue({ number });
+    addIssues(this.todayLab, number);
     await this.#must(
       "behavior",
       "create",
@@ -207,11 +302,11 @@ export class Repo implements AsyncDisposable {
       "--global-arg",
       `issueNumber=${number}`,
       "--global-arg",
-      `swampClubUrl=${this.lab.url}`,
+      `swampClubUrl=${this.todayLab.url}`,
       "--global-arg",
       "swampClubApiKey=fake",
     );
-    return new Today(this, name);
+    return new Today(this, number, name);
   }
 }
 
@@ -219,9 +314,63 @@ const errorIn = (text: string) =>
   text.split("\n").filter((line) => /error|refused|\bnot\b/i.test(line))
     .slice(0, 4).join("\n") || text.slice(-500);
 
+function addIssues({ lab }: Lab, number: number) {
+  lab.addIssue({ number });
+  lab.addIssue({ number: other(number) });
+}
+
+const TIME = /\d{4}-\d\d-\d\dT[\d:.]+Z/g;
+
+/** What one side of an issue has in common with the other. */
+abstract class Side {
+  #seen = 0;
+  constructor(
+    readonly repo: Repo,
+    readonly number: number,
+    readonly name: string,
+    readonly lab: Lab,
+  ) {}
+
+  /** What the Lab was asked since the last time, without times. */
+  newCalls(): string[] {
+    const calls = this.lab.callsAbout(this.number);
+    const fresh = calls.slice(this.#seen);
+    this.#seen = calls.length;
+    return fresh.map((call: FakeCall) =>
+      // The fake Lab counts relationships over all issues at once.
+      JSON.stringify(call).replaceAll(TIME, "TIME").replaceAll(
+        /"rel-\d+"/g,
+        '"REL"',
+      )
+    );
+  }
+
+  /** Changes an issue in the Lab, as somebody else could. */
+  inLab(number: number, change: Partial<FakeIssue>) {
+    Object.assign(this.lab.lab.issues.get(number)!, change);
+  }
+
+  during<T>(trouble: Trouble, work: () => Promise<T>): Promise<T> {
+    for (const n of [this.number, other(this.number)]) {
+      this.lab.trouble.set(n, trouble);
+    }
+    return work().finally(() => {
+      for (const n of [this.number, other(this.number)]) {
+        this.lab.trouble.delete(n);
+      }
+    });
+  }
+
+  data(name: string) {
+    return this.repo.data(this.name, name);
+  }
+}
+
 /** An issue on the kit. */
-export class Factory {
-  constructor(readonly repo: Repo, readonly name: string) {}
+export class Factory extends Side {
+  constructor(repo: Repo, number: number) {
+    super(repo, number, `issue-${number}`, repo.factoryLab);
+  }
 
   async step(
     method: string,
@@ -232,7 +381,11 @@ export class Factory {
       this.name,
       `swamp_${method}`,
       input,
-      env,
+      {
+        ISSUE_FACTORY_LAB_URL: this.lab.url,
+        ISSUE_FACTORY_LAB_KEY: "fake",
+        ...env,
+      },
       "@swamp/factory/item",
     );
     return {
@@ -246,10 +399,6 @@ export class Factory {
     return String(
       (await this.repo.data(this.name, "_lifecycle"))?.state ?? "created",
     );
-  }
-
-  data(name: string) {
-    return this.repo.data(this.name, name);
   }
 
   async subject(kind: "plan" | "conformance"): Promise<string> {
@@ -269,8 +418,10 @@ export class Factory {
 }
 
 /** The same issue on today's model. */
-export class Today {
-  constructor(readonly repo: Repo, readonly name: string) {}
+export class Today extends Side {
+  constructor(repo: Repo, number: number, name: string) {
+    super(repo, number, name, repo.todayLab);
+  }
 
   async step(method: string, input: Input = {}): Promise<Answer> {
     const { success, text } = await this.repo.run(this.name, method, input);
@@ -284,18 +435,24 @@ export class Today {
   }
 }
 
-/** Runs all of them, a few at a time, each on issues of its own. */
+/** At most four at a time. All of them end before a failure is thrown, since they share a repo. */
 export async function several<T, R>(
   all: readonly T[],
   work: (one: T) => Promise<R>,
 ): Promise<R[]> {
   const results: R[] = [];
+  const errors: unknown[] = [];
   let next = 0;
   await Promise.all(Array.from({ length: 4 }, async () => {
-    while (next < all.length) {
+    while (next < all.length && errors.length === 0) {
       const i = next++;
-      results[i] = await work(all[i]);
+      try {
+        results[i] = await work(all[i]);
+      } catch (error) {
+        errors.push(error);
+      }
     }
   }));
+  if (errors.length > 0) throw errors[0];
   return results;
 }

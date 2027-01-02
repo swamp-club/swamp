@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { z } from "zod";
 import { assertProcessConformance } from "./_lib/factory_kit/testing/process_conformance.ts";
 import { Phase, TRANSITIONS } from "./_lib/schemas.ts";
@@ -151,4 +151,46 @@ Deno.test("issue factory: the process passes the kit's process@1", () => {
     { lifecycle, workingStates: [], drivenBy: "person" },
     "swamp",
   );
+});
+
+Deno.test("issue factory: no step runs without an address and a key for the Lab", async () => {
+  const named = {
+    ISSUE_FACTORY_LAB_URL: "http://127.0.0.1:2",
+    ISSUE_FACTORY_LAB_KEY: "fake",
+  };
+  const real = Object.getOwnPropertyDescriptor(Deno.env, "get");
+  const touched: string[] = [];
+  // Anything a step uses of this is a step that did not refuse first.
+  const context = new Proxy({}, {
+    get: (_, name) => {
+      touched.push(String(name));
+      throw new Error("reached");
+    },
+  });
+  try {
+    for (const missing of ["ISSUE_FACTORY_LAB_URL", "ISSUE_FACTORY_LAB_KEY"]) {
+      Object.defineProperty(Deno.env, "get", {
+        configurable: true,
+        value: (key: string) =>
+          key === missing ? undefined : named[key as keyof typeof named],
+      });
+      for (const [name, { execute }] of Object.entries(methods)) {
+        if (name === "review") continue;
+        await assertRejects(
+          () =>
+            (execute as (a: unknown, c: unknown) => Promise<unknown>)(
+              {},
+              context,
+            ),
+          Error,
+          "Set ISSUE_FACTORY_LAB_URL and ISSUE_FACTORY_LAB_KEY",
+          name,
+        );
+      }
+    }
+  } finally {
+    if (real) Object.defineProperty(Deno.env, "get", real);
+    else delete (Deno.env as Partial<Deno.Env>).get;
+  }
+  assertEquals(touched, []);
 });

@@ -18,12 +18,29 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { type Factory, type Input, OTHER, Repo, several } from "./harness.ts";
+import type { FakeIssue } from "../_lib/fake_swamp_club_test_helper.ts";
+import {
+  type Answer,
+  type Factory,
+  type Input,
+  other,
+  Repo,
+  several,
+  type Today,
+  type Trouble,
+} from "./harness.ts";
 
 type Step = [method: string, input: Input, expected: "ok" | "refused"];
 
-/** Stands for the number of the issue the steps run on. */
+/** Stand for the number of the issue the steps run on, and the one beside it. */
 const SELF = -1;
+const OTHER = -2;
+/** Not a step: the Lab's issue changes, as it can when somebody edits it. */
+const lab = (issue: number, change: Partial<FakeIssue>): Step => [
+  "lab",
+  { issue, change },
+  "ok",
+];
 const triage = { type: "feature", confidence: "high", reasoning: "r" };
 const plan = (summary = "First plan"): Input => ({
   summary,
@@ -62,12 +79,34 @@ const attestation = (commit: string) => ({
     timing: {},
   }),
 });
-const url = { url: "https://github.com/swamp-club/swamp/pull/1" };
+/** The fake gh has: 1 merged, 2 with a failed check, 3 held, 4 open. */
+const pull = (n: number) => ({
+  url: `https://github.com/swamp-club/swamp/pull/${n}`,
+});
+const url = pull(1);
 const outcome = {
   originalProblem: "p",
   deliveredOutcome: "d",
   outcomeMet: true,
 };
+
+const withOther = {
+  ...outcome,
+  linkedOutcomes: [{
+    issueNumber: OTHER,
+    deliveredOutcome: "also",
+    outcomeMet: false,
+  }],
+};
+const resolution = {
+  resolutions: [{ findingId: "ADV-1", resolutionNote: "done" }],
+};
+const because = { justifications: [{ order: 1, justification: "because" }] };
+const failed = (commit: string) => ({
+  workflowRunId: "r",
+  ...at(commit),
+  failureReason: "f",
+});
 
 const ok = (method: string, input: Input = {}): Step => [method, input, "ok"];
 const no = (method: string, input: Input = {}): Step => [
@@ -211,12 +250,60 @@ const scenarios: Record<string, Step[]> = {
   "linked issues": [
     ok("start"),
     no("link_issue", { issueNumber: SELF }),
+    no("link_issue", { issueNumber: 99999 }),
+    lab(OTHER, { status: "closed" }),
+    ok("link_issue", { issueNumber: OTHER, reason: "same cause" }),
     ok("link_issue", { issueNumber: OTHER }),
     no("link_issue", { issueNumber: OTHER, relationship: "duplicate_of" }),
-    no("unlink_issue", { issueNumber: 3, reason: "r" }),
+    no("unlink_issue", { issueNumber: 99999, reason: "r" }),
     no("mark_duplicate", { of: SELF, reason: "r" }),
     no("mark_duplicate", { of: OTHER, reason: "r" }),
+    ok("triage", triage),
+    no("triage", triage),
     ok("unlink_issue", { issueNumber: OTHER, reason: "r" }),
+    ok("link_issue", { issueNumber: OTHER, relationship: "duplicate_of" }),
+    ok("plan", plan()),
+    ok("unlink_issue", { issueNumber: OTHER, reason: "r" }),
+  ],
+  "a security issue is carried only with another": [
+    ok("start"),
+    lab(OTHER, { type: "security" }),
+    no("link_issue", { issueNumber: OTHER }),
+    lab(OTHER, { type: "bug" }),
+    ok("link_issue", { issueNumber: OTHER }),
+    no("triage", { ...triage, type: "security" }),
+    ok("triage", {
+      ...triage,
+      type: "bug",
+      isRegression: true,
+      regressionIntroducedIn: "1",
+      regressionEvidence: "e",
+      regressionCounterEvidence: "c",
+      regressionVerdict: "downgraded",
+      regressionVerdictReasoning: "r",
+    }),
+  ],
+  "a duplicate of a shipped issue": [
+    ok("start"),
+    no("mark_duplicate", { of: 99999, reason: "r" }),
+    no("mark_duplicate", { of: OTHER, reason: "r" }),
+    lab(OTHER, { status: "closed" }),
+    no("mark_duplicate", { of: OTHER, reason: "r" }),
+    lab(OTHER, { status: "shipped", githubPrUrl: "not an address" }),
+    ok("mark_duplicate", { of: OTHER, reason: "r", prUrl: url.url }),
+    ok("notify"),
+    ok("summarize", outcome),
+  ],
+  "an issue of the team, closed without a pull request": [
+    ok("start"),
+    lab(SELF, { authorUsername: "team", authorId: "user-team" }),
+    ok("fast_forward", { summary: "D", steps: [], testingStrategy: "t" }),
+    ok("verify", at("c1")),
+    ok("verification_passed", checks("c1")),
+    ok("code_conformance_review", code()),
+    ok("complete"),
+    ok("notify"),
+    ok("summarize", { ...outcome, outcomeMet: false }),
   ],
 };
 /** These need the pull request to be older than the wait for CI. */
@@ -246,6 +333,33 @@ const afterTheWait: Record<string, Step[]> = {
     }),
     ok("summarize", outcome),
   ],
+  "a watch that ends in a merge, with another issue": [
+    ok("start"),
+    ok("link_issue", { issueNumber: OTHER }),
+    ...reviewed.slice(1),
+    no("watch_pr", { ...withOther, timeoutMinutes: 0.001 }),
+    ok("link_pr", pull(4)),
+    no("watch_pr", { ...outcome, timeoutMinutes: 0.001 }),
+    ok("watch_pr", { ...withOther, timeoutMinutes: 0.001 }),
+    ok("link_pr", pull(3)),
+    ok("watch_pr", withOther),
+    ok("link_pr", pull(2)),
+    ok("watch_pr", withOther),
+    ok("link_pr", { url: "https://example.com/1" }),
+    no("watch_pr", withOther),
+    ok("link_pr", url),
+    ok("watch_pr", withOther),
+  ],
+  "thanks for two authors": [
+    ok("start"),
+    ok("link_issue", { issueNumber: OTHER }),
+    ...reviewed.slice(1),
+    ok("link_pr", url),
+    ok("pr_merged", { mergedAt: "2027-01-01T00:00:00Z" }),
+    ok("notify", { message: "Thank you", force: true }),
+    no("summarize", outcome),
+    ok("summarize", withOther),
+  ],
 };
 
 interface Difference {
@@ -254,6 +368,39 @@ interface Difference {
   today: string;
   factory: string;
 }
+
+/** Puts the real numbers in, and the issue in the attestation. */
+function numbered(given: Input, number: number): Input {
+  const text = JSON.stringify(given)
+    .replaceAll(/(?<=:)-1(?=[,}])/g, String(number))
+    .replaceAll(/(?<=:)-2(?=[,}])/g, String(other(number)))
+    .replaceAll('\\"branch\\":\\"b\\"', `\\"branch\\":\\"${number}\\"`);
+  return JSON.parse(text);
+}
+
+/** What a step stores that is new here, on both sides. */
+const stored: Record<string, [today: string, factory: string]> = {
+  start: ["context-main", "swampContext"],
+  watch_pr: ["prWatch-main", "swampPrWatch"],
+  link_issue: ["linkedIssues-main", "swampLinkedIssues"],
+  unlink_issue: ["linkedIssues-main", "swampLinkedIssues"],
+  mark_duplicate: ["duplicate-main", "swampDuplicate"],
+};
+const withoutTimes = (data: Input | null) =>
+  JSON.stringify(data, Object.keys(flat(data)).toSorted())
+    .replaceAll(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "TIME");
+function flat(value: unknown, found: Input = {}): Input {
+  if (value && typeof value === "object") {
+    for (const [key, inner] of Object.entries(value)) {
+      found[key] = true;
+      flat(inner, found);
+    }
+  }
+  return found;
+}
+/** The kit counts plan versions on after a restart, and today's begins again. */
+const withoutVersions = (call: string) =>
+  call.replaceAll(/\bv\d+\b/g, "v").replaceAll(/ersion":\d+/g, 'ersion":0');
 
 /** Runs the steps on both sides, and says where either is not as expected. */
 async function difference(
@@ -265,28 +412,58 @@ async function difference(
     repo.factory(number),
     repo.today(number),
   ]);
+  const restarted = steps.filter(([method]) => method === "start").length > 1;
   for (const [i, [method, given, expected]] of steps.entries()) {
-    const input = Object.fromEntries(
-      Object.entries(given).map(([k, v]) => [k, v === SELF ? number : v]),
+    const found = await differenceIn(
+      today,
+      factory,
+      [method, numbered(given, number), expected],
+      restarted,
     );
-    const [there, here] = await Promise.all([
-      today.step(method, input),
-      factory.step(method, input),
-    ]);
-    const wanted = expected === "ok";
     // Past the first difference the two sides are in different places.
-    if (
-      there.ok !== wanted || here.ok !== wanted || there.phase !== here.phase
-    ) {
-      return {
-        step: `${i + 1}. ${method}`,
-        expected,
-        today: `${there.ok} ${there.phase} ${there.error ?? ""}`,
-        factory: `${here.ok} ${here.phase} ${here.error ?? ""}`,
-      };
-    }
+    if (found) return { step: `${i + 1}. ${method}`, expected, ...found };
   }
 }
+
+async function differenceIn(
+  today: Today,
+  factory: Factory,
+  [method, input, expected]: Step,
+  restarted = false,
+): Promise<{ today: string; factory: string } | undefined> {
+  if (method === "lab") {
+    const { issue, change } = input as { issue: number; change: Input };
+    for (const side of [today, factory]) side.inLab(issue, change);
+    return;
+  }
+  const [there, here] = await Promise.all([
+    today.step(method, input),
+    factory.step(method, input),
+  ]);
+  const wanted = expected === "ok";
+  if (there.ok !== wanted || here.ok !== wanted || there.phase !== here.phase) {
+    return { today: told(there), factory: told(here) };
+  }
+  const calls = [today, factory].map((side) =>
+    side.newCalls().map((c) => restarted ? withoutVersions(c) : c)
+  );
+  const at = calls[0].findIndex((call, i) => call !== calls[1][i]);
+  if (at >= 0 || calls[0].length !== calls[1].length) {
+    const first = at >= 0 ? at : calls[0].length;
+    return {
+      today: `call ${first + 1}: ${calls[0][first]}`,
+      factory: `call ${first + 1}: ${calls[1][first]}`,
+    };
+  }
+  if (method in stored) {
+    const [old, own] = (await Promise.all([
+      today.data(stored[method][0]),
+      factory.data(stored[method][1]),
+    ])).map(withoutTimes);
+    if (old !== own) return { today: old, factory: own };
+  }
+}
+const told = ({ ok, phase, error }: Answer) => `${ok} ${phase} ${error ?? ""}`;
 
 /** The scenarios where the two sides differ, each with its first difference. */
 async function differing(repo: Repo, all: Record<string, Step[]>) {
@@ -322,7 +499,7 @@ async function walk(factory: Factory, steps: Step[]): Promise<void> {
   }
 }
 
-const other = { body: "Other", steps: [{ id: "s", text: "x" }] };
+const otherPlan = { body: "Other", steps: [{ id: "s", text: "x" }] };
 
 const review = async (
   factory: Factory,
@@ -357,13 +534,13 @@ const direct: Record<
   },
   "another plan after the approval": {
     before: approved,
-    write: (factory) => factory.direct("plan", "write", other),
+    write: (factory) => factory.direct("plan", "write", otherPlan),
     shut: no("implement"),
   },
   "another plan, which the conformance review is then about": {
     before: [...verifying, ok("verification_passed", checks("c1"))],
     write: async (factory) => {
-      await factory.direct("plan", "write", other);
+      await factory.direct("plan", "write", otherPlan);
       await walk(factory, [ok("code_conformance_review", code())]);
     },
     shut: no("link_pr", url),
@@ -398,7 +575,7 @@ const direct: Record<
   },
   "another plan after the conformance review": {
     before: reviewed,
-    write: (factory) => factory.direct("plan", "write", other),
+    write: (factory) => factory.direct("plan", "write", otherPlan),
     shut: no("link_pr", url),
   },
 };
@@ -410,6 +587,145 @@ async function opens(repo: Repo, name: string): Promise<boolean> {
   await write(factory);
   return (await factory.step(method, input)).ok;
 }
+
+/** Where each step that fills a ledger leads, and must not when the Lab refused it. */
+const opensGate: Record<string, string> = {
+  adversarial_review: "approve",
+  resolve_findings: "approve",
+  code_conformance_review: "link_pr",
+  justify_deviations: "link_pr",
+};
+
+/** Every step that talks to the Lab, so that it can go wrong in each. */
+const inTrouble: Record<string, Step[]> = {
+  "from start to done": [
+    ok("start"),
+    ok("link_issue", { issueNumber: OTHER }),
+    ok("triage", triage),
+    ok("plan", plan()),
+    ok("iterate", { ...plan("Second"), feedback: "f" }),
+    ok("adversarial_review", finding("high")),
+    ok("resolve_findings", resolution),
+    ok("approve"),
+    ok("implement"),
+    ok("verify", at("c1")),
+    ok("verification_failed", failed("c1")),
+    ok("verify", at("c1")),
+    ok("verification_passed", checks("c1")),
+    ok("code_conformance_review", code("deviated")),
+    ok("justify_deviations", because),
+    ok("post_attestation", attestation("c1")),
+    ok("link_pr", url),
+    ok("pr_failed", { reason: "ci" }),
+    ok("link_pr", url),
+    ok("pr_merged"),
+    ok("skip_notify"),
+    ok("summarize", withOther),
+  ],
+  "without a pull request": [
+    ok("start"),
+    ok("fast_forward", { summary: "D", steps: [], testingStrategy: "t" }),
+    ok("link_issue", { issueNumber: OTHER }),
+    ok("unlink_issue", { issueNumber: OTHER, reason: "r" }),
+    ok("verify", at("c1")),
+    ok("verification_passed", checks("c1")),
+    ok("code_conformance_review", code()),
+    ok("complete"),
+  ],
+  "a duplicate": [
+    ok("start"),
+    lab(OTHER, { status: "shipped", githubPrUrl: url.url }),
+    ok("mark_duplicate", { of: OTHER, reason: "r" }),
+  ],
+};
+
+/** Each step runs in trouble first. What fails then must leave nothing, and run again. */
+async function troubled(repo: Repo, trouble: Trouble, steps: Step[]) {
+  const number = repo.next();
+  const factory = await repo.factory(number);
+  const today = await repo.today(number);
+  const ledgers = () =>
+    Promise.all([
+      factory.ledger("plan"),
+      factory.ledger("findings"),
+      factory.data("subject-plan"),
+      factory.data("subject-conformance"),
+    ]);
+  let refused = 0;
+  for (const [method, given, expected] of steps) {
+    const step: Step = [method, numbered(given, number), expected];
+    const where = `${trouble}: ${method}`;
+    // Today's fast_forward cannot run again once its entry was refused.
+    if (
+      method === "lab" || (method === "fast_forward" && trouble === "entries")
+    ) {
+      assertEquals(await differenceIn(today, factory, step), undefined, where);
+      continue;
+    }
+    const before = await ledgers();
+    const [there, here] = await Promise.all(
+      [today, factory].map((side) =>
+        side.during(trouble, () => side.step(method, step[1]))
+      ),
+    );
+    assertEquals([here.ok, here.phase], [there.ok, there.phase], where);
+    assertEquals(factory.newCalls(), today.newCalls(), where);
+    if (here.ok) continue;
+    refused++;
+    assertEquals(await ledgers(), before, where);
+    if (method in opensGate) {
+      const gate = opensGate[method];
+      const input = gate === "link_pr" ? url : {};
+      assertEquals((await factory.step(gate, input)).ok, false, where);
+    }
+    assertEquals(await differenceIn(today, factory, step), undefined, where);
+  }
+  assert(refused > 0, `${trouble} refuses something`);
+}
+
+Deno.test("issue factory: a step whose entry the Lab refuses leaves nothing, and runs again", async () => {
+  await using repo = await Repo.create(withoutWait);
+  await several(
+    Object.values(inTrouble),
+    (steps) => troubled(repo, "entries", steps),
+  );
+  const factory = await repo.factory();
+  await walk(factory, planned.slice(0, 1));
+  const again = ok("fast_forward", {
+    summary: "D",
+    steps: [],
+    testingStrategy: "t",
+  });
+  const first = await factory.during(
+    "entries",
+    () => factory.step(again[0], again[1]),
+  );
+  assertEquals([first.ok, first.phase], [false, "triaging"]);
+  await walk(factory, [again]);
+});
+
+Deno.test("issue factory: a step whose change the Lab refuses leaves nothing, and runs again", async () => {
+  await using repo = await Repo.create(withoutWait);
+  await several(
+    Object.values(inTrouble),
+    (steps) => troubled(repo, "changes", steps),
+  );
+});
+
+Deno.test("issue factory: both sides do the same while the Lab is down", async () => {
+  await using repo = await Repo.create(withoutWait);
+  await troubled(repo, "down", inTrouble["from start to done"]);
+});
+
+Deno.test("issue factory: a thank-you that is out is not sent again", async () => {
+  await using repo = await Repo.create(withoutWait);
+  const factory = await repo.factory();
+  await walk(factory, [...reviewed, ok("complete")]);
+  const answer = await factory.during("entries", () => factory.step("notify"));
+  assertEquals([answer.ok, answer.phase], [true, "summarizing"]);
+  const thanks = factory.lab.lab.ripples;
+  assertEquals(thanks.map(({ issue }) => issue), [factory.number]);
+});
 
 Deno.test("issue factory: what is written straight to a ledger opens no gate", async () => {
   await using repo = await Repo.create();

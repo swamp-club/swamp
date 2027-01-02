@@ -1,8 +1,15 @@
 Tests of the issue factory on the published kit, beside today's lifecycle. They
-drive the installed `swamp` in scratch repos and talk to a fake Lab, so
-`verify-build` does not run them. Run them by hand for every commit that goes to
-review:
+drive the installed `swamp` in scratch repos. Each side talks to a fake Lab of
+its own and a fake `gh`, and every call must be the same, so `verify-build` does
+not run them. Run them by hand for every commit that goes to review. All groups
+run at once, which takes about a minute and a half and most of a machine:
 
 ```
-deno test -A extensions/models/issue_factory_e2e/gates.ts
+deno run -A extensions/models/issue_factory_e2e/run.ts
+```
+
+One group alone:
+
+```
+deno test -A --filter "a rule is gone" extensions/models/issue_factory_e2e/gates.ts
 ```
