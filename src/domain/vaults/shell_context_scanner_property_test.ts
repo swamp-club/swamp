@@ -36,6 +36,27 @@ const joined = (...parts: (string | fc.Arbitrary<string>)[]) =>
   fc.tuple(...parts.map((p) => typeof p === "string" ? fc.constant(p) : p))
     .map((texts) => texts.join(""));
 
+const expansion = fc.letrec<{ word: string }>((tie) => ({
+  word: fc.oneof(
+    { maxDepth: 3 },
+    fc.constantFrom(
+      "${v%)*}",
+      "${v#(}",
+      "${v:- # ( }",
+      "${v:- <<E}",
+      "${a[i<<1]}",
+      "${v:-;case a in b)}",
+      "${v:-;function f}",
+      "${v%'})'}",
+      '${v%"})"}',
+      "${v%\\})}",
+      "${v:-a\n)}",
+    ),
+    joined("${v:-", tie("word"), ")}"),
+    joined('${v:-$( echo "@d" ', tie("word"), " '@s' ))}"),
+  ),
+})).word;
+
 const { script } = fc.letrec<Record<"script" | "command" | "clause", string>>(
   (tie) => ({
     command: fc.oneof(
@@ -57,6 +78,8 @@ const { script } = fc.letrec<Record<"script" | "command" | "clause", string>>(
       ),
       joined("( ", tie("script"), " )"),
       joined("f() { ", tie("script"), "; }"),
+      joined("function f { ", tie("script"), "; }"),
+      joined("echo ", expansion, ` "@d" '@s' @u`),
       joined("if true; then ", tie("script"), "; fi"),
       joined("true && \\\n", tie("command")),
       joined('echo "$( ', tie("script"), ') @d"'),

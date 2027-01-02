@@ -143,6 +143,71 @@ const cases: [string, string, ShellContext[]][] = [
     'echo "$(echo ${v:- #}\n) X"',
     ["double"],
   ],
+  [
+    "an unmatched parenthesis in a parameter expansion in a substitution",
+    `echo "$(x='foo)bar'; echo \${x%)*}; printf "[%s]" "X") X"`,
+    ["double", "double"],
+  ],
+  [
+    "operators in a parameter expansion are text",
+    "echo ${v:- #a} 'X' ${v:-a;b&|)(} 'X' ${v:-((1} 'X'",
+    ["single", "single", "single"],
+  ],
+  [
+    "a here-document operator or a shift in a parameter expansion",
+    "echo ${a[i<<1]}\necho 'X' ${v:- <<E}\necho 'X'",
+    ["single", "single"],
+  ],
+  [
+    "reserved words in a parameter expansion in a substitution",
+    `echo "$(echo \${v:-case a in b)} 'X'; echo \${v:-;function f} 'X') X"`,
+    ["single", "single", "double"],
+  ],
+  [
+    "a quoted or escaped brace does not end a parameter expansion",
+    `echo "$(echo \${v%'}'#)} 'X' \${v%"}")} 'X' \${v%\\})} 'X') X"`,
+    ["single", "single", "single", "double"],
+  ],
+  [
+    "expansions nested in a parameter expansion",
+    `echo "$(echo \${v:-\${w%)})} 'X' \${v:-$(echo 'X' ')' "X"))} 'X' \${v:-$((1<<2)))} 'X') X"`,
+    ["single", "single", "double", "single", "single", "double"],
+  ],
+  [
+    "a hash after backticks in a parameter expansion",
+    "echo ${v:-`echo 'X' `#} 'X'",
+    ["single", "single"],
+  ],
+  [
+    "a parameter expansion takes no quotes from its own context",
+    "echo ${v:-X} ${v:-'X'} ${v:-\"X\"}",
+    ["unquoted", "single", "double"],
+  ],
+  [
+    "a parameter expansion over two lines before a here-document body",
+    "cat <<E - ${v:-a\n'X'}\nX\nE\necho 'X'",
+    ["single", "heredoc", "single"],
+  ],
+  [
+    "commands in a brace substitution",
+    "echo ${ echo 'X'; # it's )\n} 'X' ${| echo 'X'; # it's )\n} 'X'",
+    ["single", "single", "single", "single"],
+  ],
+  [
+    "a case in a function written with the function keyword",
+    `echo "$(function f { case a in a) echo 'X';; esac; }; function g() { case a in a) echo 'X';; esac; }; function h\n{ case a in a) echo 'X';; esac; }; function i ( case a in a) echo 'X';; esac ); f) X"`,
+    ["single", "single", "single", "single", "double"],
+  ],
+  [
+    "a function named case",
+    `echo "$(function case { echo 'X'; }; "case") X"`,
+    ["single", "double"],
+  ],
+  [
+    "function that is not a reserved word",
+    `echo "$(echo function f case a in) X" "$(v=(function f case a in b); echo 'X') X" "$(function) X"`,
+    ["double", "single", "double", "double"],
+  ],
 ];
 
 for (const [name, command, expected] of cases) {
