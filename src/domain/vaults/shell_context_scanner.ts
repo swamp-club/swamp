@@ -25,8 +25,15 @@ export type ShellContext =
   | "heredoc"
   | "heredoc-literal";
 
-/** an open parenthesis, or a case clause named by the part being read */
-type Open = "paren" | "subject" | "in" | "pattern-start" | "pattern" | "body";
+/** an open parenthesis, a name after `function`, or the part of a case clause */
+type Open =
+  | "paren"
+  | "function-name"
+  | "subject"
+  | "in"
+  | "pattern-start"
+  | "pattern"
+  | "body";
 
 interface CommandSubstitution {
   kind: "cmdsub";
@@ -39,6 +46,7 @@ type Frame =
   | { kind: "top" }
   | CommandSubstitution
   | { kind: "backtick" }
+  | { kind: "parameter" }
   | { kind: "arith"; parens: number; inDouble: boolean };
 
 interface PendingHeredoc {
@@ -124,7 +132,10 @@ export function scanShellPositions(
       continue;
     }
 
-    if (ch === "\n" && quote === "none" && pending.length > 0) {
+    if (
+      ch === "\n" && quote === "none" && pending.length > 0 &&
+      frame().kind !== "parameter"
+    ) {
       i++;
       while (pending.length > 0) {
         const doc = pending.shift()!;
@@ -226,6 +237,9 @@ export function scanShellPositions(
       continue;
     }
 
+    // no comment, (( or command starts in a parameter expansion
+    if (current.kind === "parameter") wordStart = false;
+
     if (ch === "#" && wordStart) {
       const newline = command.indexOf("\n", i);
       const end = newline === -1 ? command.length : newline;
@@ -286,6 +300,20 @@ export function scanShellPositions(
         quoteStack.push("none");
         frames.push({ kind: "backtick" });
       }
+      i++;
+      continue;
+    }
+    // `${ cmd; }` and `${| cmd; }` hold commands, not text
+    if (ch === "$" && next === "{" && !/[\s|]/.test(command[i + 2] ?? "")) {
+      frames.push({ kind: "parameter" });
+      record(i, i + 2, "unquoted");
+      i += 2;
+      wordStart = false;
+      continue;
+    }
+    if (current.kind === "parameter") {
+      record(i, i + 1, "unquoted");
+      if (ch === "}") frames.pop();
       i++;
       continue;
     }
@@ -354,6 +382,10 @@ function bareWordAt(command: string, start: number): string | undefined {
 function startWord(sub: CommandSubstitution, word: string | undefined): void {
   const last = sub.open.length - 1;
   switch (sub.open[last]) {
+    case "function-name":
+      sub.open.pop();
+      sub.commandStart = true;
+      return;
     case "subject":
       sub.open[last] = "in";
       return;
@@ -370,6 +402,7 @@ function startWord(sub: CommandSubstitution, word: string | undefined): void {
   }
   if (!sub.commandStart) return;
   if (word === "case") sub.open.push("subject");
+  else if (word === "function") sub.open.push("function-name");
   else if (word === "esac" && sub.open[last] === "body") sub.open.pop();
   sub.commandStart = word !== undefined && COMMAND_FOLLOWS.has(word);
 }
