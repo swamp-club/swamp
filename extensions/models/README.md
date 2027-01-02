@@ -12,8 +12,8 @@ runs that by itself.
 - **Records:** the phase is `state` in `_lifecycle`. The others are named
   `swampPlan`, `swampPullRequest` and so on. What the plan and the reviews are
   judged by is kept in `issue-42-plan` and `issue-42-findings`.
-- **Changing the kit:** pull the new version, commit the list, and run the tests
-  in `issue_factory_e2e/`, which use the pinned versions.
+- **Changing it:** `ISSUE_FACTORY.md` says how the factory fits together, where
+  each kind of change goes, and how to take a new version of the kit.
 
 An issue that began on the model below is finished there. Everything that
 follows describes that model, `@swamp/issue-lifecycle`. The phases, rules and
