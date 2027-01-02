@@ -78,7 +78,7 @@ const onIssues = commands.filter(({ line }) =>
 
 Deno.test("issue lifecycle skill: every command is of a kind this test knows", () => {
   const known =
-    /^(behavior|model|data (query|list)|workflow (run|history)|issue feature|<command>) /;
+    /^(behavior|model|data (query|list)|workflow (run|history)|issue feature|<command>) |^extension install$/;
   assertEquals(commands.filter(({ line }) => !known.test(line)), []);
 });
 

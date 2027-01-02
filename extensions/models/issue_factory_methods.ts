@@ -386,31 +386,20 @@ async function settledPullRequest(context: Context) {
 const carriedBy = async (context: Context): Promise<LinkedIssueData[]> =>
   (await read(context, "swampLinkedIssues"))?.issues ?? [];
 
-/**
- * Until the switch the Lab must be named for each command, so that no test and
- * no trial writes to the real one with the sign-in of this machine.
- */
-function namedLab() {
-  const swampClubUrl = Deno.env.get("ISSUE_FACTORY_LAB_URL");
-  const swampClubApiKey = Deno.env.get("ISSUE_FACTORY_LAB_KEY");
-  if (!swampClubUrl || !swampClubApiKey) {
-    throw new Error(
-      "Set ISSUE_FACTORY_LAB_URL and ISSUE_FACTORY_LAB_KEY for this command. Until the issue factory replaces the issue lifecycle, it never uses the sign-in of this machine.",
-    );
-  }
-  return { swampClubUrl, swampClubApiKey };
-}
-
 /** The issue in the Lab, or null when the Lab cannot be reached. */
 const lab = (context: Context) =>
   createSwampClubClient(
-    { issueNumber: issueNumberOf(context), ...namedLab() },
+    { issueNumber: issueNumberOf(context) },
     context.logger,
   );
 
 async function requireLab(context: Context): Promise<SwampClubClient> {
   const sc = await lab(context);
-  if (!sc) throw new Error("swamp-club is not reachable.");
+  if (!sc) {
+    throw new Error(
+      "swamp-club is not reachable or credentials are missing. Set SWAMP_API_KEY or run `swamp auth login`.",
+    );
+  }
   return sc;
 }
 
@@ -531,7 +520,6 @@ function method<S extends z.ZodType>(
     ...options,
     arguments: schema,
     execute: async (args: z.infer<S>, context: Context) => {
-      if (options.kind !== "read") namedLab();
       return { dataHandles: await execute(args, context) };
     },
   };

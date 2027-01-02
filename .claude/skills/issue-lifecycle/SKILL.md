@@ -46,9 +46,27 @@ human: "The `swamp` binary is not installed or not on your PATH. Install it
 before continuing." Do not fall back to `deno run dev`.
 
 The commands below use `swamp behavior run`, which needs a current binary. If it
-reports an unknown command, run `swamp update` first. If it reports missing
-source files or that the type `@swamp/factory/item` is not found, run
-`swamp extension install`.
+reports an unknown command, run `swamp update` first.
+
+**Install the kit yourself.** The steps run on three extensions that this
+repository pins. Once per session, right after the existence check and before
+the first step, run:
+
+```
+swamp extension install
+```
+
+- Give it the same `--repo-dir` as every other command. It changes nothing when
+  the pinned versions are already there.
+- If it installed something, tell the human in one line which extensions.
+  Continue without asking.
+- If it fails, for example offline, **stop** and show the human the error. Do
+  not run a step: without this, a step may run on an older version of the kit.
+- Skip it for an issue on the older lifecycle, which does not use the kit.
+
+If swamp answers `Unknown method 'swamp_start'`, the checkout it ran in (the one
+given with `--repo-dir`) is older than this skill. **Stop** and ask the human to
+bring that checkout up to date with main.
 
 **Never auto-approve.** Always stop and show the plan to the human. Always ask
 for feedback. Only call `approve` when the human explicitly says to proceed.
@@ -100,7 +118,8 @@ attestation to flow through.
    Read `number` from the JSON output — that is `<N>` in every command below.
    `--body` requires `--title`; without both, the command opens an editor.
 
-3. **Start the lifecycle:**
+3. **Install the kit** (see "Install the kit yourself" above) and **start the
+   lifecycle:**
 
    ```
    swamp behavior run @swamp/factory/item swamp_start issue-<N>
@@ -213,7 +232,8 @@ swamp data query 'modelName == "issue-<N>" && name in ["_lifecycle", "state-main
   NOT call `start`.**
 - If the entry has a **`phase`** instead, the issue is on the older lifecycle.
   Go to "An Issue on the Older Lifecycle". **Do NOT call `start`.**
-- If `results` is **empty** (model or data not found), the issue is new — run:
+- If `results` is **empty** (model or data not found), the issue is new. Install
+  the kit (see "Install the kit yourself" above), then run:
 
 ```
 swamp behavior run @swamp/factory/item swamp_start issue-<N>
@@ -343,6 +363,9 @@ If the human comes back to an in-progress issue, check the current phase:
 ```
 swamp data query 'modelName == "issue-<N>" && name in ["_lifecycle", "state-main"]' --select content --json
 ```
+
+Install the kit first (see "Install the kit yourself" above), unless the issue
+is on the older lifecycle.
 
 Read `results[0].state` from the response. **Do NOT call `start` to resume** —
 `start` unconditionally resets the phase to `triaging`, destroying progress.

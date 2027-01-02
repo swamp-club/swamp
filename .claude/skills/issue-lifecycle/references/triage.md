@@ -19,7 +19,8 @@ swamp data query 'modelName == "issue-<N>" && name in ["_lifecycle", "state-main
   `start`** — go to the "Resuming a Session" section in SKILL.md and use the
   phase-to-action table to pick up where the issue left off.
 - If `results` is **empty** (no data found), the model instance hasn't been
-  created yet — proceed with step 1 below.
+  created yet — install the kit ("Install the kit yourself" in SKILL.md), then
+  proceed with step 1 below.
 
 ## 1. Start the Lifecycle
 

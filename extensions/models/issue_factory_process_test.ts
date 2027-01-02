@@ -17,14 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { z } from "zod";
 import { assertProcessConformance } from "./_lib/factory_kit/testing/process_conformance.ts";
 import { Phase, TRANSITIONS } from "./_lib/schemas.ts";
 import { methods } from "./issue_factory_methods.ts";
 import { extension, steps } from "./issue_factory_process.ts";
 import { model } from "./issue_lifecycle.ts";
-import { withMockedEnv } from "../../src/infrastructure/persistence/path_test_helpers.ts";
 
 const { lifecycle } = extension;
 const transitions: Record<
@@ -152,37 +151,4 @@ Deno.test("issue factory: the process passes the kit's process@1", () => {
     { lifecycle, workingStates: [], drivenBy: "person" },
     "swamp",
   );
-});
-
-Deno.test("issue factory: no step runs without an address and a key for the Lab", async () => {
-  const named = {
-    ISSUE_FACTORY_LAB_URL: "http://127.0.0.1:2",
-    ISSUE_FACTORY_LAB_KEY: "fake",
-  };
-  const touched: string[] = [];
-  // Anything a step uses of this is a step that did not refuse first.
-  const context = new Proxy({}, {
-    get: (_, name) => {
-      touched.push(String(name));
-      throw new Error("reached");
-    },
-  });
-  for (const missing of Object.keys(named)) {
-    await withMockedEnv({ ...named, [missing]: undefined }, async () => {
-      for (const [name, { execute }] of Object.entries(methods)) {
-        if (name === "review") continue;
-        await assertRejects(
-          () =>
-            (execute as (a: unknown, c: unknown) => Promise<unknown>)(
-              {},
-              context,
-            ),
-          Error,
-          "Set ISSUE_FACTORY_LAB_URL and ISSUE_FACTORY_LAB_KEY",
-          name,
-        );
-      }
-    });
-  }
-  assertEquals(touched, []);
 });

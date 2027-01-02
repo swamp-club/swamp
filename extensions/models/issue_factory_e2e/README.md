@@ -14,6 +14,7 @@ One group alone:
 deno test -A --filter "a rule is gone" extensions/models/issue_factory_e2e/gates.ts
 ```
 
-Run today's lifecycle in a scratch repo only through this harness. On its own it
-uses the sign-in of the machine, so its `start` would write to the real issue of
-that number in the Lab.
+Run either lifecycle in a scratch repo only through this harness. On their own
+they use the sign-in of the machine, so a `start` would write to the real issue
+of that number in the Lab. The harness takes every way to the real Lab out of
+its copy of the code, and stops if there is a new one.

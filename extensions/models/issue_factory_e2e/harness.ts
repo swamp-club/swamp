@@ -26,7 +26,7 @@ import {
 } from "../_lib/fake_swamp_club_test_helper.ts";
 
 const MODELS = dirname(dirname(fromFileUrl(import.meta.url)));
-const KIT = ["item", "plan", "findings"];
+const PINNED = "upstream_extensions.json";
 const SOURCES = [
   "issue_factory_process.ts",
   "issue_factory_methods.ts",
@@ -147,9 +147,35 @@ export class Repo implements AsyncDisposable {
     );
   }
 
+  /**
+   * `swamp` itself needs the sign-in of this machine, so only the lifecycle's own
+   * code gets another. Every way it can find the real Lab is taken out of the copy.
+   */
+  async #holdToTheFakeLab(client: string) {
+    let source = await Deno.readTextFile(client);
+    for (
+      const [real, fake] of [
+        ['get("XDG_CONFIG_HOME")', 'get("FAKE_CONFIG_HOME")'],
+        ['get("HOME")', 'get("FAKE_HOME")'],
+        ['get("SWAMP_API_KEY")', 'get("FAKE_API_KEY")'],
+        ['get("SWAMP_CLUB_URL")', 'get("FAKE_CLUB_URL")'],
+        ['"https://swamp-club.com"', '"http://127.0.0.1:2"'],
+      ]
+    ) {
+      if (!source.includes(real)) {
+        throw new Error(`the Lab is no longer found through ${real}`);
+      }
+      source = source.replaceAll(real, fake);
+    }
+    const left = source.match(/Deno\.env\.get\("(?!FAKE_)\w+"\)/g);
+    if (left) throw new Error(`the Lab may also be found through ${left}`);
+    await Deno.writeTextFile(client, source);
+  }
+
   /** `change` edits the copied sources, to see what a missing rule lets through. */
   static async create(
     change: (path: string, source: string) => string = (_, source) => source,
+    { kit = true } = {},
   ): Promise<Repo> {
     const repo = new Repo(
       await Deno.makeTempDir({ prefix: "issue-factory-" }),
@@ -159,24 +185,14 @@ export class Repo implements AsyncDisposable {
     try {
       await repo.#setUpPretence();
       await repo.#must("repo", "init", "--tool", "none");
-      for (const name of KIT) {
-        await repo.#must("extension", "pull", `@swamp/factory/${name}`);
-      }
       const models = join(repo.dir, "extensions", "models");
+      await Deno.mkdir(models, { recursive: true });
+      await Deno.copyFile(join(MODELS, PINNED), join(models, PINNED));
+      if (kit) await repo.#must("extension", "install");
       await copy(join(MODELS, "_lib"), join(models, "_lib"), {
         overwrite: true,
       });
-      // `swamp` itself needs the real sign-in, so only this code gets another.
-      const client = join(models, "_lib", "swamp_club.ts");
-      const source = await Deno.readTextFile(client);
-      const pretended = source.replace(
-        '"XDG_CONFIG_HOME"',
-        '"FAKE_CONFIG_HOME"',
-      );
-      if (pretended === source) {
-        throw new Error("the sign-in is read elsewhere");
-      }
-      await Deno.writeTextFile(client, pretended);
+      await repo.#holdToTheFakeLab(join(models, "_lib", "swamp_club.ts"));
       for (const file of SOURCES) {
         const source = await Deno.readTextFile(join(MODELS, file));
         await Deno.writeTextFile(join(models, file), change(file, source));
@@ -383,11 +399,7 @@ export class Factory extends Side {
       this.name,
       `swamp_${method}`,
       input,
-      {
-        ISSUE_FACTORY_LAB_URL: this.lab.url,
-        ISSUE_FACTORY_LAB_KEY: "fake",
-        ...env,
-      },
+      env,
       "@swamp/factory/item",
     );
     return {

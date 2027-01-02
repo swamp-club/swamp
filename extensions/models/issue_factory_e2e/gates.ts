@@ -722,6 +722,58 @@ Deno.test("issue factory: both sides do the same while the Lab is down", async (
   await troubled(repo, "down", inTrouble["from start to done"]);
 });
 
+Deno.test("issue factory: the skill's own commands take a checkout without the kit to triage", async () => {
+  const skill = await Deno.readTextFile(
+    new URL(
+      "../../../.claude/skills/issue-lifecycle/SKILL.md",
+      import.meta.url,
+    ),
+  );
+  const [, query] = /^swamp data query '([^']+)'/m.exec(skill)!;
+  const [, install] = /^swamp (extension install)$/m.exec(skill)!;
+  await using repo = await Repo.create(undefined, { kit: false });
+  const factory = await repo.factory();
+  const pins = `${repo.dir}/extensions/models/upstream_extensions.json`;
+  const pinned = await Deno.readTextFile(pins);
+  const versions = Object.entries(
+    JSON.parse(pinned) as Record<string, { version: string }>,
+  );
+  const manifest = (name: string) =>
+    `${repo.dir}/.swamp/pulled-extensions/${name}/manifest.yaml`;
+  const installs = async () => {
+    const { success, text } = await repo.swamp(install.split(" "));
+    assert(success, text);
+    for (const [name, { version }] of versions) {
+      const found = await Deno.readTextFile(manifest(name));
+      assertStringIncludes(found, version, name);
+    }
+    assertEquals(await Deno.readTextFile(pins), pinned);
+  };
+
+  const { stdout } = await repo.swamp([
+    "data",
+    "query",
+    query.replace("<N>", String(factory.number)),
+    "--json",
+  ]);
+  assertEquals(JSON.parse(stdout).results, []);
+  await installs();
+  await walk(factory, [ok("start"), ok("triage", triage)]);
+
+  // An older kit is still there after the pinned version changed.
+  const older = manifest("@swamp/factory/plan");
+  await Deno.chmod(older, 0o644);
+  await Deno.writeTextFile(
+    older,
+    (await Deno.readTextFile(older)).replace(
+      /^version: .*$/m,
+      'version: "2026.12.30.1"',
+    ),
+  );
+  await installs();
+  await walk(factory, [ok("plan", plan())]);
+});
+
 // Swamp refuses this itself. The process relies on it.
 Deno.test("issue factory: an issue is on one of the two lifecycles, never on both", async () => {
   await using repo = await Repo.create();
