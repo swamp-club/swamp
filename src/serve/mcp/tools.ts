@@ -537,7 +537,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "data_search",
     title: "Search data",
     description:
-      `Find data items on this swamp server that your token may read, by text and filters, newest version of each: metadata only, no content. At most ${DATA_MAX_LIMIT} (default ${DATA_DEFAULT_LIMIT}). The limit is applied before items you may not read are removed, so a page can come back short and cannot be paged: use data_query with sort and cursor to page.`,
+      `Find data items on this swamp server that your token may read, by text and filters, newest version of each: metadata only, no content. At most ${DATA_MAX_LIMIT} (default ${DATA_DEFAULT_LIMIT}). The limit counts only items you may read, and limited says whether there are more: narrow the search, or page with data_query's sort and cursor.`,
     inputSchema: z.object({
       query: z.string().max(1024).optional().describe(
         "Text to match against names, types and owners; leave it out to list.",

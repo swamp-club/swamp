@@ -86,6 +86,8 @@ export interface DataSearchInput {
   streaming?: boolean;
   tags?: Record<string, string>;
   limit?: number;
+  /** decided before the limit, so `total` and `limited` count only what it keeps */
+  include?: (item: DataSearchItem) => Promise<boolean>;
 }
 
 export function parseDuration(duration: string): number {
@@ -214,6 +216,18 @@ function buildFilters(input: DataSearchInput): Record<string, string> {
   return filters;
 }
 
+async function includedOf(
+  items: DataSearchItem[],
+  include: DataSearchInput["include"],
+): Promise<DataSearchItem[]> {
+  if (!include) return items;
+  const included: DataSearchItem[] = [];
+  for (const item of items) {
+    if (await include(item)) included.push(item);
+  }
+  return included;
+}
+
 export async function* dataSearch(
   _ctx: LibSwampContext,
   deps: DataSearchDeps,
@@ -253,7 +267,10 @@ export async function* dataSearch(
 
       const items = await deps.findLatestItems();
 
-      const filtered = filterData(items, input);
+      const filtered = await includedOf(
+        filterData(items, input),
+        input.include,
+      );
 
       filtered.sort(
         (a, b) =>

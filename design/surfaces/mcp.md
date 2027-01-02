@@ -191,11 +191,10 @@ keeps its identity and drops its attributes and content. `data_get` cuts text
 content at 256 KiB on a character boundary, marks it truncated and gives its
 full `contentLength`; binary content is not returned. Server paths
 (`contentPath`, a record's `path`) and the CLI's hints (deprecation warnings,
-replacement queries) are dropped. `data_search` applies its limit before
-unreadable items are removed and has no offset, so a page can come back short;
-`data_query` with `sortBy` and `cursor` pages. A read past the 30 s deadline is
-abandoned here but finishes on serve, which checks cancellation only once a read
-is done.
+replacement queries) are dropped. The limit of `data_search` counts only
+readable items, and it has no offset; `data_query` with `sortBy` and `cursor`
+pages. A read past the 30 s deadline is abandoned here but finishes on serve,
+which checks cancellation only once a read is done.
 
 A sensitive field is stored as its vault reference and read back as stored, as
 on every other surface; no data tool resolves it.

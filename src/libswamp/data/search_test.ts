@@ -24,6 +24,7 @@ import {
   dataSearch,
   type DataSearchDeps,
   type DataSearchEvent,
+  type DataSearchInput,
   type DataSearchItem,
   parseDuration,
   parseTags,
@@ -325,4 +326,39 @@ Deno.test("parseTags: parses KEY=VALUE strings", () => {
   assertEquals(parseTags([]), {});
   assertThrows(() => parseTags(["noequals"]), UserError, "Invalid tag format");
   assertThrows(() => parseTags(["=value"]), UserError, "Invalid tag format");
+});
+
+Deno.test("dataSearch: include is decided before the limit, total and limited", async () => {
+  const items = ["a1", "b1", "a2", "b2", "a3"].map((name, i) =>
+    makeSearchItem({
+      id: name,
+      name,
+      createdAt: new Date(Date.UTC(2026, 0, 1 + i)).toISOString(),
+    })
+  );
+  const asked: string[] = [];
+  const search = async (input: DataSearchInput) => {
+    const events = await collect<DataSearchEvent>(
+      dataSearch(createLibSwampContext(), makeDeps(items), {
+        ...input,
+        include: (item) => {
+          asked.push(item.name);
+          return Promise.resolve(item.name.startsWith("a"));
+        },
+      }),
+    );
+    const { data } = events.at(-1) as Extract<
+      DataSearchEvent,
+      { kind: "completed" }
+    >;
+    return [data.results.map((r) => r.name), data.total, data.limited];
+  };
+
+  assertEquals(await search({ limit: 2 }), [["a3", "a2"], 3, true]);
+  assertEquals(await search({ limit: 3 }), [["a3", "a2", "a1"], 3, false]);
+  assertEquals(await search({ query: "b", limit: 1 }), [[], 0, false]);
+
+  asked.length = 0;
+  await search({ query: "2" });
+  assertEquals(asked, ["a2", "b2"]);
 });
