@@ -3,15 +3,16 @@ name: swamp
 description: >
   Swamp CLI — create and run behaviors (formerly models), build and validate
   workflows, query and manage data, store and retrieve vault secrets, develop
-  and publish extensions, initialize repos, run reports, file issues, read the
+  and publish extensions, initialize repos, run reports, track active and past
+  runs, serve a repo to a team with access control, file issues, read the
   Swamp Club inbox, and troubleshoot errors. Triggers on swamp commands (swamp
-  behavior, swamp behavior run, swamp model, swamp workflow, swamp vault, swamp
-  data, swamp inbox), inbox messages and notices, extension development, repo
-  setup, building an automated factory from the @swamp/factory kit, or
-  diagnostic questions. Do NOT use for getting started / onboarding
-  (use swamp-getting-started), pull requests, git operations, worktree
-  management, cron/agent scheduling, or general coding tasks unrelated to
-  swamp.
+  behavior, swamp behavior run, swamp model, swamp workflow, swamp vault,
+  swamp data, swamp report, swamp run, swamp serve, swamp inbox), inbox
+  messages and notices, extension development, repo setup, building an
+  automated factory from the @swamp/factory kit, or diagnostic questions. Do
+  NOT use for getting started / onboarding (use swamp-getting-started), pull
+  requests, git operations, worktree management, cron/agent scheduling, or
+  general coding tasks unrelated to swamp.
 metadata:
   github-repo: https://github.com/swamp-club/swamp
   github-pinned: bundled-with-swamp

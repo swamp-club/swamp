@@ -17,6 +17,10 @@ machine-readable output.
   needs data from two behaviors matched, looked up or grouped, add a step that
   runs a behavior method doing it in code, and read its output (see
   [joins.md](../data/references/joins.md)).
+- **Ask before you save a drafted workflow** — `swamp workflow create --from`
+  with `--json` does not ask the user. Show them what it runs, its `notices` and
+  its `warnings`, and save with `--digest` only after they agree (see "Create
+  from a Draft" in [reference.md](reference.md)).
 
 Correct flow: sketch the stages → `swamp workflow create <name> --json` → edit
 the YAML → validate → run.
