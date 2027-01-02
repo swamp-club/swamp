@@ -63,34 +63,40 @@ const files = new Map(
 
 interface Command {
   page: string;
-  type: string;
-  method: string;
-  inputs: string[];
+  line: string;
 }
+/** Every swamp command in a code block, on one line. */
 const commands: Command[] = Object.entries(pages).flatMap(([page, text]) =>
-  [
-    ...text.replaceAll(/\\\n\s*/g, "").matchAll(
-      /swamp (?:behavior|model) run (@swamp\/(?:issue-lifecycle|factory)\S*) (\S+) (.*)/g,
-    ),
-  ].map(([, type, method, rest]) => ({
-    page,
-    type,
-    method,
-    inputs: [
-      ...[...rest.matchAll(/--input (\w+)=/g)].map(([, name]) => name),
-      ...[...rest.matchAll(/--input-file (\S+)/g)].flatMap(([, path]) =>
-        Object.keys(files.get(path.replace("-v2", "")) ?? {})
-      ),
-    ],
-  }))
+  [...text.matchAll(/^ *```\w*\n([\s\S]*?)^ *```$/gm)].flatMap(([, block]) =>
+    [...block.replaceAll(/\\\n\s*/g, "").matchAll(/\bswamp (?!\()(.+)/g)]
+      .map(([, line]) => ({ page, line }))
+  )
+);
+const onIssues = commands.filter(({ line }) =>
+  /^(behavior|model) (?!output )/.test(line)
 );
 
+Deno.test("issue lifecycle skill: every command is of a kind this test knows", () => {
+  const known =
+    /^(behavior|model|data (query|list)|workflow (run|history)|issue feature|<command>) /;
+  assertEquals(commands.filter(({ line }) => !known.test(line)), []);
+});
+
 Deno.test("issue lifecycle skill: every command is a step, with the inputs it takes", () => {
-  assert(commands.length >= 35, `only ${commands.length} commands found`);
-  for (const { page, type, method, inputs } of commands) {
-    const at = `${page}: ${method}`;
-    assertEquals(type, "@swamp/factory/item", at);
+  assert(onIssues.length >= 35, `only ${onIssues.length} steps found`);
+  for (const { page, line } of onIssues) {
+    const at = `${page}: ${line}`;
+    const [, method, rest] =
+      /^behavior run @swamp\/factory\/item (\w+) issue-(?:<[NM]>|\d+)( .*)?$/
+        .exec(line) ?? [];
+    assert(method, `${at} does not run a step on an issue`);
     assert(method in methods, `${at} is not a step`);
+    const inputs = [
+      ...[...(rest ?? "").matchAll(/--input (\w+)=/g)].map(([, name]) => name),
+      ...[...(rest ?? "").matchAll(/--input-file (\S+)/g)].flatMap(([, path]) =>
+        Object.keys(files.get(path.replace("-v2", "")) ?? {})
+      ),
+    ];
     const { all, required } = inputsOf(method);
     assertEquals(inputs.filter((name) => !all.includes(name)), [], at);
     assertEquals(required.filter((name) => !inputs.includes(name)), [], at);
@@ -171,7 +177,9 @@ Deno.test("issue lifecycle skill: an issue on the older lifecycle can be finishe
     .map(([, name]) => name);
   assertEquals(own, [
     "_lifecycle",
+    "swampContext",
     "swampPlan",
+    "swampVerificationResult",
     "swampPullRequest",
     "swampPrWatch",
   ]);

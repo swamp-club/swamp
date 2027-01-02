@@ -34,6 +34,10 @@ This uses direct type execution to auto-create the model definition and run
 `start` in a single command. The definition is stored in
 `.swamp/auto-definitions/` (not `models/`).
 
+If swamp answers that the definition exists with another type, the issue began
+on the older lifecycle. **Never delete the definition** — finish the issue
+there, as "An Issue on the Older Lifecycle" in SKILL.md says.
+
 > **Warning:** `start` unconditionally resets the phase to `triaging`. Only call
 > it once when beginning a new lifecycle. Never use it to resume an in-progress
 > issue — it will destroy all progress (classification, plan, approvals).

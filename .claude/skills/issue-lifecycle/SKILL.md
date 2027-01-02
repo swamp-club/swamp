@@ -376,8 +376,9 @@ changes:
 - **Commands:** `swamp behavior run @swamp/issue-lifecycle <step> issue-<N>`,
   with the step's name without `swamp_` and the same inputs.
 - **Records:** `state-main` (field `phase`) for `_lifecycle` (field `state`),
-  `plan-main` for `swampPlan`, `pullRequest-main` for `swampPullRequest`,
-  `prWatch-main` for `swampPrWatch`.
+  `context-main` for `swampContext`, `plan-main` for `swampPlan`,
+  `verificationResult-main` for `swampVerificationResult`, `pullRequest-main`
+  for `swampPullRequest`, `prWatch-main` for `swampPrWatch`.
 - **`notify`:** if it fails and the phase is already `summarizing`, the
   contributor was thanked. Do not re-run it. Continue with `summarize`.
 
