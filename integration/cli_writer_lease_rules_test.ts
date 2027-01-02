@@ -67,7 +67,7 @@ const PINNED = [
   "src/cli/commands/model_reconnect.ts :: createModelReconnectCommand",
   // Saves the evaluated definition.
   "src/cli/commands/model_evaluate.ts :: createModelEvaluateCommand",
-  "src/cli/commands/model_method_run.ts :: createModelMethodRunCommand",
+  "src/cli/commands/model_method_run.ts :: runMethodInCheckout",
   // Opens as a writer only with --fix, which reaps rows and settles orphaned runs.
   "src/cli/commands/run.ts :: runDoctorCommand",
   "src/cli/commands/serve.ts :: serveCommand",

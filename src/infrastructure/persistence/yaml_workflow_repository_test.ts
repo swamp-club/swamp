@@ -43,6 +43,7 @@ import { Workflow } from "../../domain/workflows/workflow.ts";
 import { Job } from "../../domain/workflows/job.ts";
 import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
+import { WorkflowNameTakenError } from "../../domain/workflows/workflow_name_taken.ts";
 import { createWorkflowId } from "../../domain/workflows/workflow_id.ts";
 import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_error.ts";
 import { errorPaths, UserError } from "../../domain/errors.ts";
@@ -1289,5 +1290,57 @@ Deno.test("YamlWorkflowRepository: an empty workflow file is warned about and li
         1,
       );
     }
+  });
+});
+
+function oneStepWorkflow(name: string, description: string): Workflow {
+  return Workflow.create({
+    name,
+    description,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [Step.create({ name: "s", task: StepTask.model("m", "run") })],
+      }),
+    ],
+  });
+}
+
+Deno.test("YamlWorkflowRepository.create: two at once give one success and one refusal (swamp-club#6735)", async () => {
+  await withTempDir(async (dir) => {
+    const results = await Promise.allSettled(
+      ["first", "second"].map((by) =>
+        new YamlWorkflowRepository(dir).create(oneStepWorkflow("deploy", by))
+      ),
+    );
+    const refused = results.flatMap((r) =>
+      r.status === "rejected" ? [r.reason] : []
+    );
+    assertEquals(refused.length, 1);
+    assertEquals(refused[0] instanceof WorkflowNameTakenError, true);
+    const won = results[0].status === "fulfilled" ? "first" : "second";
+    const stored = await new YamlWorkflowRepository(dir).findByName("deploy");
+    assertEquals(stored?.description, won);
+  });
+});
+
+Deno.test("YamlWorkflowRepository.create: a file that declares another name is not replaced (swamp-club#6735)", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRepository(dir);
+    await repo.create(oneStepWorkflow("foo", "renamed by hand"));
+    const path = join(dir, "workflows", "workflow-foo.yaml");
+    const byHand = (await Deno.readTextFile(path)).replace(
+      "name: foo",
+      "name: bar",
+    );
+    await Deno.writeTextFile(path, byHand);
+
+    const fresh = new YamlWorkflowRepository(dir);
+    assertEquals(await fresh.findByName("foo"), null);
+    await assertRejects(
+      () => fresh.create(oneStepWorkflow("foo", "new")),
+      WorkflowNameTakenError,
+    );
+    assertEquals(await Deno.readTextFile(path), byHand);
   });
 });

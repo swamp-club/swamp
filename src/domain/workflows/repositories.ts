@@ -65,6 +65,9 @@ export interface WorkflowRepository {
 
   save(workflow: Workflow): Promise<void>;
 
+  /** never replaces: throws WorkflowNameTakenError when its file exists */
+  create(workflow: Workflow): Promise<void>;
+
   delete(id: WorkflowId, name?: string): Promise<void>;
 
   nextId(): WorkflowId;

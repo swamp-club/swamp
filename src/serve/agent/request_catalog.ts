@@ -475,6 +475,7 @@ export const REQUEST_CATALOG: RequestCatalog = {
   "workflow.recover": WRITES,
   "workflow.cancel": WRITES,
   "workflow.create": WRITES,
+  "workflow.create_from_draft": WRITES,
   "workflow.delete": WRITES,
   "workflow.edit": WRITES,
   "workflow.trigger.set": WRITES,

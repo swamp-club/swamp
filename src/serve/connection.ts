@@ -65,6 +65,7 @@ import {
   SERVE_CAPABILITY_SCHEDULE_TIMEZONE,
   SERVE_CAPABILITY_SIGNAL_SCOPE,
   SERVE_CAPABILITY_SIGNAL_START,
+  SERVE_CAPABILITY_WORKFLOW_DRAFTS,
   type ServerRequest,
 } from "./protocol.ts";
 import {
@@ -163,6 +164,7 @@ import {
   handleWorkflowApprove,
   handleWorkflowCancel,
   handleWorkflowCreate,
+  handleWorkflowCreateFromDraft,
   handleWorkflowDelete,
   handleWorkflowEdit,
   handleWorkflowEvaluate,
@@ -1672,6 +1674,15 @@ const WorkflowCreateRequestSchema = z.object({
   }),
 });
 
+const WorkflowCreateFromDraftRequestSchema = z.object({
+  type: z.literal("workflow.create_from_draft"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    name: z.string().min(1),
+    workflow: z.record(z.string(), z.unknown()),
+  }),
+});
+
 const WorkflowDeleteRequestSchema = z.object({
   type: z.literal("workflow.delete"),
   id: z.string().min(1).max(256),
@@ -2143,6 +2154,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   ModelTypeDescribeRequestSchema,
   ModelTypeSearchRequestSchema,
   WorkflowCreateRequestSchema,
+  WorkflowCreateFromDraftRequestSchema,
   WorkflowDeleteRequestSchema,
   WorkflowEditRequestSchema,
   WorkflowValidateRequestSchema,
@@ -2753,6 +2765,7 @@ export function handleMessage(
                 SERVE_CAPABILITY_SIGNAL_START,
                 SERVE_CAPABILITY_DATA_MODEL_TYPE,
                 SERVE_CAPABILITY_DEFINITION_TAGS,
+                SERVE_CAPABILITY_WORKFLOW_DRAFTS,
               ],
             },
           }),
@@ -4983,6 +4996,22 @@ export function handleMessage(
         confirmed(() =>
           withSyncGate(ctx.syncGate, () =>
             handleWorkflowCreate(
+              socket,
+              ctx,
+              request.id,
+              request.payload,
+              controller,
+              principal,
+            ))
+        ),
+        auditOpts("admin", "workflow", request.payload?.name ?? "*"),
+      );
+      break;
+    case "workflow.create_from_draft":
+      task = audited(
+        confirmed(() =>
+          withSyncGate(ctx.syncGate, () =>
+            handleWorkflowCreateFromDraft(
               socket,
               ctx,
               request.id,

@@ -19,11 +19,21 @@
 
 import "../src/domain/models/models.ts";
 import { AsyncResource } from "node:async_hooks";
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import type { ModelType } from "../src/domain/models/model_type.ts";
+import { Job } from "../src/domain/workflows/job.ts";
+import { Step } from "../src/domain/workflows/step.ts";
+import { StepTask } from "../src/domain/workflows/step_task.ts";
+import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { configEditConflictOf } from "../src/domain/datastore_v3/config_edit_conflict.ts";
 import { runAsUserConfigEdit } from "../src/infrastructure/datastore_v3/config_edit_scope.ts";
+import { ServeCommitRefusedError } from "../src/infrastructure/datastore_v3/serve_upstream_errors.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import type { RepositoryContext } from "../src/infrastructure/persistence/repository_factory.ts";
 import { requireInitializedRepo } from "../src/cli/repo_context.ts";
@@ -421,6 +431,75 @@ Deno.test({
         ),
         true,
       );
+    });
+  },
+});
+
+function deployBy(by: string): Workflow {
+  return Workflow.create({
+    name: "deploy",
+    description: by,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [Step.create({ name: "s", task: StepTask.model("m", "run") })],
+      }),
+    ],
+  });
+}
+
+Deno.test({
+  name:
+    "serve upstream config conflict: two checkouts creating one workflow at once through serve get exactly one success (swamp-club#6735)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        managedConfig: true,
+        grants: [...MEMBER, {
+          actions: ["read", "write"],
+          kind: "workflow",
+          pattern: "deploy",
+        }],
+      });
+      const bucket = scratch.bucket();
+      const a = await scratch.client("a", { bucket, managedConfig: true });
+      const b = await scratch.client("b", { bucket, managedConfig: true });
+      const env = serveEnv(serve, "alice-token");
+      const outside = AsyncResource.bind(
+        <T>(fn: () => Promise<T>): Promise<T> => fn(),
+      ) as <T>(fn: () => Promise<T>) => Promise<T>;
+
+      // b's command is open and sees the name free when a's create lands
+      const error = await assertRejects(() =>
+        userEdit(scratch, b, env, async (repos) => {
+          assertEquals(await repos.workflowRepo.findByName("deploy"), null);
+          await outside(() =>
+            runAsUserConfigEdit(() =>
+              writeInOpenCommand(
+                scratch,
+                a,
+                env,
+                (aRepos) => aRepos.workflowRepo.create(deployBy("A")),
+              )
+            )
+          );
+          await repos.workflowRepo.create(deployBy("B"));
+        })
+      );
+      // serve refuses it before the commit's own check: another id holds the file
+      assert(error instanceof ServeCommitRefusedError, String(error));
+      assertStringIncludes(error.message, "workflow-deploy.yaml");
+      for (const client of [a, b]) {
+        const stored = await readCommand(
+          scratch,
+          client,
+          env,
+          (repos) => repos.workflowRepo.findByName("deploy"),
+        );
+        assertEquals(stored?.description, "A");
+      }
     });
   },
 });

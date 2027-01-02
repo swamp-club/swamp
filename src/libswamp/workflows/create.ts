@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { basename } from "@std/path";
 import {
   Workflow,
   workflowNameViolation,
@@ -24,13 +25,15 @@ import {
 import { Job } from "../../domain/workflows/job.ts";
 import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
+import { WorkflowNameTakenError } from "../../domain/workflows/workflow_name_taken.ts";
 import type { WorkflowId } from "../../domain/workflows/workflow_id.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
+import { listBrokenWorkflows, workflowsDirFor } from "./broken_workflow.ts";
 import type { LibSwampContext } from "../context.ts";
 import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
-import { alreadyExists, validationFailed } from "../errors.ts";
+import { alreadyExists, forbidden, validationFailed } from "../errors.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 export interface WorkflowCreateStepData {
@@ -59,6 +62,10 @@ export type WorkflowCreateEvent =
 
 export interface WorkflowCreateInput {
   name: string;
+  /** saved as it is, in place of the example; from workflowOfDraft */
+  drafted?: Workflow;
+  /** asked once the name is known to be free; false saves nothing */
+  authorizeDrafted?: (workflow: Workflow) => Promise<boolean>;
   /**
    * The principal that sent the request, as `kind:id`. It is recorded on the
    * span as `auth.principal.id` and is never used to authorize the create.
@@ -68,6 +75,9 @@ export interface WorkflowCreateInput {
 
 export interface WorkflowCreateDeps {
   findByName: (name: string) => Promise<Workflow | null>;
+  /** a file that can't be loaded holds or declares this name */
+  isBroken?: (name: string) => Promise<boolean>;
+  /** never replaces: throws WorkflowNameTakenError when the file exists */
   save: (workflow: Workflow) => Promise<void>;
   getPath: (id: WorkflowId) => string;
 }
@@ -79,8 +89,36 @@ export function createWorkflowCreateDeps(
   const repo = injectedWorkflowRepo ?? new YamlWorkflowRepository(repoDir);
   return {
     findByName: (name) => repo.findByName(name),
-    save: (workflow) => repo.save(workflow),
+    isBroken: async (name) =>
+      (await listBrokenWorkflows(workflowsDirFor(repoDir))).some((broken) =>
+        broken.name === name ||
+        basename(broken.file) === `workflow-${name}.yaml`
+      ),
+    save: (workflow) => repo.create(workflow),
     getPath: (id) => repo.getPath(id),
+  };
+}
+
+function exampleWorkflow(name: string): Workflow {
+  // the schema requires at least one job
+  const defaultJob = Job.create({
+    name: "main",
+    description: "Main job (edit or replace)",
+    steps: [
+      Step.create({
+        name: "example",
+        description: "Example step (edit or replace)",
+        task: StepTask.model("example-behavior", "run"),
+      }),
+    ],
+  });
+  return Workflow.create({ name, jobs: [defaultJob] });
+}
+
+function nameTaken(name: string): SwampError {
+  return {
+    ...alreadyExists("Workflow", name),
+    message: new WorkflowNameTakenError(name).message,
   };
 }
 
@@ -103,6 +141,17 @@ export async function* workflowCreate(
 
         ctx.logger.debug`Creating workflow: name=${input.name}`;
 
+        const { drafted } = input;
+        if (drafted !== undefined && drafted.name !== input.name) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              `The drafted workflow is named '${drafted.name}', not '${input.name}'`,
+            ),
+          };
+          return;
+        }
+
         const nameViolation = workflowNameViolation(input.name);
         if (nameViolation) {
           yield {
@@ -111,6 +160,12 @@ export async function* workflowCreate(
               `Invalid workflow name: ${input.name}. ${nameViolation}`,
             ),
           };
+          return;
+        }
+
+        // first, since the lookup throws on a broken file under this name
+        if (await deps.isBroken?.(input.name)) {
+          yield { kind: "error", error: nameTaken(input.name) };
           return;
         }
 
@@ -123,25 +178,26 @@ export async function* workflowCreate(
           return;
         }
 
-        // Create workflow with a default job (schema requires at least one job)
-        const defaultJob = Job.create({
-          name: "main",
-          description: "Main job (edit or replace)",
-          steps: [
-            Step.create({
-              name: "example",
-              description: "Example step (edit or replace)",
-              task: StepTask.model("example-behavior", "run"),
-            }),
-          ],
-        });
+        if (
+          drafted !== undefined && input.authorizeDrafted !== undefined &&
+          !await input.authorizeDrafted(drafted)
+        ) {
+          yield {
+            kind: "error",
+            error: forbidden(`Not allowed to create workflow '${input.name}'`),
+          };
+          return;
+        }
 
-        const workflow = Workflow.create({
-          name: input.name,
-          jobs: [defaultJob],
-        });
+        const workflow = drafted ?? exampleWorkflow(input.name);
 
-        await deps.save(workflow);
+        try {
+          await deps.save(workflow);
+        } catch (error) {
+          if (!(error instanceof WorkflowNameTakenError)) throw error;
+          yield { kind: "error", error: nameTaken(input.name) };
+          return;
+        }
 
         ctx.logger.debug`Created workflow with ID: ${workflow.id}`;
 

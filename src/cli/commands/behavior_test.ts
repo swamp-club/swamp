@@ -29,6 +29,7 @@ import { registerCompletionTypes } from "../completion_types.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { type AnyCommand, buildCliSchema } from "../cli_schema.ts";
 import { PREFERRED_SPELLING_EXAMPLE } from "./command_syntax.ts";
+import { runMethodInCheckout } from "./model_method_run.ts";
 import { createBehaviorCommand } from "./behavior.ts";
 import { createModelCommand } from "./model.ts";
 import { createModelMethodCommand } from "./model_method.ts";
@@ -188,9 +189,16 @@ Deno.test("behavior commands: run the same action code as their model twins, so 
     // createContext(["model", ...]) category the run-file sink keys on.
     assertEquals(String(preferred), String(legacy), behaviorPath);
   }
-  const run = String(actionHandler(behaviorRunCommand));
+  // a bundled test run may add a number to the name
   assert(
-    /createContext\([^)]*\[\s*"model",\s*"method",\s*"run",?\s*\]/.test(run),
+    /\brunMethodInCheckout\d*\(/.test(
+      String(actionHandler(behaviorRunCommand)),
+    ),
+  );
+  assert(
+    /createContext\([^)]*\[\s*"model",\s*"method",\s*"run",?\s*\]/.test(
+      String(runMethodInCheckout),
+    ),
   );
 });
 

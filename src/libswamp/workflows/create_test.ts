@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { join } from "@std/path";
 import { collect } from "../testing.ts";
 import {
   findSpan,
@@ -25,6 +26,7 @@ import {
 } from "../../infrastructure/tracing/span_test_helpers.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
+  createWorkflowCreateDeps,
   workflowCreate,
   type WorkflowCreateDeps,
   type WorkflowCreateEvent,
@@ -155,3 +157,63 @@ Deno.test("workflowCreate: records the principal on the span only when given", a
     assertEquals(span.attributes["auth.principal.id"], undefined);
   });
 });
+
+async function createIn(repoDir: string): Promise<WorkflowCreateEvent> {
+  const events = await collect<WorkflowCreateEvent>(
+    workflowCreate(createLibSwampContext(), createWorkflowCreateDeps(repoDir), {
+      name: "deploy",
+    }),
+  );
+  return events[events.length - 1];
+}
+
+Deno.test("workflowCreate: two at once give one success and one refusal (swamp-club#6735)", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const last = await Promise.all([createIn(dir), createIn(dir)]);
+    assertEquals(last.map((e) => e.kind).sort(), ["completed", "error"]);
+    const refused = last.find((e) => e.kind === "error");
+    assertEquals(
+      refused?.kind === "error" && refused.error.code,
+      "already_exists",
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+for (
+  const [what, file, content] of [
+    ["can't be parsed", "workflow-deploy.yaml", "name: [deploy\n"],
+    ["declares another name", "workflow-deploy.yaml", "other"],
+    ["is broken elsewhere", "workflow-old.yaml", "name: deploy\njobs: 1\n"],
+  ]
+) {
+  Deno.test(`workflowCreate: a file for the name that ${what} refuses the create and stays (swamp-club#6735)`, async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      await createIn(dir);
+      const created = join(dir, "workflows", "workflow-deploy.yaml");
+      const text = content === "other"
+        ? (await Deno.readTextFile(created)).replace(
+          "name: deploy",
+          "name: other",
+        )
+        : content;
+      await Deno.remove(created);
+      const path = join(dir, "workflows", file);
+      await Deno.writeTextFile(path, text);
+
+      const last = await createIn(dir);
+      assertEquals(last.kind === "error" && last.error.code, "already_exists");
+      // serve sends this message to callers
+      assertEquals(
+        last.kind === "error" && last.error.message.includes(dir),
+        false,
+      );
+      assertEquals(await Deno.readTextFile(path), text);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+}

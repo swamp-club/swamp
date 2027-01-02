@@ -70,6 +70,7 @@ function makeMockContext(
     findById: (_id: WorkflowId) => Promise.resolve(null),
     findAll: () => Promise.resolve([...workflows.values()]),
     save: (_wf: Workflow) => Promise.resolve(),
+    create: (_wf: Workflow) => Promise.resolve(),
     delete: (_id: WorkflowId) => Promise.resolve(),
     nextId: () => {
       throw new Error("not implemented");

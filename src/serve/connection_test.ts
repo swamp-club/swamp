@@ -5776,6 +5776,7 @@ Deno.test("handleMessage: server.version lists its capabilities", async () => {
     "signal-start",
     "data-model-type",
     "definition-tags",
+    "workflow-drafts",
   ]);
 });
 

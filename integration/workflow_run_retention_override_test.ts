@@ -271,6 +271,7 @@ Deno.test("automatic pass: an override on a pulled extension's workflow is not a
       findByName: fixture.workflows.findByName.bind(fixture.workflows),
       findAll: fixture.workflows.findAll.bind(fixture.workflows),
       save: fixture.workflows.save.bind(fixture.workflows),
+      create: fixture.workflows.create.bind(fixture.workflows),
       delete: fixture.workflows.delete.bind(fixture.workflows),
       nextId: fixture.workflows.nextId.bind(fixture.workflows),
       getPath: fixture.workflows.getPath.bind(fixture.workflows),

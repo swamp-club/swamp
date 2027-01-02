@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { AccessResource } from "../../domain/access/access_decision_service.ts";
 import { withSyncGate } from "../sync_gate.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
@@ -38,6 +39,7 @@ import {
 import {
   createWorkflowCreateDeps,
   workflowCreate,
+  type WorkflowCreateInput,
 } from "../../libswamp/workflows/create.ts";
 import {
   createWorkflowDeleteDeps,
@@ -154,6 +156,7 @@ import type {
   GateTargetPayload,
   WorkflowApprovePayload,
   WorkflowCancelPayload,
+  WorkflowCreateFromDraftPayload,
   WorkflowCreatePayload,
   WorkflowDeletePayload,
   WorkflowEditPayload,
@@ -314,6 +317,7 @@ import {
   confirmRunReplicated,
   connectionActorIdentity,
   type ConnectionContext,
+  creationTagResources,
   exceptionTypeForClient,
   filterByResources,
   getConnectionClient,
@@ -380,7 +384,14 @@ import {
 } from "../signal_delivery.ts";
 import { startSignalsHeldForEndedRun } from "../signal_start.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../../domain/workflows/signal_wait_store.ts";
-import { authorizeWorkflowEdit } from "./workflow_step_authorization.ts";
+import {
+  authorizeNewWorkflow,
+  authorizeWorkflowEdit,
+} from "./workflow_step_authorization.ts";
+import {
+  WorkflowDraftError,
+  workflowOfDraft,
+} from "../../domain/workflows/workflow_draft.ts";
 import { containedLogFileReader } from "./log_file_containment.ts";
 
 const logger = getSwampLogger(["serve", "connection"]);
@@ -3499,6 +3510,9 @@ export async function handleWorkflowCreate(
   payload: WorkflowCreatePayload,
   controller: AbortController,
   principal: Principal | null,
+  draft?: Required<
+    Pick<WorkflowCreateInput, "drafted" | "authorizeDrafted">
+  >,
 ): Promise<void> {
   if (
     !authorizeOrReject(socket, requestId, principal, "write", {
@@ -3537,6 +3551,7 @@ export async function handleWorkflowCreate(
         await consumeStream(
           workflowCreate(libCtx, deps, {
             name: payload.name,
+            ...draft,
             principalId: principal ? principalToString(principal) : undefined,
           }),
           {
@@ -3556,15 +3571,82 @@ export async function handleWorkflowCreate(
         }
 
         send(socket, {
-          type: "workflow.create",
+          type: draft ? "workflow.create_from_draft" : "workflow.create",
           id: requestId,
           payload: { data: result ?? {} },
         });
         replied = true;
       } catch (error) {
+        // a refused draft was already reported
+        if (wasRequestErrored(socket, requestId)) return;
         const message = sanitizeErrorForClient(error);
         sendError(socket, requestId, "workflow_create_failed", message);
       }
+    },
+  );
+}
+
+/**
+ * one parsed workflow goes to every check and to the save; a caller learns that
+ * the draft is invalid or the name is taken only with write on the name
+ */
+export async function handleWorkflowCreateFromDraft(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: WorkflowCreateFromDraftPayload,
+  controller: AbortController,
+  principal: Principal | null,
+): Promise<void> {
+  const allowed = (action: "write" | "tag" | "admin", on: AccessResource) =>
+    authorizeOrReject(socket, requestId, principal, action, on, ctx).allowed;
+  const untagged = workflowAccessResource({ name: payload.name, tags: {} });
+  if (!allowed("write", untagged)) return;
+
+  let drafted: Workflow;
+  try {
+    drafted = workflowOfDraft(payload.name, payload.workflow);
+  } catch (error) {
+    if (!(error instanceof WorkflowDraftError)) throw error;
+    sendError(socket, requestId, "invalid_workflow_draft", error.message);
+    return;
+  }
+  const resource = workflowAccessResource(drafted);
+  if (Object.keys(drafted.tags).length > 0) {
+    if (!allowed("write", resource)) return;
+    const tagged = creationTagResources(untagged, drafted.tags);
+    if (!tagged.every((on) => allowed("tag", on))) return;
+  }
+
+  await handleWorkflowCreate(
+    socket,
+    ctx,
+    requestId,
+    { name: payload.name },
+    controller,
+    principal,
+    {
+      drafted,
+      authorizeDrafted: async (workflow) => {
+        // the same check as handleWorkflowEdit's
+        if (
+          ctx.repoContext.takesForwardedRunRecords === true &&
+          shortensRunRetention(
+            await repoRetentionPolicy(ctx.repoDir),
+            undefined,
+            workflow.garbageCollection,
+          ) &&
+          !allowed("admin", resource)
+        ) return false;
+        const refusal = await authorizeNewWorkflow(
+          socketAuthority(socket, requestId, principal, ctx),
+          ctx,
+          workflow,
+        );
+        if (refusal === undefined) return true;
+        sendError(socket, requestId, "unauthorized", refusal);
+        return false;
+      },
     },
   );
 }
@@ -3858,8 +3940,7 @@ export async function handleWorkflowEdit(
             // writer; those already stored are not
             authorizeContent: async (before, after) => {
               // A shorter retention lets a forwarded first record replace a
-              // finished run sooner, so it needs admin; create takes only a
-              // name, so every retention a member sets passes through here.
+              // finished run sooner, so it needs admin.
               if (
                 ctx.repoContext.takesForwardedRunRecords === true &&
                 shortensRunRetention(

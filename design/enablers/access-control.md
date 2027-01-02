@@ -1610,7 +1610,22 @@ untagged behavior: `write` on the behavior with its new tags, and `tag` on it
 both without and with them. So creation is no way around the check above, and a
 create that sets no tags needs no `tag`. A direct run is decided on the tags it
 would create with. An existing behavior is never retagged by a create or a run.
-A workflow is always created untagged.
+`workflow.create` always creates an untagged workflow.
+
+**Creating a workflow from a draft** (`workflow.create_from_draft`, sent by
+`workflow create --from`) saves content in one step, so it is judged as
+`workflow.create` followed by an edit from a workflow with no steps. In order:
+`write` on the name, untagged; then the draft is parsed, with its name and id
+already replaced; then, when it has tags, `write` and `tag` with them as above;
+then whether the name is taken; then the run retention, each expression and each
+step (`authorizeNewWorkflow`). A caller without `write` therefore gets the same
+answer for a free name, a taken one and a broken draft. It also means that
+someone whose `write` depends on a tag can't create the workflow, even when the
+draft has that tag, as with `workflow.create`. The workflow that is checked is
+the one that is saved. The warnings are not sent, and neither is the fact that
+somebody reviewed it: the review protects the person who runs the command, and
+serve relies only on its own checks. Running the method that drafts it is a
+separate request, which needs `read` and `run` on the behavior.
 
 A workflow step's `definitionTags` are the author's to declare, so
 `workflow.edit` judges them when it adds or changes them: literal tags as above,
@@ -2997,6 +3012,7 @@ from the AST evaluation parses) and
 | ---------------------------------- | ------------------------------------------------------------ |
 | `model.create`                     | every expression in its global arguments                     |
 | `model.edit`, `workflow.edit`      | each expression it puts somewhere new (see below)            |
+| `workflow.create_from_draft`       | every expression in the workflow                             |
 | `model.method.run` inputs          | every expression in the inputs                               |
 | runs, evaluate, validate           | nothing: stored content is the author's                      |
 

@@ -88,6 +88,7 @@ function mockWorkflowRepo(
     findById: (_id) => Promise.resolve(null),
     findAll: () => Promise.resolve(Object.values(workflows)),
     save: () => Promise.resolve(),
+    create: () => Promise.resolve(),
     delete: () => Promise.resolve(),
     nextId: () => crypto.randomUUID() as WorkflowId,
     getPath: () => "",

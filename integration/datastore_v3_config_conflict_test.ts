@@ -18,10 +18,18 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
-import { assert, assertEquals } from "@std/assert";
+import { AsyncResource } from "node:async_hooks";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { walk } from "@std/fs";
 import { join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
+import { Job } from "../src/domain/workflows/job.ts";
+import { Step } from "../src/domain/workflows/step.ts";
+import { StepTask } from "../src/domain/workflows/step_task.ts";
+import { Workflow } from "../src/domain/workflows/workflow.ts";
+import { runManagedConfigMutation } from "../src/cli/managed_config_sync.ts";
+import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
+import type { RepoMarkerData } from "../src/infrastructure/persistence/repo_marker_repository.ts";
 import { configEditConflictOf } from "../src/domain/datastore_v3/config_edit_conflict.ts";
 import { readModelStateDir } from "../src/infrastructure/datastore_v3/record_path_guard.ts";
 import { CatalogStore } from "../src/infrastructure/persistence/catalog_store.ts";
@@ -543,5 +551,58 @@ for (const kind of ["workflow", "model", "vault"] as const) {
       await cli(repos.repoB, deleteArgs(kind, "deploy"));
       await cliRejecting(repos.repoA, [kind, "get", "deploy"]);
     });
+  });
+}
+
+Deno.test("config edit conflict: two checkouts creating one workflow at once get one success and one refusal (swamp-club#6735)", async () => {
+  await withV3RowRepos({ managedConfig: true }, async (repos) => {
+    const outside = AsyncResource.bind(
+      <T>(fn: () => Promise<T>): Promise<T> => fn(),
+    ) as <T>(fn: () => Promise<T>) => Promise<T>;
+    const open = (repoDir: string) =>
+      requireInitializedRepoUnlocked({ repoDir, outputMode: "json" });
+    type Opened = Awaited<ReturnType<typeof open>>;
+    const inCommand = (command: Opened, mutate: () => Promise<void>) =>
+      runManagedConfigMutation(
+        command.repoContext,
+        command.syncService,
+        command.datastoreConfig,
+        { datastore: { managedConfig: true } } as RepoMarkerData,
+        "workflow create",
+        mutate,
+      );
+    const a = await open(repos.repoA);
+    const b = await open(repos.repoB);
+
+    // b sees the name free, then a's create lands, then b writes its own
+    const error = await assertRejects(() =>
+      inCommand(b, async () => {
+        const { workflowRepo } = b.repoContext;
+        assertEquals(await workflowRepo.findByName("deploy"), null);
+        await outside(() =>
+          inCommand(a, () => a.repoContext.workflowRepo.create(deployBy("A")))
+        );
+        await workflowRepo.create(deployBy("B"));
+      })
+    );
+    assertConflict(error, "workflow", "deploy");
+    await closeV3Datastores();
+    for (const repoDir of [repos.repoA, repos.repoB]) {
+      const stored = await loaded(repoDir, "workflow", "deploy");
+      assertEquals(stored.description, "A");
+    }
+  });
+});
+
+function deployBy(by: string): Workflow {
+  return Workflow.create({
+    name: "deploy",
+    description: by,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [Step.create({ name: "s", task: StepTask.model("m", "run") })],
+      }),
+    ],
   });
 }
