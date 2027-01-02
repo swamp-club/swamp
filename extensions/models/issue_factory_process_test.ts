@@ -36,18 +36,11 @@ Deno.test("issue factory: it has today's phases, in today's order", () => {
 });
 
 Deno.test("issue factory: every method runs from the phases it runs from today", () => {
-  const today = Object.fromEntries(
-    Object.entries(TRANSITIONS).map(([method, from]) => [
-      method,
-      // `open` begins a new item, so `start` is for the later phases.
-      method === "start" ? from.filter((phase) => phase !== "created") : from,
-    ]),
-  );
   assertEquals(
     Object.fromEntries(
       Object.entries(steps).map(([method, { from }]) => [method, from]),
     ),
-    today,
+    TRANSITIONS,
   );
   assertEquals(lifecycle.transitions.open, {
     from: ["created"],
@@ -55,12 +48,23 @@ Deno.test("issue factory: every method runs from the phases it runs from today",
   });
 });
 
-Deno.test("issue factory: it has every method of today's but the one that only reads", () => {
+Deno.test("issue factory: it has every method of today's", () => {
+  const names = Object.keys(methods);
+  assertEquals(names.toSorted(), Object.keys(model.methods).toSorted());
+  // The one that only reads runs in every phase, so the process leaves it out.
   assertEquals(
-    Object.keys(methods).toSorted(),
-    Object.keys(model.methods).filter((name) => name !== "review").toSorted(),
+    names.filter((name) => name !== "review").toSorted(),
+    Object.keys(steps).toSorted(),
   );
-  assertEquals(Object.keys(methods).toSorted(), Object.keys(steps).toSorted());
+  assertEquals("kind" in methods.review && methods.review.kind, "read");
+});
+
+Deno.test("issue factory: a failed step is undone exactly where it is undone today", () => {
+  const undone = (all: Record<string, unknown>) =>
+    Object.entries(all).filter(([, method]) =>
+      (method as { rollbackOnFailure?: true }).rollbackOnFailure
+    ).map(([name]) => name).toSorted();
+  assertEquals(undone(methods), undone(model.methods));
 });
 
 Deno.test("issue factory: every method leads to the phase it leads to today", () => {

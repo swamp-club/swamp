@@ -45,17 +45,22 @@ type Handle = { name: string };
 interface Context {
   definition: { name: string };
   logger: { info: (msg: string, props: Record<string, unknown>) => void };
-  readResource: (name: string) => Promise<Record<string, unknown> | null>;
+  lifecycle?: { state: string };
+  readResource: (
+    name: string,
+    version?: number,
+  ) => Promise<Record<string, unknown> | null>;
   writeResource: (
     spec: string,
     name: string,
     data: Record<string, unknown>,
   ) => Promise<Handle>;
-  runModel?: (options: {
-    definition: string;
-    method: string;
-    arguments?: Record<string, unknown>;
-  }) => Promise<{ ok: true } | { ok: false; error: { message: string } }>;
+  runModel?: (
+    options: ({ definition: string } | { modelType: string; name: string }) & {
+      method: string;
+      arguments?: Record<string, unknown>;
+    },
+  ) => Promise<{ ok: true } | { ok: false; error: { message: string } }>;
 }
 
 // The Lab supplies titles and authors. Nothing here calls it, so those are absent.
@@ -129,8 +134,9 @@ const now = () => new Date().toISOString();
 async function read<N extends RecordName>(
   context: Context,
   name: N,
+  version?: number,
 ): Promise<Stored<N> | null> {
-  const found = await context.readResource(name);
+  const found = await context.readResource(name, version);
   return found ? records[name].schema.parse(found) as Stored<N> : null;
 }
 
@@ -140,19 +146,21 @@ const write = <N extends RecordName>(
   data: Stored<N>,
 ) => context.writeResource(name, name, data as Record<string, unknown>);
 
+/** With a type, the behavior is created when it is not there yet. */
 async function run(
   context: Context,
-  definition: string,
+  behavior: string,
   method: string,
   args: Record<string, unknown>,
+  modelType?: string,
 ): Promise<void> {
   if (!context.runModel) {
     throw new Error(
-      `${definition} cannot be reached from a remote worker. Run this locally.`,
+      `${behavior} cannot be reached from a remote worker. Run this locally.`,
     );
   }
   const result = await context.runModel({
-    definition,
+    ...(modelType ? { modelType, name: behavior } : { definition: behavior }),
     method,
     arguments: args,
   });
@@ -271,16 +279,36 @@ const recordCodeReview = (
     })),
   });
 
-/** What the issue's findings ledger must be opened with. */
-export const findingsSettings = {
+const findingsSettings = {
   requiredVerifiers: { plan: ["adversarial"], conformance: ["conformance"] },
   // `resolved` is a mark on the finding, so its severity stays what the review said.
   blocking: [],
   blockWhen:
     'finding.severity in ["critical", "high"] && !("resolved" in finding.data && finding.data.resolved == true)',
 };
-/** What the issue's plan ledger must be opened with. */
-export const planSettings = { requiredSteps: [], approval: "none" };
+const planSettings = { requiredSteps: [], approval: "none" };
+
+/** Opens both ledgers and then the item, so a start that stops can run again. */
+async function begin(context: Context): Promise<void> {
+  const item = context.definition.name;
+  for (
+    const [ledger, settings] of [
+      ["plan", planSettings],
+      ["findings", findingsSettings],
+    ] as const
+  ) {
+    await run(
+      context,
+      `${item}-${ledger}`,
+      "open",
+      { settings },
+      `@swamp/factory/${ledger}`,
+    );
+  }
+  if (context.lifecycle?.state === "created") {
+    await run(context, item, "open", { title: item });
+  }
+}
 
 async function verifiedCommit(context: Context): Promise<string> {
   const result = await read(context, "swampVerificationResult");
@@ -335,10 +363,13 @@ function method<S extends z.ZodType>(
   description: string,
   schema: S,
   execute: (args: z.infer<S>, context: Context) => Promise<Handle[]>,
+  options: { rollbackOnFailure?: true; kind?: "read" } = {
+    rollbackOnFailure: true,
+  },
 ) {
   return {
     description,
-    rollbackOnFailure: true,
+    ...options,
     arguments: schema,
     execute: async (args: z.infer<S>, context: Context) => ({
       dataHandles: await execute(args, context),
@@ -361,9 +392,39 @@ const outcomeArguments = {
 const moveOnly = (description: string) =>
   method(description, nothing, () => Promise.resolve([]));
 
-/** Every method but `review`, which only reads, under the name it has today. */
+/** What these do outside swamp cannot be taken back, so neither is their record. */
+const keepsItsRecord = {};
+
+/** Every method under the name it has today. */
 export const methods = {
-  start: moveOnly("Go back to triage"),
+  start: method(
+    "Begin the issue, or go back to triage",
+    nothing,
+    async (_args, context) => {
+      await begin(context);
+      return [];
+    },
+  ),
+  review: method(
+    "Show a version of the plan, or the current one",
+    z.object({ version: z.number().optional() }),
+    async ({ version }, context) => {
+      const plan = await read(context, "swampPlan", version);
+      if (!plan) throw new Error("No plan exists yet. Run 'plan' first.");
+      context.logger.info(
+        "Plan v{version}:\n{summary}\n\nSteps:\n{steps}\n\nTesting: {testing}",
+        {
+          version: plan.version,
+          summary: plan.summary,
+          steps: plan.steps.map((s) => `  ${s.order}. ${s.description}`)
+            .join("\n"),
+          testing: plan.testingStrategy,
+        },
+      );
+      return [];
+    },
+    { kind: "read" },
+  ),
   triage: method(
     "Record the issue classification",
     ClassificationSchema.omit({ classifiedAt: true }),
@@ -647,6 +708,7 @@ export const methods = {
       }
       return [];
     },
+    keepsItsRecord,
   ),
   link_pr: method(
     "Link the pull request",
@@ -674,6 +736,7 @@ export const methods = {
       await assertOutcomes(context, linkedOutcomes);
       return [];
     },
+    keepsItsRecord,
   ),
   pr_merged: method(
     "Record that the pull request was merged",
@@ -714,6 +777,7 @@ export const methods = {
       force: z.boolean().optional(),
     }),
     () => Promise.resolve([]),
+    keepsItsRecord,
   ),
   skip_notify: moveOnly("Go on to the summary"),
   summarize: method(

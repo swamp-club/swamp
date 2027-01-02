@@ -20,7 +20,6 @@
 import { copy } from "@std/fs";
 import { dirname, fromFileUrl, join } from "@std/path";
 import { FakeSwampClub } from "../_lib/fake_swamp_club_test_helper.ts";
-import { findingsSettings, planSettings } from "../issue_factory_methods.ts";
 
 const MODELS = dirname(dirname(fromFileUrl(import.meta.url)));
 const KIT = ["item", "plan", "findings"];
@@ -145,12 +144,12 @@ export class Repo implements AsyncDisposable {
     method: string,
     input: Input = {},
     env?: Record<string, string>,
+    type?: string,
   ) {
     return this.swamp([
       "behavior",
       "run",
-      behavior,
-      method,
+      ...(type ? [type, method, behavior] : [behavior, method]),
       ...Object.entries(input).flatMap(([name, value]) => [
         "--input",
         typeof value === "string"
@@ -178,26 +177,9 @@ export class Repo implements AsyncDisposable {
     return ++this.#serial;
   }
 
-  async factory(number = this.next()): Promise<Factory> {
-    const name = `issue-${number}`;
-    await this.#must("behavior", "create", "@swamp/factory/item", name);
-    for (
-      const [ledger, settings] of [
-        ["plan", planSettings],
-        ["findings", findingsSettings],
-      ] as const
-    ) {
-      const behavior = `${name}-${ledger}`;
-      await this.#must(
-        "behavior",
-        "create",
-        `@swamp/factory/${ledger}`,
-        behavior,
-      );
-      const opened = await this.run(behavior, "open", { settings });
-      if (!opened.success) throw new Error(opened.text);
-    }
-    return new Factory(this, name);
+  /** An issue that does not exist yet: `start` creates all of it. */
+  factory(number = this.next()): Promise<Factory> {
+    return Promise.resolve(new Factory(this, `issue-${number}`));
   }
 
   async today(number = this.next()): Promise<Today> {
@@ -232,10 +214,13 @@ export class Factory {
     input: Input = {},
     env?: Record<string, string>,
   ): Promise<Answer> {
-    const begins = method === "start" && await this.phase() === "created";
-    const { success, text } = begins
-      ? await this.repo.run(this.name, "open", { title: "Issue" }, env)
-      : await this.repo.run(this.name, `swamp_${method}`, input, env);
+    const { success, text } = await this.repo.run(
+      this.name,
+      `swamp_${method}`,
+      input,
+      env,
+      "@swamp/factory/item",
+    );
     return {
       ok: success,
       phase: await this.phase(),

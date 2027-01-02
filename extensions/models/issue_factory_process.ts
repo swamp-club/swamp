@@ -50,6 +50,7 @@ const linkable: State[] = [
 export const steps: Record<string, { from: State[]; to?: State }> = {
   start: {
     from: [
+      "created",
       "triaging",
       "classified",
       "plan_generated",

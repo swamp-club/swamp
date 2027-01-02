@@ -111,9 +111,14 @@ const scenarios: Record<string, Step[]> = {
     ok("approve"),
   ],
   "a revised plan": [
-    ...planned,
+    ok("start"),
+    no("review"),
+    ...planned.slice(1),
     ok("adversarial_review", finding("high")),
     ok("iterate", { ...plan("Second"), feedback: "f" }),
+    ok("review"),
+    ok("review", { version: 1 }),
+    no("review", { version: 9 }),
     ok("resolve_findings", {
       resolutions: [{ findingId: "ADV-1", resolutionNote: "done" }],
     }),
@@ -444,6 +449,7 @@ const withStops = (path: string, source: string) =>
 Deno.test("issue factory: a step that stops leaves no record of its own and the old phase, and runs again", async () => {
   await using repo = await Repo.create(withStops);
   const cases: [Step[], Step, string[], string[]][] = [
+    [[], ok("start"), ["open"], ["item-main"]],
     [planned.slice(0, 2), planned[2], ["write"], ["swampPlan"]],
     [planned, ok("iterate", { ...plan("Second"), feedback: "f" }), [
       "write",
