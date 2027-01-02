@@ -669,8 +669,6 @@ export class RepoService {
     let settingsUpdated = false;
     const changedFiles: string[] = [];
 
-    changedFiles.push(".swamp.yaml");
-
     const claudeState = await this.readClaudeInstructionsState(repoPath);
     for (const tool of tools) {
       const config = tool === "claude"
@@ -737,13 +735,9 @@ export class RepoService {
     delete raw.lastSkillMigrationWarning;
     delete raw.lastStalenessWarning;
 
-    await this.markerRepo.write(repoPath, updatedMarker);
-
-    if (!updatedMarker.upgradedAt) {
-      throw new Error(
-        "Internal error: upgradedAt was not set by createUpgradeMarker",
-      );
-    }
+    const written = await this.markerRepo.writeUpgrade(repoPath, updatedMarker);
+    if (written) changedFiles.unshift(".swamp.yaml");
+    const stamped = written ? updatedMarker : existingMarker;
 
     const untrustedCollectives = await this.detectUntrustedCollectives(
       repoPath,
@@ -755,7 +749,7 @@ export class RepoService {
       path: repoPath.value,
       previousVersion,
       newVersion: this.currentVersion.toString(),
-      upgradedAt: updatedMarker.upgradedAt,
+      upgradedAt: stamped.upgradedAt ?? stamped.initializedAt,
       skillsUpdated,
       instructionsUpdated,
       settingsUpdated,
