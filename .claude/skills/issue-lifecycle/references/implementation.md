@@ -8,7 +8,7 @@ Read this after the plan is approved and the human says to implement. The
 Before writing any code, signal that implementation has begun:
 
 ```
-swamp behavior run @swamp/issue-lifecycle implement issue-<N>
+swamp behavior run @swamp/factory/item swamp_implement issue-<N>
 ```
 
 This transitions the phase to `implementing` and posts an
@@ -81,10 +81,10 @@ After the PR is open, record its URL on the lifecycle so the swamp-club record
 points to where the fix lives:
 
 ```
-swamp behavior run @swamp/issue-lifecycle link_pr issue-<N> --input url=<PR URL>
+swamp behavior run @swamp/factory/item swamp_link_pr issue-<N> --input url=<PR URL>
 ```
 
-This writes a `pullRequest-main` resource, transitions the phase to `pr_open`,
+This writes the `swampPullRequest` record, transitions the phase to `pr_open`,
 records the PR on the swamp-club issue (and on every linked issue), and posts a
 `pr_linked` lifecycle entry. The swamp-club status stays at `in_progress` —
 there is no new status for `pr_open`; the PR link is additional evidence
@@ -99,7 +99,7 @@ commit if:
 A fix that changes code (including a force-push or rebase) is a new commit: it
 goes through `implement`, verification and conformance again — see 4c.
 
-Each call overwrites `pullRequest-main` with the latest URL and refreshes
+Each call overwrites `swampPullRequest` with the latest URL and refreshes
 `linkedAt`. A new `pr_linked` entry is posted on every call.
 
 `complete` from `verifying` closes a lifecycle without a PR, once the verified
@@ -117,7 +117,7 @@ you. Pass the summary now (see section 7 for how to word it); after a
 run.
 
 ```
-swamp behavior run @swamp/issue-lifecycle watch_pr issue-<N> \
+swamp behavior run @swamp/factory/item swamp_watch_pr issue-<N> \
   --input originalProblem="<plain-language restatement of the issue>" \
   --input deliveredOutcome="<plain-language description of what the PR delivers>" \
   --input outcomeMet=true
@@ -131,8 +131,8 @@ shell call allows, so run it in the background and wait for it to exit. While it
 runs it holds the issue's lock, so a manual `pr_failed` or `link_pr` waits for
 it. Needs `gh` on `PATH`, authenticated.
 
-Report the result to the human as soon as it exits. The `prWatch-main` resource
-records the outcome:
+Report the result to the human as soon as it exits. The `swampPrWatch` record
+holds the outcome:
 
 | Outcome                                                    | What `watch_pr` did                             | Next                                          |
 | ---------------------------------------------------------- | ----------------------------------------------- | --------------------------------------------- |
@@ -141,15 +141,15 @@ records the outcome:
 | `held` (a `hold` label)                                    | no transition                                   | tell the human; re-run once the label is gone |
 | `timed_out`                                                | no transition                                   | re-run `watch_pr`                             |
 
-If a nested step fails, `watch_pr` exits non-zero and `prWatch-main` names it
+If a nested step fails, `watch_pr` exits non-zero and `swampPrWatch` names it
 (`failedStep`). A failed `pr_merged` or `pr_failed` rolled back — fix the cause
 and run that method by hand. A failed `notify` leaves the phase at `notify`:
 follow section 6, then run `summarize` by hand. A failed `summarize` leaves the
 phase at `summarizing`: run it by hand.
 
 `pr_merged` and `pr_failed` still exist for recording an outcome by hand. They
-are refused for 3 minutes after `link_pr` (the `pr-cooldown` check); `watch_pr`
-waits that window out itself.
+are refused for 3 minutes after `link_pr`; `watch_pr` waits that window out
+itself.
 
 ## 4c. Handle PR Failure
 
@@ -160,12 +160,12 @@ When in `pr_failed`, diagnose the failure. Then either:
   attestation, and `link_pr`. The model cannot see the PR's commit, so this is
   the only path that keeps conformance tied to the code that ships:
   ```
-  swamp behavior run @swamp/issue-lifecycle implement issue-<N>
+  swamp behavior run @swamp/factory/item swamp_implement issue-<N>
   ```
 - If the verified commit is unchanged (the PR was closed by mistake, or a new PR
   carries the same commit), call `link_pr` again to return to `pr_open`:
   ```
-  swamp behavior run @swamp/issue-lifecycle link_pr issue-<N> --input url=<PR URL>
+  swamp behavior run @swamp/factory/item swamp_link_pr issue-<N> --input url=<PR URL>
   ```
 
 ## 5. Ship
@@ -183,7 +183,7 @@ model decide — it checks the author's swamp-club user id against the swamp-clu
 team roster (eligible assignees):
 
 ```
-swamp behavior run @swamp/issue-lifecycle notify issue-<N>
+swamp behavior run @swamp/factory/item swamp_notify issue-<N>
 ```
 
 - A team member is skipped; anyone else gets a thank-you ripple.
@@ -199,7 +199,7 @@ human should be able to read these two statements and immediately judge whether
 the work was on target.
 
 ```
-swamp behavior run @swamp/issue-lifecycle summarize issue-<N> \
+swamp behavior run @swamp/factory/item swamp_summarize issue-<N> \
   --input originalProblem="<plain-language restatement of the bug or feature request>" \
   --input deliveredOutcome="<plain-language description of what was built or fixed>" \
   --input outcomeMet=<true|false>

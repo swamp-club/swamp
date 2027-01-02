@@ -1,25 +1,29 @@
 ---
 name: issue-lifecycle
 description: >
-  Drive the @swamp/issue-lifecycle model for interactive issue triage and
-  plan iteration against swamp-club lab issues. Use when the user wants to
-  triage a swamp-club issue, generate an implementation plan, or iterate on
-  a plan with feedback. Also handles retroactive lifecycle creation for
-  ad-hoc work via "prepare to ship", carrying several issues through one
-  lifecycle when the same work fixes them (link_issue), and shipping a
-  duplicate of an already-shipped issue with its fix instead of closing it
-  (mark_duplicate). Triggers on "triage issue", "triage #", "issue plan",
-  "review plan", "iterate plan", "approve plan", "issue lifecycle",
-  "prepare to ship", "ready to ship", "link issue", "link #", "also fixes #",
-  "fixed by the same change", "mark duplicate", "duplicate of #",
-  "same issue as #", "close as duplicate".
+  Drive the swamp issue lifecycle (the issue factory on @swamp/factory/item)
+  for interactive issue triage and plan iteration against swamp-club lab
+  issues. Use when the user wants to triage a swamp-club issue, generate an
+  implementation plan, or iterate on a plan with feedback. Also handles
+  retroactive lifecycle creation for ad-hoc work via "prepare to ship",
+  carrying several issues through one lifecycle when the same work fixes them
+  (link_issue), and shipping a duplicate of an already-shipped issue with its
+  fix instead of closing it (mark_duplicate). Triggers on "triage issue",
+  "triage #", "issue plan", "review plan", "iterate plan", "approve plan",
+  "issue lifecycle", "prepare to ship", "ready to ship", "link issue", "link
+  #", "also fixes #", "fixed by the same change", "mark duplicate", "duplicate
+  of #", "same issue as #", "close as duplicate".
 ---
 
 # Issue Lifecycle Skill
 
 Interactive triage and implementation planning for swamp-club lab issues using
-the `@swamp/issue-lifecycle` extension model. This skill drives the model
-conversationally — the human steers, you execute.
+the issue factory: this repository's own steps on the `@swamp/factory/item`
+behavior. This skill drives it conversationally — the human steers, you execute.
+
+**Names.** The text names a step without its prefix: `approve` is the method
+`swamp_approve`. An issue that began on the older `@swamp/issue-lifecycle` is
+finished there — see "An Issue on the Older Lifecycle" below.
 
 The model operates on swamp-club lab issue numbers. Every step records a
 structured lifecycle entry against the issue in swamp-club and transitions its
@@ -42,7 +46,9 @@ human: "The `swamp` binary is not installed or not on your PATH. Install it
 before continuing." Do not fall back to `deno run dev`.
 
 The commands below use `swamp behavior run`, which needs a current binary. If it
-reports an unknown command, run `swamp update` first.
+reports an unknown command, run `swamp update` first. If it reports missing
+source files or that the type `@swamp/factory/item` is not found, run
+`swamp extension install`.
 
 **Never auto-approve.** Always stop and show the plan to the human. Always ask
 for feedback. Only call `approve` when the human explicitly says to proceed.
@@ -55,9 +61,9 @@ reason.
 - **Most methods roll back.** The local phase is unchanged, so fix the cause and
   re-run the same method. Re-running is safe: a status transition that already
   landed is recognised as a no-op.
-- **`notify` does not roll back.** If it fails after the ripple posted, the
-  phase has already advanced — do not re-run it, or the contributor is thanked
-  twice. Continue with `summarize`.
+- **`notify` fails only while nobody was thanked**, so it is safe to re-run.
+  Once a thank-you is posted it warns about a refused entry and moves on.
+  Continue with `summarize`.
 - **`post_attestation` warns instead of failing.** The attestation itself is the
   durable record, and re-running would file a duplicate for the same commit. The
   warning names the attestation id.
@@ -97,13 +103,13 @@ attestation to flow through.
 3. **Start the lifecycle:**
 
    ```
-   swamp behavior run @swamp/issue-lifecycle start issue-<N> --input issueNumber=<N>
+   swamp behavior run @swamp/factory/item swamp_start issue-<N>
    ```
 
 4. **Fast-forward to implementing:**
 
    ```
-   swamp behavior run @swamp/issue-lifecycle fast_forward issue-<N> \
+   swamp behavior run @swamp/factory/item swamp_fast_forward issue-<N> \
      --input summary="<summary>" \
      --input steps='<JSON array of plan steps>' \
      --input testingStrategy="<testing approach>"
@@ -118,7 +124,7 @@ attestation to flow through.
    this transition is required, not optional:
 
    ```
-   swamp behavior run @swamp/issue-lifecycle verify issue-<N> \
+   swamp behavior run @swamp/factory/item swamp_verify issue-<N> \
      --input commit=$(git rev-parse HEAD) \
      --input branch=$(git branch --show-current)
    ```
@@ -145,12 +151,12 @@ Agent:
 1. git log main..HEAD → "Add retry logic to HTTP client"
 2. swamp issue feature --title "Add retry logic to HTTP client" --body "..." --json
    → {"number": 247, ...}
-3. swamp behavior run @swamp/issue-lifecycle start issue-247 --input issueNumber=247
-4. swamp behavior run @swamp/issue-lifecycle fast_forward issue-247 \
+3. swamp behavior run @swamp/factory/item swamp_start issue-247
+4. swamp behavior run @swamp/factory/item swamp_fast_forward issue-247 \
      --input summary="Add exponential backoff retry to HTTP client" \
      --input steps='[{"order":1,"description":"Add retry wrapper","files":["src/http/client.ts"]}]' \
      --input testingStrategy="Unit tests for retry logic added in client_test.ts"
-5. swamp behavior run @swamp/issue-lifecycle verify issue-247 \
+5. swamp behavior run @swamp/factory/item swamp_verify issue-247 \
      --input commit=$(git rev-parse HEAD) --input branch=$(git branch --show-current)
 6. Proceed to verification (references/verification.md, from step 2)...
 ```
@@ -199,16 +205,18 @@ command), reading the codebase, classifying the issue, and reproducing bugs.
 The first command to run is always the existence check:
 
 ```
-swamp data query 'modelName == "issue-<N>" && name == "state-main"' --select content --json
+swamp data query 'modelName == "issue-<N>" && name in ["_lifecycle", "state-main"]' --select content --json
 ```
 
-- If `results` **has an entry**, the model already exists — check
-  `results[0].phase` and go to the "Resuming a Session" table below. **Do NOT
-  call `start`.**
+- If `results` **has an entry with a `state`**, the lifecycle already exists —
+  check `results[0].state` and go to the "Resuming a Session" table below. **Do
+  NOT call `start`.**
+- If the entry has a **`phase`** instead, the issue is on the older lifecycle.
+  Go to "An Issue on the Older Lifecycle". **Do NOT call `start`.**
 - If `results` is **empty** (model or data not found), the issue is new — run:
 
 ```
-swamp behavior run @swamp/issue-lifecycle start issue-<N> --input issueNumber=<N>
+swamp behavior run @swamp/factory/item swamp_start issue-<N>
 ```
 
 This fetches the issue from swamp-club and writes context automatically — do NOT
@@ -260,7 +268,7 @@ anyone else is thanked with a ripple. Never check membership with GitHub —
 swamp-club handles are not GitHub logins.
 
 ```
-swamp behavior run @swamp/issue-lifecycle notify issue-<N>
+swamp behavior run @swamp/factory/item swamp_notify issue-<N>
 ```
 
 If the lookup fails, `notify` posts nothing and stays in `notify`. Ask the
@@ -279,7 +287,7 @@ the issue. All three inputs are required — `summarize` fails validation withou
 them:
 
 ```
-swamp behavior run @swamp/issue-lifecycle summarize issue-<N> \
+swamp behavior run @swamp/factory/item swamp_summarize issue-<N> \
   --input originalProblem="<problem>" \
   --input deliveredOutcome="<outcome>" \
   --input outcomeMet=true
@@ -319,7 +327,7 @@ but do NOT map to separate swamp-club types:
 To review a specific plan version:
 
 ```
-swamp behavior run @swamp/issue-lifecycle review issue-<N> --input version=<V>
+swamp behavior run @swamp/factory/item swamp_review issue-<N> --input version=<V>
 ```
 
 To see all behavior data:
@@ -333,10 +341,10 @@ swamp behavior output search issue-<N> --json
 If the human comes back to an in-progress issue, check the current phase:
 
 ```
-swamp data query 'modelName == "issue-<N>" && name == "state-main"' --select content --json
+swamp data query 'modelName == "issue-<N>" && name in ["_lifecycle", "state-main"]' --select content --json
 ```
 
-Read `results[0].phase` from the response. **Do NOT call `start` to resume** —
+Read `results[0].state` from the response. **Do NOT call `start` to resume** —
 `start` unconditionally resets the phase to `triaging`, destroying progress.
 
 Use this table to determine what to do next:
@@ -356,8 +364,26 @@ Use this table to determine what to do next:
 | `summarizing`    | Call `summarize` — needs originalProblem, deliveredOutcome, outcomeMet                                    |
 | `done`           | Nothing to do — lifecycle is complete                                                                     |
 
-The canonical phase list lives in the `TRANSITIONS` constant in
-`extensions/models/_lib/schemas.ts`.
+The canonical phase list lives in the `steps` constant in
+`extensions/models/issue_factory_process.ts`.
+
+## An Issue on the Older Lifecycle
+
+An issue whose existence check returns a `phase` began on
+`@swamp/issue-lifecycle`. Finish it there, with this same skill and these
+changes:
+
+- **Commands:** `swamp behavior run @swamp/issue-lifecycle <step> issue-<N>`,
+  with the step's name without `swamp_` and the same inputs.
+- **Records:** `state-main` (field `phase`) for `_lifecycle` (field `state`),
+  `plan-main` for `swampPlan`, `pullRequest-main` for `swampPullRequest`,
+  `prWatch-main` for `swampPrWatch`.
+- **`notify`:** if it fails and the phase is already `summarizing`, the
+  contributor was thanked. Do not re-run it. Continue with `summarize`.
+
+An issue is on one lifecycle only. If swamp says that the definition exists with
+another type, you used the wrong one. **Never delete the definition**, whatever
+the message suggests: it holds the issue's record.
 
 ## Closing Out a Shipped Issue
 
@@ -365,9 +391,9 @@ When a PR has already merged and the lifecycle just needs to be marked done:
 
 1. Check the current phase:
    ```
-   swamp data query 'modelName == "issue-<N>" && name == "state-main"' --select content --json
+   swamp data query 'modelName == "issue-<N>" && name in ["_lifecycle", "state-main"]' --select content --json
    ```
-   The phase is `results[0].phase`.
+   The phase is `results[0].state`.
 2. If the phase is `implementing`, the merged commit still needs its gates:
    `verify`, `verification_passed`, then `code_conformance_review` (and
    `justify_deviations`). `verification_passed` needs the verification workflows
@@ -376,18 +402,18 @@ When a PR has already merged and the lifecycle just needs to be marked done:
 3. If the phase is `pr_open`, run `watch_pr` with the summary inputs — it sees
    the merge, ships the issue, and walks `notify` and `summarize` to `done`:
    ```
-   swamp behavior run @swamp/issue-lifecycle watch_pr issue-<N> \
+   swamp behavior run @swamp/factory/item swamp_watch_pr issue-<N> \
      --input originalProblem="<problem>" --input deliveredOutcome="<outcome>" --input outcomeMet=true
    ```
 4. If the phase is `releasing` (a lifecycle merged before merging shipped),
    close it out:
    ```
-   swamp behavior run @swamp/issue-lifecycle complete issue-<N>
+   swamp behavior run @swamp/factory/item swamp_complete issue-<N>
    ```
 5. If the phase is `notify`, run `notify` (see Phase 5).
 6. If the phase is `summarizing`, record the summary:
    ```
-   swamp behavior run @swamp/issue-lifecycle summarize issue-<N> \
+   swamp behavior run @swamp/factory/item swamp_summarize issue-<N> \
      --input originalProblem="<problem>" --input deliveredOutcome="<outcome>" --input outcomeMet=true
    ```
 7. For quick close-out, `complete` works from `verifying` (once the verified

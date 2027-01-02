@@ -427,12 +427,12 @@ To construct this checklist:
    confirmation is the trigger for the attestation push.
 
 9. **After the user confirms, post the attestation to swamp-club** using the
-   issue-lifecycle model's `post_attestation` method. This is a **hard
+   issue lifecycle's `post_attestation` method. This is a **hard
    requirement** — the PR MUST NOT open until the attestation has been
    successfully posted.
 
    ```
-   swamp behavior run @swamp/issue-lifecycle post_attestation issue-<N> \
+   swamp behavior run @swamp/factory/item swamp_post_attestation issue-<N> \
      --input attestation="$(cat /tmp/attestation.json)"
    ```
 

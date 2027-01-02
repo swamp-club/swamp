@@ -12,7 +12,7 @@ configuration.
 Transition the lifecycle to the `verifying` phase:
 
 ```
-swamp behavior run @swamp/issue-lifecycle verify issue-<N> \
+swamp behavior run @swamp/factory/item swamp_verify issue-<N> \
   --input commit=$(git rev-parse HEAD) \
   --input branch=$(git branch --show-current)
 ```
@@ -85,7 +85,7 @@ failed" below.
    one `verify` started on — a different commit is refused:
 
    ```
-   swamp behavior run @swamp/issue-lifecycle verification_passed issue-<N> \
+   swamp behavior run @swamp/factory/item swamp_verification_passed issue-<N> \
      --input workflowRunId=<run-id> \
      --input commit=<SHA> \
      --input branch=<branch> \
@@ -116,15 +116,15 @@ failed" below.
    PR.
 
 5. **After the user confirms**, post the attestation to swamp-club using the
-   issue-lifecycle model's `post_attestation` method. The user's confirmation is
-   what triggers the attestation push. Do not post it automatically after
+   lifecycle's `post_attestation` method. The user's confirmation is what
+   triggers the attestation push. Do not post it automatically after
    verification passes — the user decides when to ship.
 
    Write the attestation JSON to a file first, then pass it as a stringified
    JSON value:
 
    ```
-   swamp behavior run @swamp/issue-lifecycle post_attestation issue-<N> \
+   swamp behavior run @swamp/factory/item swamp_post_attestation issue-<N> \
      --input attestation="$(cat <path-to-attestation.json>)" \
      --repo-dir <repo-root>
    ```
@@ -160,7 +160,7 @@ failed" below.
 Call `verification_failed` with the failure details:
 
 ```
-swamp behavior run @swamp/issue-lifecycle verification_failed issue-<N> \
+swamp behavior run @swamp/factory/item swamp_verification_failed issue-<N> \
   --input workflowRunId=<run-id> \
   --input commit=<SHA> \
   --input branch=<branch> \
@@ -178,7 +178,7 @@ After fixing, return to step 1 and re-verify. Repeat until all steps pass.
 
 The `link_pr` method requires a passing verification result. If you skip
 verification and try to link a PR directly, it will be missing the
-`verificationResult` data that the lifecycle checks for.
+`swampVerificationResult` data that the lifecycle checks for.
 
 **Three hard gates before a PR opens:**
 
