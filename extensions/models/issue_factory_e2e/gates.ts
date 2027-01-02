@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import type { FakeIssue } from "../_lib/fake_swamp_club_test_helper.ts";
 import {
   type Answer,
@@ -715,6 +720,30 @@ Deno.test("issue factory: a step whose change the Lab refuses leaves nothing, an
 Deno.test("issue factory: both sides do the same while the Lab is down", async () => {
   await using repo = await Repo.create(withoutWait);
   await troubled(repo, "down", inTrouble["from start to done"]);
+});
+
+// Swamp refuses this itself. The process relies on it.
+Deno.test("issue factory: an issue is on one of the two lifecycles, never on both", async () => {
+  await using repo = await Repo.create();
+  const [old, own] = [repo.next(), repo.next()];
+  const today = await repo.today(old, `issue-${old}`);
+  assertEquals((await today.step("start")).ok, true);
+  const late = await repo.factory(old);
+  const refused = await late.step("start");
+  assertEquals(refused.ok, false);
+  assertStringIncludes(
+    refused.error ?? "",
+    "exists with type '@swamp/issue-lifecycle'",
+  );
+  assertEquals(late.newCalls(), []);
+  assertEquals((await today.step("triage", triage)).ok, true);
+
+  await walk(await repo.factory(own), [ok("start")]);
+  await assertRejects(
+    () => repo.today(own, `issue-${own}`),
+    Error,
+    "already exists",
+  );
 });
 
 Deno.test("issue factory: notify fails on a refused entry only while nobody was thanked", async () => {

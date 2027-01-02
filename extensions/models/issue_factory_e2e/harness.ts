@@ -291,8 +291,10 @@ export class Repo implements AsyncDisposable {
     return Promise.resolve(new Factory(this, number));
   }
 
-  async today(number = this.next()): Promise<Today> {
-    const name = `today-${number}`;
+  async today(
+    number = this.next(),
+    name = `today-${number}`,
+  ): Promise<Today> {
     addIssues(this.todayLab, number);
     await this.#must(
       "behavior",
