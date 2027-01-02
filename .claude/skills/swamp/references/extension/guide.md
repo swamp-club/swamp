@@ -152,7 +152,9 @@ When the methods serve a workflow, write one method per stage (fetch, an LLM
 decision, an apply), not one method that fetches, prompts and posts in a loop:
 that hides each decision and makes stages impossible to retry or judge. Leave
 the order and the fan-out to the workflow; see
-[design.md](../workflow/references/design.md) for a worked example.
+[design.md](../workflow/references/design.md) for a worked example. A method can
+also draft a whole workflow for the user to review and save:
+[Drafting a Workflow](references/model/examples.md#drafting-a-workflow).
 
 Trusted collectives auto-resolve on first use. Only `@swamp/*` is trusted by
 default; trust others explicitly with `swamp extension trust add <collective>`

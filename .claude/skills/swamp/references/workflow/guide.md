@@ -60,6 +60,7 @@ skill.
 | Search named repos | `swamp workflow search [query] --workspace <name> --json`                    |
 | Get a workflow     | `swamp workflow get <id_or_name> --json`                                     |
 | Create a workflow  | `swamp workflow create <name> --json`                                        |
+| Review a draft     | `swamp workflow create <name> --from <behavior>.<method> --json`             |
 | Edit a workflow    | `swamp workflow edit [id_or_name]`                                           |
 | Delete a workflow  | `swamp workflow delete <id_or_name> --json`                                  |
 | Validate workflow  | `swamp workflow validate [id_or_name] --json`                                |

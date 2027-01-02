@@ -17,13 +17,8 @@ swamp workflow create my-deploy-workflow --json
 The `id` is auto-assigned and **must not be changed**. Edit the YAML file at the
 returned `path` to add jobs and steps.
 
-Some behaviors have a method that drafts a workflow. Review the draft first, and
-save it only after the user agrees, with the digest that the review gave:
-
-```bash
-swamp workflow create low-disk --from my-agent.draft --json
-swamp workflow create low-disk --from my-agent.draft --digest <digest> --json
-```
+It never replaces a file. When the name is taken, or a broken file holds it, the
+command fails: edit that workflow, or choose another name.
 
 **Example workflow file:**
 
@@ -68,6 +63,27 @@ jobs:
           inputs:
             environment: ${{ inputs.environment }}
 ```
+
+### Create from a Draft
+
+Some behaviors have a method that drafts a workflow. Review the draft first. The
+first command runs the method and saves nothing:
+
+```bash
+swamp workflow create low-disk --from my-agent.draft --input limit=10 --json
+swamp workflow create low-disk --from my-agent.draft --input limit=10 --digest <digest> --json
+```
+
+1. With `--json` swamp does not ask the user, so you must. Show them what it
+   runs (`runs`), every entry of `notices` (swamp's own findings, such as a
+   schedule that starts it or a vault read) and every entry of `warnings` (the
+   method's own words, which swamp does not check).
+2. Save only after the user agrees, with the `digest` from that output and the
+   same `--input` values. The method runs again, and nothing is saved if the
+   draft is different. Then show the new draft and ask again.
+
+The method must declare `kind: "read"` or `kind: "list"`. To write one, see
+[Drafting a Workflow](../extension/references/model/examples.md#drafting-a-workflow).
 
 ## Scheduled Workflows
 

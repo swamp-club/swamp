@@ -11,6 +11,7 @@
 - [Text Processor Behavior](#text-processor-behavior)
 - [Deployment Behavior](#deployment-behavior)
 - [Minimal Echo Behavior](#minimal-echo-behavior)
+- [Drafting a Workflow](#drafting-a-workflow)
 - [Data Chaining Behavior](#data-chaining-behavior)
 - [Shell Command with Streamed Logging](#shell-command-with-streamed-logging)
 - [AWS Behavior with Pre-flight Credential Check](#aws-behavior-with-pre-flight-credential-check)
@@ -1370,6 +1371,72 @@ export const behavior = {
   },
 };
 ```
+
+## Drafting a Workflow
+
+A method can draft a workflow for the user to review and save with
+`swamp workflow create <name> --from <behavior>.<method>`:
+
+```typescript
+// extensions/behaviors/disk_report.ts
+import { z } from "npm:zod@4";
+
+export const behavior = {
+  type: "@myorg/disk-report",
+  version: "2027.01.02.1",
+  resources: {
+    draft: {
+      description: "A workflow draft",
+      schema: z.object({
+        workflow: z.record(z.string(), z.unknown()),
+        warnings: z.array(z.string()),
+      }),
+      lifetime: "1d",
+      garbageCollection: 5,
+    },
+  },
+  methods: {
+    draft: {
+      description: "Draft a daily report of servers low on disk",
+      kind: "read" as const,
+      arguments: z.object({ limit: z.number().default(10) }),
+      execute: async (args, context) => {
+        const handle = await context.writeResource("draft", "draft", {
+          workflow: {
+            description: `Servers with less than ${args.limit}% free`,
+            trigger: { schedule: "0 9 * * *" },
+            jobs: [{
+              name: "main",
+              steps: [{
+                name: "list",
+                task: {
+                  type: "model_method",
+                  modelIdOrName: "servers",
+                  methodName: "list",
+                  inputs: { limit: args.limit },
+                },
+              }],
+            }],
+          },
+          warnings: ["Only servers in the inventory are checked"],
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+  },
+};
+```
+
+- Declare `kind: "read"` or `kind: "list"`, and change nothing outside swamp. A
+  method without a declared kind is refused, whatever its name is.
+- Write exactly one resource, with `workflow` and optionally `warnings`, and no
+  other fields. `workflow` has the keys of a workflow file. Its `name` and `id`
+  are replaced, so leave them out. An unknown key or more than 256 KiB makes the
+  draft invalid.
+- **Give the same draft for the same inputs.** A time or a random value in it
+  changes the digest, so `--digest` can never save it.
+- Put in `warnings` what the user should know before saving, such as what the
+  workflow assumes.
 
 ## Data Chaining Behavior
 
