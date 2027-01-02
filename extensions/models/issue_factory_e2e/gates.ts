@@ -717,14 +717,48 @@ Deno.test("issue factory: both sides do the same while the Lab is down", async (
   await troubled(repo, "down", inTrouble["from start to done"]);
 });
 
-Deno.test("issue factory: a thank-you that is out is not sent again", async () => {
+Deno.test("issue factory: notify fails on a refused entry only while nobody was thanked", async () => {
   await using repo = await Repo.create(withoutWait);
-  const factory = await repo.factory();
-  await walk(factory, [...reviewed, ok("complete")]);
-  const answer = await factory.during("entries", () => factory.step("notify"));
-  assertEquals([answer.ok, answer.phase], [true, "summarizing"]);
-  const thanks = factory.lab.lab.ripples;
-  assertEquals(thanks.map(({ issue }) => issue), [factory.number]);
+  const team = { authorUsername: "team", authorId: "user-team" };
+  const unknown = { authorUsername: undefined, authorId: undefined };
+  const cases: {
+    author?: Partial<FakeIssue>;
+    linked?: true;
+    thanked: number[];
+  }[] = [
+    { thanked: [SELF] },
+    { author: team, thanked: [] },
+    { author: unknown, thanked: [] },
+    { author: team, linked: true, thanked: [OTHER] },
+  ];
+  await several(cases, async ({ author, linked, thanked }) => {
+    const factory = await repo.factory();
+    const { number } = factory;
+    if (author) factory.inLab(number, author);
+    const link = ok("link_issue", { issueNumber: other(number) });
+    await walk(factory, [
+      reviewed[0],
+      ...(linked ? [link] : []),
+      ...reviewed.slice(1),
+      ok("complete"),
+    ]);
+    const thanks = () =>
+      factory.lab.lab.ripples.map(({ issue }) => issue)
+        .filter((issue) => [number, other(number)].includes(issue));
+    const wanted = thanked.map((n) => n === SELF ? number : other(number));
+    const { ok: went, phase } = await factory.during(
+      "entries",
+      () => factory.step("notify"),
+    );
+    assertEquals(
+      [went, phase, thanks()],
+      wanted.length > 0
+        ? [true, "summarizing", wanted]
+        : [false, "notify", wanted],
+    );
+    if (!went) await walk(factory, [ok("notify")]);
+    assertEquals(thanks(), wanted);
+  });
 });
 
 Deno.test("issue factory: what is written straight to a ledger opens no gate", async () => {

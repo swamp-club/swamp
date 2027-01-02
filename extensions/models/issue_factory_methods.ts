@@ -560,8 +560,17 @@ function fixOf(
   given?: string,
 ): string | undefined {
   // It goes into a public thank-you, so only an http(s) address will do.
-  const found = [canonical.githubPrUrl, canonical.lifecyclePrUrl]
-    .find((url) => url && isHttpUrl(url));
+  let found: string | undefined;
+  for (const url of [canonical.githubPrUrl, canonical.lifecyclePrUrl]) {
+    if (!url || found) continue;
+    if (isHttpUrl(url)) found = url;
+    else {
+      context.logger.warning(
+        "Ignoring the PR URL recorded for #{canonical} because it is not an http(s) URL: {url}",
+        { canonical: canonical.number, url },
+      );
+    }
+  }
   if (found && given && given !== found) {
     context.logger.warning(
       "swamp-club already records {found} for #{canonical}, so the prUrl argument was not used",
@@ -577,23 +586,27 @@ function fixOf(
   return found ?? given;
 }
 
-/** The message leaves the plan out: the linked issue's reader may not see it. */
+/**
+ * Says whether anybody was thanked. The message leaves the plan out: the linked
+ * issue's reader may not see it.
+ */
 async function thankLinkedAuthors(
   context: Context,
   sc: SwampClubClient,
   pr: Stored<"swampPullRequest"> | null,
   known: EligibleAssignee[] | null,
-): Promise<void> {
+): Promise<boolean> {
   const linked = await carriedBy(context);
-  if (linked.length === 0) return;
+  if (linked.length === 0) return false;
   const roster = known ?? await sc.fetchEligibleAssignees();
   if (!roster) {
     context.logger.warning(
       "Could not fetch the team roster, so no linked issue's author was thanked",
       {},
     );
-    return;
+    return false;
   }
+  let thanked = false;
   for (const { issueNumber, author, authorId } of linked) {
     if (!author || author === "unknown") continue;
     if (isTeamMember({ author, authorId }, roster)) continue;
@@ -604,6 +617,7 @@ async function thankLinkedAuthors(
       buildNotifyMessage(author, pr, null),
     );
     if (!posted) continue;
+    thanked = true;
     await recordLifecycleBestEffort(
       linkedSc,
       context.logger,
@@ -616,6 +630,7 @@ async function thankLinkedAuthors(
       }),
     );
   }
+  return thanked;
 }
 
 const watchPullRequest = createWatchPrMethod(defaultWatchPrDeps);
@@ -1369,7 +1384,8 @@ export const methods = {
         }
       }
       const onTheTeam = roster !== null && isTeamMember(issue, roster);
-      if (author && !onTheTeam) {
+      const thank = author !== undefined && !onTheTeam;
+      if (thank) {
         await recordRipple(
           sc,
           message ?? buildNotifyMessage(
@@ -1380,32 +1396,33 @@ export const methods = {
           ),
         );
       }
-      // From here on nothing may fail the step: it would not move on, and a
-      // second run would thank the author twice.
-      await thankLinkedAuthors(context, sc, pr, roster);
-      await recordLifecycleBestEffort(
-        sc,
-        context.logger,
-        entryOf(
-          onTheTeam
-            ? {
-              step: "notification_skipped",
-              status: "shipped",
-              summary: `Skipped thanks: @${author} is a swamp-club team member`,
-              emoji: "\u{23ED}\u{FE0F}",
-              payload: { author, reason: "team_member" },
-            }
-            : {
-              step: "contributor_notified",
-              status: "shipped",
-              summary: author
-                ? `Thanked @${author}`
-                : "Notification skipped (unknown author)",
-              emoji: "\u{1F64F}",
-              payload: { author: author ?? "unknown" },
-            },
-        ),
+      const thankedLinked = await thankLinkedAuthors(context, sc, pr, roster);
+      const entry = entryOf(
+        onTheTeam
+          ? {
+            step: "notification_skipped",
+            status: "shipped",
+            summary: `Skipped thanks: @${author} is a swamp-club team member`,
+            emoji: "\u{23ED}\u{FE0F}",
+            payload: { author, reason: "team_member" },
+          }
+          : {
+            step: "contributor_notified",
+            status: "shipped",
+            summary: author
+              ? `Thanked @${author}`
+              : "Notification skipped (unknown author)",
+            emoji: "\u{1F64F}",
+            payload: { author: author ?? "unknown" },
+          },
       );
+      // Once somebody was thanked nothing may fail the step: it would not move
+      // on, and a second run would thank them twice.
+      if (thank || thankedLinked) {
+        await recordLifecycleBestEffort(sc, context.logger, entry);
+      } else {
+        await recordLifecycle(sc, entry);
+      }
       return [];
     },
     keepsItsRecord,

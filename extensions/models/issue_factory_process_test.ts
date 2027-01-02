@@ -24,6 +24,7 @@ import { Phase, TRANSITIONS } from "./_lib/schemas.ts";
 import { methods } from "./issue_factory_methods.ts";
 import { extension, steps } from "./issue_factory_process.ts";
 import { model } from "./issue_lifecycle.ts";
+import { withMockedEnv } from "../../src/infrastructure/persistence/path_test_helpers.ts";
 
 const { lifecycle } = extension;
 const transitions: Record<
@@ -158,7 +159,6 @@ Deno.test("issue factory: no step runs without an address and a key for the Lab"
     ISSUE_FACTORY_LAB_URL: "http://127.0.0.1:2",
     ISSUE_FACTORY_LAB_KEY: "fake",
   };
-  const real = Object.getOwnPropertyDescriptor(Deno.env, "get");
   const touched: string[] = [];
   // Anything a step uses of this is a step that did not refuse first.
   const context = new Proxy({}, {
@@ -167,13 +167,8 @@ Deno.test("issue factory: no step runs without an address and a key for the Lab"
       throw new Error("reached");
     },
   });
-  try {
-    for (const missing of ["ISSUE_FACTORY_LAB_URL", "ISSUE_FACTORY_LAB_KEY"]) {
-      Object.defineProperty(Deno.env, "get", {
-        configurable: true,
-        value: (key: string) =>
-          key === missing ? undefined : named[key as keyof typeof named],
-      });
+  for (const missing of Object.keys(named)) {
+    await withMockedEnv({ ...named, [missing]: undefined }, async () => {
       for (const [name, { execute }] of Object.entries(methods)) {
         if (name === "review") continue;
         await assertRejects(
@@ -187,10 +182,7 @@ Deno.test("issue factory: no step runs without an address and a key for the Lab"
           name,
         );
       }
-    }
-  } finally {
-    if (real) Object.defineProperty(Deno.env, "get", real);
-    else delete (Deno.env as Partial<Deno.Env>).get;
+    });
   }
   assertEquals(touched, []);
 });
