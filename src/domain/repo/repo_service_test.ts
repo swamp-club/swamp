@@ -856,6 +856,123 @@ Deno.test("RepoService.upgrade includes .swamp.yaml in changedFiles", async () =
   });
 });
 
+Deno.test("RepoService.upgrade: a repeat at the same version leaves .swamp.yaml byte-identical", async () => {
+  await withTempDir(async (tempDir) => {
+    const repoPath = RepoPath.create(tempDir);
+    const markerPath = join(tempDir, ".swamp.yaml");
+    await testService("0.1.0", tempDir).init(repoPath);
+    const service = testService("0.2.0", tempDir);
+    const upgraded = await service.upgrade(repoPath);
+    const before = await Deno.readTextFile(markerPath);
+    assertStringIncludes(before, `upgradedAt: "${upgraded.upgradedAt}"`);
+
+    const again = await service.upgrade(repoPath);
+
+    assertEquals(await Deno.readTextFile(markerPath), before);
+    assertEquals(again.changedFiles, []);
+    assertEquals(again.upgradedAt, upgraded.upgradedAt);
+  });
+});
+
+Deno.test("RepoService.upgrade: straight after init at the same version leaves .swamp.yaml byte-identical", async () => {
+  await withTempDir(async (tempDir) => {
+    const repoPath = RepoPath.create(tempDir);
+    const markerPath = join(tempDir, ".swamp.yaml");
+    const service = testService("0.1.0", tempDir);
+    const { initializedAt } = await service.init(repoPath);
+    const before = await Deno.readTextFile(markerPath);
+
+    const result = await service.upgrade(repoPath);
+
+    assertEquals(await Deno.readTextFile(markerPath), before);
+    assertEquals(result.changedFiles.includes(".swamp.yaml"), false);
+    assertEquals(result.upgradedAt, initializedAt);
+  });
+});
+
+Deno.test("RepoService.upgrade: keeps a hand-formatted .swamp.yaml as written when nothing changes", async () => {
+  await withTempDir(async (tempDir) => {
+    const markerPath = join(tempDir, ".swamp.yaml");
+    const content = [
+      "# our settings",
+      "swampVersion: 0.1.0",
+      "initializedAt: 2024-01-15T10:30:00.000Z",
+      "upgradedAt: 2024-02-01T00:00:00.000Z",
+      "tools: [claude]",
+      "unknownKey: kept",
+      "",
+    ].join("\n");
+    await Deno.writeTextFile(markerPath, content);
+
+    const result = await testService("0.1.0", tempDir).upgrade(
+      RepoPath.create(tempDir),
+    );
+
+    assertEquals(await Deno.readTextFile(markerPath), content);
+    assertEquals(
+      JSON.stringify(result.upgradedAt),
+      '"2024-02-01T00:00:00.000Z"',
+    );
+  });
+});
+
+for (
+  const { what, extra, options } of [
+    { what: "the version changes", extra: "swampVersion: 0.0.9" },
+    { what: "the tools change", options: { tools: ["kiro"] } },
+    {
+      what: "gitignore management changes",
+      options: { includeGitignore: true },
+    },
+    { what: "the legacy tool key is migrated", extra: "tool: claude" },
+    {
+      what: "a runtime-state key is stripped",
+      extra: "lastStalenessWarning: 2024-01-15",
+    },
+    {
+      what: "a stale skillMigrationDismissed is dropped",
+      extra: "skillMigrationDismissed: true",
+    },
+  ] as {
+    what: string;
+    extra?: string;
+    options?: { tools?: string[]; includeGitignore?: boolean };
+  }[]
+) {
+  Deno.test(`RepoService.upgrade: writes .swamp.yaml and stamps upgradedAt when ${what}`, async () => {
+    await withTempDir(async (tempDir) => {
+      const recorded = "2024-02-01T00:00:00.000Z";
+      const lines = [
+        'initializedAt: "2024-01-15T10:30:00.000Z"',
+        `upgradedAt: "${recorded}"`,
+      ];
+      if (!extra?.startsWith("swampVersion:")) {
+        lines.push("swampVersion: 0.1.0");
+      }
+      if (!extra?.startsWith("tool:")) lines.push("tools: [claude]");
+      if (extra) lines.push(extra);
+      const markerPath = join(tempDir, ".swamp.yaml");
+      await Deno.writeTextFile(markerPath, lines.join("\n") + "\n");
+
+      const result = await testService("0.1.0", tempDir).upgrade(
+        RepoPath.create(tempDir),
+        options,
+      );
+
+      assertEquals(result.changedFiles[0], ".swamp.yaml");
+      assert(result.upgradedAt !== recorded);
+      const after = await Deno.readTextFile(markerPath);
+      assertStringIncludes(after, `upgradedAt: "${result.upgradedAt}"`);
+      assertStringIncludes(after, "swampVersion: 0.1.0");
+      for (
+        const gone of ["tool:", "lastStalenessWarning", "skillMigration"]
+      ) {
+        assertEquals(after.includes(gone), false);
+      }
+    });
+  });
+}
+
 Deno.test("RepoService.upgrade includes CLAUDE.md in changedFiles when instructions change", async () => {
   await withTempDir(async (tempDir) => {
     const oldService = testService("0.1.0", tempDir);

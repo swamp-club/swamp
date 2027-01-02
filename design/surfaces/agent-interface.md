@@ -124,7 +124,9 @@ with Enter-to-accept.
 1. Re-write global skills with the new binary's bundled versions.
 2. Update per-repo instructions files and settings/hooks.
 3. Detect and warn about local skill copies (see below).
-4. Update `.swamp.yaml` version.
+4. Update the version in `.swamp.yaml` and stamp `upgradedAt`. When neither the
+   version nor any other setting changes, the file is left as it is, so a
+   repeated upgrade gives no git diff.
 
 Skill files are copied as bundled from the asset list in
 `src/infrastructure/assets/skill_assets.ts`. The installed SKILL.md frontmatter

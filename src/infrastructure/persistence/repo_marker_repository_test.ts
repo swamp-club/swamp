@@ -720,6 +720,29 @@ Deno.test("RepoMarkerRepository.createUpgradeMarker always sets upgradedAt", () 
   assertEquals(marker.upgradedAt !== existing.upgradedAt, true);
 });
 
+Deno.test("RepoMarkerRepository.writeUpgrade: writes only when a setting besides upgradedAt differs", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new RepoMarkerRepository();
+    const repoPath = RepoPath.create(dir);
+    const stored = {
+      swampVersion: "1.0.0",
+      initializedAt: "2024-01-15T10:30:00.000Z",
+    };
+    await repo.write(repoPath, stored);
+    const upgradedAt = "2024-02-20T14:00:00.000Z";
+
+    assertEquals(
+      await repo.writeUpgrade(repoPath, { ...stored, upgradedAt }),
+      false,
+    );
+    assertEquals(await repo.read(repoPath), stored);
+
+    const changed = { ...stored, swampVersion: "1.1.0", upgradedAt };
+    assertEquals(await repo.writeUpgrade(repoPath, changed), true);
+    assertEquals(await repo.read(repoPath), changed);
+  });
+});
+
 Deno.test("RepoMarkerRepository.write and read roundtrip with defaultVault", async () => {
   await withTempDir(async (dir) => {
     const repo = new RepoMarkerRepository();

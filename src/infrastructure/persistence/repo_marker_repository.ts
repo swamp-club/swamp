@@ -220,6 +220,11 @@ function holdsSettings(parsed: unknown): parsed is RepoMarkerData {
     !Array.isArray(parsed) && Object.keys(parsed).length > 0;
 }
 
+/** as JSON, so an unquoted YAML timestamp equals its string form */
+function settingsJson(marker: unknown): string {
+  return JSON.stringify({ ...marker as RepoMarkerData, upgradedAt: undefined });
+}
+
 export class RepoMarkerRepository {
   getMarkerPath(repoPath: RepoPath): string {
     return swampMarkerPath(repoPath.value);
@@ -276,6 +281,23 @@ export class RepoMarkerRepository {
       quoteStyle: '"',
     });
     await atomicWriteTextFile(path, content);
+  }
+
+  /**
+   * writes unless the file already holds these settings, upgradedAt aside;
+   * resolves whether it wrote
+   */
+  async writeUpgrade(
+    repoPath: RepoPath,
+    data: RepoMarkerData,
+  ): Promise<boolean> {
+    // the raw file, not read(): dropping a legacy key is a change to write
+    const stored = parseYaml(
+      await Deno.readTextFile(this.getMarkerPath(repoPath)),
+    );
+    if (settingsJson(stored) === settingsJson(data)) return false;
+    await this.write(repoPath, data);
+    return true;
   }
 
   createInitMarker(version: SwampVersion): RepoMarkerData {
