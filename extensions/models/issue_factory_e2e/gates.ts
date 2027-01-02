@@ -22,11 +22,13 @@ import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
+  assertThrows,
 } from "@std/assert";
 import type { FakeIssue } from "../_lib/fake_swamp_club_test_helper.ts";
 import {
   type Answer,
   type Factory,
+  heldToTheFakeLab,
   type Input,
   other,
   Repo,
@@ -770,8 +772,43 @@ Deno.test("issue factory: the skill's own commands take a checkout without the k
       'version: "2026.12.30.1"',
     ),
   );
-  await installs();
+  const old = await repo.run(factory.name, "show");
+  assert(old.success, old.text);
+  assertStringIncludes(old.text, "do not match the lockfile version");
   await walk(factory, [ok("plan", plan())]);
+  await installs();
+  const { text } = await repo.run(factory.name, "show");
+  assert(!text.includes("do not match the lockfile version"), text);
+});
+
+Deno.test("issue factory: the harness stops at any new way to the real Lab", () => {
+  const ways = [
+    "const key = Deno.env.get('SWAMP_API_KEY');",
+    "const key = Deno.env.get(name);",
+    "const all = Deno.env.toObject();",
+    'const all = Deno["env"];',
+    "const { env } = Deno;",
+    "import { homedir } from 'node:os';",
+    "const file = `${dir}/auth.json`;",
+    "const LAB = 'https://swamp-club.com';",
+    "const LAB = `https://swamp-club.com/api`;",
+    "await globalThis.fetch(url);",
+  ];
+  for (const file of ["_lib/new_file.ts", "issue_factory_methods.ts"]) {
+    for (const way of ways) {
+      assertThrows(
+        () => heldToTheFakeLab(file, `const a = 1;\n${way}\n`),
+        Error,
+        "may find the real Lab",
+        way,
+      );
+    }
+  }
+  assertThrows(
+    () => heldToTheFakeLab("_lib/swamp_club.ts", "const moved = true;"),
+    Error,
+    "no longer has",
+  );
 });
 
 // Swamp refuses this itself. The process relies on it.

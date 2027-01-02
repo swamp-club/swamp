@@ -17,8 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { copy } from "@std/fs";
-import { dirname, fromFileUrl, join } from "@std/path";
+import { walk } from "@std/fs";
+import { dirname, fromFileUrl, join, relative } from "@std/path";
 import {
   type FakeCall,
   type FakeIssue,
@@ -31,8 +31,57 @@ const SOURCES = [
   "issue_factory_process.ts",
   "issue_factory_methods.ts",
   "issue_lifecycle.ts",
-  "_lib/schemas.ts",
 ];
+
+/** Where a file may find the Lab or a sign-in, and what the copy has instead. */
+const WAYS_TO_THE_LAB: Record<string, [real: string, fake: string][]> = {
+  "_lib/swamp_club.ts": [
+    ['Deno.env.get("XDG_CONFIG_HOME")', 'fakeEnv("FAKE_CONFIG_HOME")'],
+    ['Deno.env.get("HOME")', 'fakeEnv("FAKE_HOME")'],
+    ['Deno.env.get("SWAMP_API_KEY")', 'fakeEnv("FAKE_API_KEY")'],
+    ['Deno.env.get("SWAMP_CLUB_URL")', 'fakeEnv("FAKE_CLUB_URL")'],
+    ['"https://swamp-club.com"', '"http://127.0.0.1:2"'],
+    ['"https://swamp.club"', '"http://127.0.0.1:2"'],
+    ['"auth.json"', '"auth" + ".json"'],
+  ],
+  "_lib/schemas.ts": [
+    ["(defaults to https://swamp-club.com)", ""],
+    ["(defaults to SWAMP_API_KEY env var)", ""],
+  ],
+};
+const FAKES = `
+const fakeEnv = (name: string) => Deno["env"].get(name);
+/** Whatever address the code found, it gets no further than this machine. */
+const fetch: typeof globalThis.fetch = (to, init) => {
+  const { hostname } = new URL(to instanceof Request ? to.url : to);
+  if (hostname !== "127.0.0.1") throw new Error("not the fake Lab: " + hostname);
+  return globalThis["fetch"](to, init);
+};
+`;
+const SUSPECT =
+  /\benv\b|homedir|userInfo|auth\.json|swamp-club\.com|swamp\.club\b|globalThis|node:https?|\bDeno\.(connect|createHttpClient)/;
+
+/**
+ * `swamp` itself needs the sign-in of this machine, so only the lifecycle's own
+ * code is held to the fake Lab: no file finds the real one in a way not listed
+ * above, and no call leaves this machine.
+ */
+export function heldToTheFakeLab(file: string, source: string): string {
+  for (const [real, fake] of WAYS_TO_THE_LAB[file] ?? []) {
+    if (!source.includes(real)) {
+      throw new Error(`${file} no longer has ${real}`);
+    }
+    source = source.replaceAll(real, fake);
+  }
+  const code = source.split("\n").filter((line) =>
+    !/^\s*(\/\/|\/?\*)/.test(line)
+  );
+  const found = code.find((line) => SUSPECT.test(line));
+  if (found) {
+    throw new Error(`${file} may find the real Lab: ${found.trim()}`);
+  }
+  return /\bfetch\b|\bfakeEnv\b/.test(source) ? source + FAKES : source;
+}
 
 export type Input = Record<string, unknown>;
 export interface Answer {
@@ -147,31 +196,6 @@ export class Repo implements AsyncDisposable {
     );
   }
 
-  /**
-   * `swamp` itself needs the sign-in of this machine, so only the lifecycle's own
-   * code gets another. Every way it can find the real Lab is taken out of the copy.
-   */
-  async #holdToTheFakeLab(client: string) {
-    let source = await Deno.readTextFile(client);
-    for (
-      const [real, fake] of [
-        ['get("XDG_CONFIG_HOME")', 'get("FAKE_CONFIG_HOME")'],
-        ['get("HOME")', 'get("FAKE_HOME")'],
-        ['get("SWAMP_API_KEY")', 'get("FAKE_API_KEY")'],
-        ['get("SWAMP_CLUB_URL")', 'get("FAKE_CLUB_URL")'],
-        ['"https://swamp-club.com"', '"http://127.0.0.1:2"'],
-      ]
-    ) {
-      if (!source.includes(real)) {
-        throw new Error(`the Lab is no longer found through ${real}`);
-      }
-      source = source.replaceAll(real, fake);
-    }
-    const left = source.match(/Deno\.env\.get\("(?!FAKE_)\w+"\)/g);
-    if (left) throw new Error(`the Lab may also be found through ${left}`);
-    await Deno.writeTextFile(client, source);
-  }
-
   /** `change` edits the copied sources, to see what a missing rule lets through. */
   static async create(
     change: (path: string, source: string) => string = (_, source) => source,
@@ -189,13 +213,21 @@ export class Repo implements AsyncDisposable {
       await Deno.mkdir(models, { recursive: true });
       await Deno.copyFile(join(MODELS, PINNED), join(models, PINNED));
       if (kit) await repo.#must("extension", "install");
-      await copy(join(MODELS, "_lib"), join(models, "_lib"), {
-        overwrite: true,
-      });
-      await repo.#holdToTheFakeLab(join(models, "_lib", "swamp_club.ts"));
-      for (const file of SOURCES) {
+      const shared = await Array.fromAsync(
+        walk(join(MODELS, "_lib"), {
+          exts: [".ts"],
+          skip: [/_test(_helper)?\.ts$/],
+        }),
+        ({ path }) => relative(MODELS, path),
+      );
+      for (const file of [...shared, ...SOURCES]) {
         const source = await Deno.readTextFile(join(MODELS, file));
-        await Deno.writeTextFile(join(models, file), change(file, source));
+        const to = join(models, file);
+        await Deno.mkdir(dirname(to), { recursive: true });
+        await Deno.writeTextFile(
+          to,
+          change(file, heldToTheFakeLab(file, source)),
+        );
       }
       await Deno.writeTextFile(
         join(repo.dir, "deno.json"),

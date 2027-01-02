@@ -417,7 +417,9 @@ When a PR has already merged and the lifecycle just needs to be marked done:
    ```
    swamp data query 'modelName == "issue-<N>" && name in ["_lifecycle", "state-main"]' --select content --json
    ```
-   The phase is `results[0].state`.
+   The phase is `results[0].state`. Install the kit before the next step (see
+   "Install the kit yourself" above), unless the issue is on the older
+   lifecycle.
 2. If the phase is `implementing`, the merged commit still needs its gates:
    `verify`, `verification_passed`, then `code_conformance_review` (and
    `justify_deviations`). `verification_passed` needs the verification workflows
